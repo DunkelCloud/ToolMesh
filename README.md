@@ -359,6 +359,26 @@ Prometheus metrics are served on a separate, unauthenticated listener. The Compo
 
 Credential stores (`embedded` and `command`, selected with `CREDENTIAL_STORE`), tool backends (`mcp`, `rest`, `echo`, configured in `config/backends.yaml`) and gate evaluators (`goja`, `GATE_EVALUATORS`) register themselves via `init()`, in the style of Go's `database/sql` drivers. See [docs/architecture.md](docs/architecture.md#extension-model).
 
+## Verifying the image
+
+From v0.7.0 on, the images on `ghcr.io/dunkelcloud/toolmesh` are signed keyless with [Sigstore](https://www.sigstore.dev/) and carry a [SLSA build provenance](https://slsa.dev/spec/v1.0/provenance) attestation. Both are bound to the workflow run in this repository that built the image, so there is no key to fetch. Replace `<version>` with a release tag without the `v`, such as `0.7.0`, or with `latest`.
+
+With [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 3.1.6 or later (cosign 2 does not read the Sigstore bundle format the signatures use, and before 3.1.6 `cosign verify` also accepted an image that carried an attestation and no signature):
+
+```bash
+cosign verify ghcr.io/dunkelcloud/toolmesh:<version> \
+  --certificate-identity-regexp '^https://github\.com/DunkelCloud/ToolMesh/\.github/workflows/docker\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+With the [GitHub CLI](https://cli.github.com/), logged in with any GitHub account:
+
+```bash
+gh attestation verify oci://ghcr.io/dunkelcloud/toolmesh:<version> --repo DunkelCloud/ToolMesh
+```
+
+Both resolve the tag to a digest and print it. To run exactly the image you checked, put that digest into the image reference (`ghcr.io/dunkelcloud/toolmesh@sha256:...`), for example in `docker-compose.override.yml`. The `dev` image built from `main` is signed the same way; for it, replace `@refs/tags/v` in the expression with `@refs/heads/main$`.
+
 ## Building from source
 
 Go 1.26 or later.

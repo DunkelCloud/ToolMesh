@@ -17,6 +17,7 @@ package dadl
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -169,7 +170,9 @@ func TestSignSigV4_DocumentedExamples(t *testing.T) {
 			for k, v := range tt.headers {
 				req.Header.Set(k, v)
 			}
-			if err := signSigV4(req, tt.keys, svRegion, tt.service, tt.now); err != nil {
+			// The published vectors of other services carry no
+			// X-Amz-Content-Sha256.
+			if err := signSigV4(req, tt.keys, svRegion, tt.service, tt.now, false); err != nil {
 				t.Fatalf("signSigV4: %v", err)
 			}
 			authz := req.Header.Get(headerAuthorization)
@@ -195,15 +198,19 @@ func TestSignSigV4_DocumentedExamples(t *testing.T) {
 func TestSignSigV4_BodyStaysReadable(t *testing.T) {
 	const payload = `{"name":"x"}`
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://sts.amazonaws.com/", bytes.NewReader([]byte(payload)))
-	if err := signSigV4(req, sigV4Keys{accessKey: svSuiteAccessKey, secretKey: svSuiteSecretKey}, svRegion, "sts", time.Now()); err != nil {
+	if err := signSigV4(req, sigV4Keys{accessKey: svSuiteAccessKey, secretKey: svSuiteSecretKey}, svRegion, "sts", time.Now(), true); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := io.ReadAll(req.Body)
 	if string(got) != payload {
 		t.Errorf("body after signing = %q, want %q", got, payload)
 	}
-	if req.Header.Get(headerAmzContentSHA256) != "" {
-		t.Error("X-Amz-Content-Sha256 set for a service other than s3")
+	sum := sha256.Sum256([]byte(payload))
+	if req.Header.Get(headerAmzContentSHA256) != hex.EncodeToString(sum[:]) {
+		t.Errorf("X-Amz-Content-Sha256 = %q, want the hash of the body", req.Header.Get(headerAmzContentSHA256))
+	}
+	if !strings.Contains(signedHeadersOf(t, req.Header.Get(headerAuthorization)), "x-amz-content-sha256") {
+		t.Error("X-Amz-Content-Sha256 is not signed")
 	}
 }
 
@@ -223,7 +230,7 @@ func TestSignSigV4_StreamedBody(t *testing.T) {
 	if req.GetBody != nil {
 		t.Fatal("test body has GetBody")
 	}
-	if err := signSigV4(req, keys, svRegion, sigV4ServiceS3, time.Now()); err != nil {
+	if err := signSigV4(req, keys, svRegion, sigV4ServiceS3, time.Now(), true); err != nil {
 		t.Fatalf("s3 with a streamed body: %v", err)
 	}
 	if got := req.Header.Get(headerAmzContentSHA256); got != sigV4Unsigned {
@@ -231,7 +238,7 @@ func TestSignSigV4_StreamedBody(t *testing.T) {
 	}
 
 	req = newReq()
-	err := signSigV4(req, keys, svRegion, svServiceIAM, time.Now())
+	err := signSigV4(req, keys, svRegion, svServiceIAM, time.Now(), true)
 	if err == nil || !strings.Contains(err.Error(), "streamed") {
 		t.Fatalf("iam with a streamed body: err = %v, want a refusal", err)
 	}
@@ -243,7 +250,7 @@ func TestSignSigV4_StreamedBody(t *testing.T) {
 func TestSignSigV4_SessionToken(t *testing.T) {
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, svBucketHost+"/", nil)
 	keys := sigV4Keys{accessKey: svDocsAccessKey, secretKey: svDocsSecretKey, sessionToken: svTokenValue}
-	if err := signSigV4(req, keys, svRegion, sigV4ServiceS3, time.Now()); err != nil {
+	if err := signSigV4(req, keys, svRegion, sigV4ServiceS3, time.Now(), true); err != nil {
 		t.Fatal(err)
 	}
 	if got := req.Header.Get(headerAmzSecurityToken); got != svTokenValue {
@@ -257,7 +264,7 @@ func TestSignSigV4_SessionToken(t *testing.T) {
 	req, _ = http.NewRequestWithContext(context.Background(), http.MethodGet, svBucketHost+"/", nil)
 	req.Header.Set(headerAmzSecurityToken, "from-the-caller")
 	keys.sessionToken = ""
-	if err := signSigV4(req, keys, svRegion, sigV4ServiceS3, time.Now()); err != nil {
+	if err := signSigV4(req, keys, svRegion, sigV4ServiceS3, time.Now(), true); err != nil {
 		t.Fatal(err)
 	}
 	if got := req.Header.Get(headerAmzSecurityToken); got != "" {

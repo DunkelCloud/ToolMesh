@@ -185,20 +185,26 @@ func (a *RestAuth) injectSigV4(ctx context.Context, req *http.Request, tenant cr
 			return fmt.Errorf("get sigv4 session token %q: %w", a.config.SessionTokenCredential, err)
 		}
 	}
-	return signSigV4(req, keys, a.config.Region, a.config.Service, time.Now())
+	return signSigV4(req, keys, a.config.Region, a.config.Service, time.Now(), true)
 }
 
 // signSigV4 signs req for region and service at time now and sets the
 // headers that carry the signature: X-Amz-Date, X-Amz-Security-Token with a
-// session token, X-Amz-Content-Sha256 for s3, and Authorization. Path and
-// query of req.URL are rewritten into the encoding the signature covers, so
-// the request sends exactly what was signed.
+// session token, X-Amz-Content-Sha256 when hashHeader is set (always for s3),
+// and Authorization. Path and query of req.URL are rewritten into the
+// encoding the signature covers, so the request sends exactly what was
+// signed.
+//
+// ToolMesh sends X-Amz-Content-Sha256 for every service: S3 requires it,
+// IAM implementations of S3-compatible stores (Wasabi) do as well, and AWS
+// takes it as one more signed header. The AWS test vectors of other
+// services are signed without it.
 //
 // The payload is hashed when the body can be read again (every body that
 // ToolMesh builds in memory). A streamed body, such as a file_url passed
 // through, is sent as UNSIGNED-PAYLOAD, which only S3 accepts; for another
 // service such a request is refused.
-func signSigV4(req *http.Request, keys sigV4Keys, region, service string, now time.Time) error {
+func signSigV4(req *http.Request, keys sigV4Keys, region, service string, now time.Time, hashHeader bool) error {
 	payloadHash, err := sigV4PayloadHash(req, service)
 	if err != nil {
 		return err
@@ -220,7 +226,7 @@ func signSigV4(req *http.Request, keys sigV4Keys, region, service string, now ti
 	} else {
 		req.Header.Del(headerAmzSecurityToken)
 	}
-	if service == sigV4ServiceS3 {
+	if hashHeader || service == sigV4ServiceS3 {
 		req.Header.Set(headerAmzContentSHA256, payloadHash)
 	}
 

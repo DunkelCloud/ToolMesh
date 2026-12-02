@@ -177,6 +177,30 @@ for the full narrative and details.
   (tool `toolmesh_auth_config`, status `config_reloaded` or
   `config_reload_refused`). See
   [Changing Users and API Keys](docs/configuration.md#changing-users-and-api-keys).
+- AWS Signature Version 4. A DADL with `auth.type: sigv4` signs every
+  request with an access key and secret key from the credential store, for
+  the `region` and `service` it names (`s3`, `iam`, `sts`, ...): S3, IAM,
+  STS and the object stores that speak the S3 API (Wasabi, MinIO,
+  Cloudflare R2, Hetzner and Linode Object Storage) become REST backends.
+  An optional `session_token_credential` takes temporary credentials; S3
+  error answers that quote the token reach the caller with it replaced by
+  `[REDACTED]`. The signature covers the headers, the idempotency key
+  among them, and the hash of a body that ToolMesh builds; a `file_url`
+  streamed as the body goes to S3 as `UNSIGNED-PAYLOAD`. Header values with
+  tabs, control or non-ASCII characters are refused. For `s3` an encoded `/` in the path is refused, so
+  the value of a bucket parameter cannot name an object; object keys with
+  `/` go in a greedy label (below). With `user_credentials`, access key and
+  secret key must both come from the users or both from the instance.
+  `options.sigv4_region` in `backends.yaml` sets the region for an entry
+  whose `url` points elsewhere. `sigv4` is a ToolMesh extension that DADL
+  spec v0.2 does not define. See
+  [AWS Signature Version 4](docs/configuration.md#aws-signature-version-4).
+- Greedy path labels. A placeholder `{name+}` in a tool path, as the AWS
+  API references write object keys (`/{Bucket}/{Key+}`), takes a value
+  whose `/` stay separators; each segment is encoded, and a `.` or `..`
+  segment is refused. A path has at most one, as a whole segment. A file
+  that uses it must list `greedy_path` in `requires.features`. See
+  [Path parameters with slashes](docs/configuration.md#path-parameters-with-slashes).
 - Resumable uploads. A REST tool with `upload: {protocol: google_resumable}`
   sends the file of its `file_url` parameter through Google's resumable
   upload protocol (YouTube Data API, Drive, Cloud Storage): the metadata

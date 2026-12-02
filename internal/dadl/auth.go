@@ -101,6 +101,7 @@ const (
 	authTypeAPIKey  = "apikey"
 	authTypeOAuth2  = "oauth2"
 	authTypeSession = "session"
+	authTypeSigV4   = "sigv4" // ToolMesh extension, see sigv4.go
 
 	// authTypeAPIKeyAlias is accepted and normalized to authTypeAPIKey —
 	// a Core Runtime MUST accept "api_key" as an alias (spec §15.4).
@@ -524,6 +525,8 @@ func (a *RestAuth) InjectAuth(ctx context.Context, req *http.Request) error {
 		return a.injectOAuth2(ctx, req, st, tenant)
 	case authTypeSession:
 		return a.injectSession(ctx, req, st, tenant)
+	case authTypeSigV4:
+		return a.injectSigV4(ctx, req, tenant)
 	default:
 		return fmt.Errorf("unsupported auth type: %s", a.config.Type)
 	}

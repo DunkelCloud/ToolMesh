@@ -271,6 +271,13 @@ func bindUserCredentials(spec *dadl.Spec, creds credentials.CredentialStore, b *
 	if len(optional) == len(bound) {
 		return nil, nil, errors.New("user_credentials: every credential is optional; an account is one that holds at least one credential that is not")
 	}
+	// A request signed with the user's access key and the instance's secret
+	// key, or the other way round, would act as the instance for a user who
+	// knows its access key ID.
+	if access, secret := spec.Backend.Auth.SigV4KeyPair(); access != "" &&
+		seen[strings.ToUpper(access)] != seen[strings.ToUpper(secret)] {
+		return nil, nil, fmt.Errorf("user_credentials: %s and %s are one key pair; list both or neither", access, secret)
+	}
 	store := credentials.NewUserScopedStore(creds, b.Store, spec.Backend.Name, names, b.EnrollURL).
 		WithOptional(optional...).WithJSONValues(jsonValues...)
 	return store, bound, nil

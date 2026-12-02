@@ -790,7 +790,7 @@ func (u *uploadRun) sessionRequest(mediaType string) (*http.Request, error) {
 		}
 		body, contentLen, contentType = bytes.NewReader(encoded), int64(len(encoded)), contentTypeJSON+"; charset=UTF-8"
 	}
-	req, err := a.newToolRequest(u.ctx, u.tool, u.params, target.String(), body, contentLen, contentType)
+	req, err := a.newToolRequest(u.ctx, u.tool, u.params, target.String(), body, contentLen, contentType, "")
 	if err != nil {
 		return nil, err
 	}
@@ -921,7 +921,7 @@ func (u *uploadRun) readBody(resp *http.Response, limit int64) ([]byte, error) {
 	if int64(len(b)) > limit {
 		return nil, u.a.responseTooLarge(u.ctx, u.tool, resp, int64(len(b)), limit, false)
 	}
-	return b, nil
+	return u.a.auth.RedactEchoedCredentials(resp, b), nil
 }
 
 // transientStatus reports whether a status says the request may succeed

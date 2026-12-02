@@ -230,6 +230,9 @@ func loadRESTSubBackend(
 	if entry.URL != "" {
 		spec.Backend.BaseURL = entry.URL
 	}
+	if err := dadl.SetSigV4Region(spec, entry.Options[dadl.OptionSigV4Region]); err != nil {
+		return nil, fmt.Errorf("backend %s: %w", entry.Name, err)
+	}
 	// Force the in-spec backend name to match the unit-local entry name so
 	// the RESTAdapter's tool descriptors line up with what the sandbox
 	// binds under api.<entry.Name>.

@@ -223,6 +223,9 @@ func NewRESTAdapter(spec *dadl.Spec, creds credentials.CredentialStore, logger *
 		if err := dadl.CheckToolPathQuery(tool.Path); err != nil {
 			return nil, fmt.Errorf("REST backend %q: tool %q: %w", spec.Backend.Name, name, err)
 		}
+		if err := dadl.CheckGreedyLabels(tool.Path); err != nil {
+			return nil, fmt.Errorf("REST backend %q: tool %q: %w", spec.Backend.Name, name, err)
+		}
 	}
 
 	// SSRF protection: validate base_url does not point to private/internal addresses.
@@ -1185,14 +1188,9 @@ func (a *RESTAdapter) PromotedTools() []Promotion {
 // is set as the tool's declared idempotency header (spec §6.6) — the caller
 // owns key generation so retries of the same logical call replay one key.
 func (a *RESTAdapter) doRequest(ctx context.Context, tool *dadl.ToolDef, params map[string]any, idemKey string) (*http.Response, []byte, error) {
-	req, err := a.buildHTTPRequest(ctx, tool, params)
+	req, err := a.buildHTTPRequest(ctx, tool, params, idemKey)
 	if err != nil {
 		return nil, nil, err
-	}
-	if idemKey != "" && tool.Idempotency != nil {
-		// Managed by ToolMesh — set after all param/default headers, so the
-		// generated key always wins (callers cannot override it, §6.6).
-		req.Header.Set(tool.Idempotency.Header, idemKey)
 	}
 
 	// Debug-level request trace. Header-based auth is not in the URL; a
@@ -1227,6 +1225,9 @@ func (a *RESTAdapter) doRequest(ctx context.Context, tool *dadl.ToolDef, params 
 	if int64(len(body)) > limit {
 		return nil, nil, a.responseTooLarge(ctx, tool, resp, int64(len(body)), limit, binaryResp)
 	}
+	// An API may quote a credential of the request in its answer (S3 quotes
+	// the session token in some error answers); it never reaches the caller.
+	body = a.auth.RedactEchoedCredentials(resp, body)
 
 	return resp, body, nil
 }
@@ -1316,7 +1317,12 @@ func (a *RESTAdapter) loggableURL(u *url.URL) string {
 // file_url stream), headers, content type, and auth. On any error a streaming
 // body is closed before returning; once the request reaches an http.Client,
 // the transport owns closing the body.
-func (a *RESTAdapter) buildHTTPRequest(ctx context.Context, tool *dadl.ToolDef, params map[string]any) (*http.Request, error) {
+//
+// A non-empty idemKey goes into the tool's idempotency header (spec §6.6),
+// set after all param and default headers, so the generated key always wins
+// (callers cannot override it), and before auth, so a signing auth type
+// covers it.
+func (a *RESTAdapter) buildHTTPRequest(ctx context.Context, tool *dadl.ToolDef, params map[string]any, idemKey string) (*http.Request, error) {
 	urlStr, err := a.buildToolURL(tool, params)
 	if err != nil {
 		return nil, err
@@ -1325,7 +1331,7 @@ func (a *RESTAdapter) buildHTTPRequest(ctx context.Context, tool *dadl.ToolDef, 
 	if err != nil {
 		return nil, err
 	}
-	return a.newToolRequest(ctx, tool, params, urlStr, bodyReader, contentLen, contentTypeOverride)
+	return a.newToolRequest(ctx, tool, params, urlStr, bodyReader, contentLen, contentTypeOverride, idemKey)
 }
 
 // buildToolURL returns the URL of a tool request: base URL, the tool path
@@ -1358,10 +1364,11 @@ func (a *RESTAdapter) buildToolURL(tool *dadl.ToolDef, params map[string]any) (s
 
 // newToolRequest creates the request of a tool call with the given URL and
 // body: the tool's method, default headers, `in: header` parameters,
-// content type and auth. contentLen < 0 leaves the length to the body
-// reader; a non-empty contentTypeOverride is the Content-Type. On any error
-// a closable body is closed before returning.
-func (a *RESTAdapter) newToolRequest(ctx context.Context, tool *dadl.ToolDef, params map[string]any, urlStr string, bodyReader io.Reader, contentLen int64, contentTypeOverride string) (*http.Request, error) {
+// content type, the idempotency key (see buildHTTPRequest) and auth.
+// contentLen < 0 leaves the length to the body reader; a non-empty
+// contentTypeOverride is the Content-Type. On any error a closable body is
+// closed before returning.
+func (a *RESTAdapter) newToolRequest(ctx context.Context, tool *dadl.ToolDef, params map[string]any, urlStr string, bodyReader io.Reader, contentLen int64, contentTypeOverride, idemKey string) (*http.Request, error) {
 	closeBody := func() {
 		if c, ok := bodyReader.(io.Closer); ok {
 			_ = c.Close()
@@ -1409,7 +1416,11 @@ func (a *RESTAdapter) newToolRequest(ctx context.Context, tool *dadl.ToolDef, pa
 		}
 	}
 
-	// Inject auth
+	if idemKey != "" && tool.Idempotency != nil {
+		req.Header.Set(tool.Idempotency.Header, idemKey)
+	}
+
+	// Inject auth last: a signing auth type (sigv4) covers what is set above.
 	if err := a.auth.InjectAuth(ctx, req); err != nil {
 		closeBody()
 		return nil, fmt.Errorf("inject auth: %w", err)
@@ -1625,9 +1636,32 @@ func (a *RESTAdapter) buildPath(tool *dadl.ToolDef, params map[string]any) (stri
 		if i := strings.IndexAny(str, `;\`); i >= 0 {
 			return "", fmt.Errorf("path parameter %q cannot contain %q", name, str[i:i+1])
 		}
+		if greedy := "{" + name + "+}"; strings.Contains(path, greedy) {
+			escaped, err := escapeGreedyPathValue(name, str)
+			if err != nil {
+				return "", err
+			}
+			path = strings.ReplaceAll(path, greedy, escaped)
+		}
 		path = strings.ReplaceAll(path, "{"+name+"}", url.PathEscape(str))
 	}
 	return path, nil
+}
+
+// escapeGreedyPathValue escapes the value of a greedy label ({name+}, as AWS
+// writes it for S3 object keys: /{Bucket}/{Key+}): a "/" in the value stays
+// a path separator, every segment between them is escaped like any path
+// parameter, and a segment that is "." or ".." (white space around it
+// included) is refused, so the value cannot walk up the path.
+func escapeGreedyPathValue(name, value string) (string, error) {
+	segments := strings.Split(value, "/")
+	for i, segment := range segments {
+		if trimmed := strings.TrimSpace(segment); trimmed == "." || trimmed == ".." {
+			return "", fmt.Errorf("path parameter %q cannot have a %q segment", name, segment)
+		}
+		segments[i] = url.PathEscape(segment)
+	}
+	return strings.Join(segments, "/"), nil
 }
 
 func (a *RESTAdapter) buildQuery(tool *dadl.ToolDef, params map[string]any) string {
@@ -2237,7 +2271,13 @@ func (a *RESTAdapter) executeStreamingBinary(ctx context.Context, tool *dadl.Too
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		// Redact before cutting, so a quoted credential that crosses the
+		// cut is replaced whole and not returned in part.
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, streamErrorReadLimit))
+		body = a.auth.RedactEchoedCredentials(resp, body)
+		if len(body) > streamErrorBodyLimit {
+			body = body[:streamErrorBodyLimit]
+		}
 		return &ToolResult{
 			Content: []any{textContent(fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(body)))},
 			IsError: true,
@@ -2296,12 +2336,9 @@ func (a *RESTAdapter) executeStreamingBinary(ctx context.Context, tool *dadl.Too
 // reading the body. The caller is responsible for closing resp.Body. idemKey
 // follows the doRequest contract (spec §6.6).
 func (a *RESTAdapter) doRequestRaw(ctx context.Context, tool *dadl.ToolDef, params map[string]any, idemKey string) (*http.Response, error) {
-	req, err := a.buildHTTPRequest(ctx, tool, params)
+	req, err := a.buildHTTPRequest(ctx, tool, params, idemKey)
 	if err != nil {
 		return nil, err
-	}
-	if idemKey != "" && tool.Idempotency != nil {
-		req.Header.Set(tool.Idempotency.Header, idemKey)
 	}
 
 	a.logger.DebugContext(ctx, "REST streaming request",
@@ -2316,6 +2353,14 @@ func (a *RESTAdapter) doRequestRaw(ctx context.Context, tool *dadl.ToolDef, para
 	}
 	return resp, nil
 }
+
+// A streamed call that fails returns at most streamErrorBodyLimit bytes of
+// the error answer. streamErrorReadLimit bytes are read so that credentials
+// the answer quotes are redacted before it is cut.
+const (
+	streamErrorBodyLimit = 4096
+	streamErrorReadLimit = 64 << 10
+)
 
 // byteCounter wraps an io.Reader and counts bytes read through it.
 type byteCounter struct {

@@ -252,6 +252,7 @@ var validAuthTypes = map[string]bool{
 	authTypeSession: true,
 	authTypeAPIKey:  true,
 	authTypeBasic:   true,
+	authTypeSigV4:   true,
 }
 
 // validPaginationStrategies lists the supported pagination strategies.
@@ -304,7 +305,12 @@ func Validate(spec *Spec) error {
 	}
 	if b.Auth.Type != "" {
 		if !validAuthTypes[b.Auth.Type] {
-			return fmt.Errorf("auth.type must be one of bearer, oauth2, session, apikey, basic; got %q", b.Auth.Type)
+			return fmt.Errorf("auth.type must be one of bearer, oauth2, session, apikey, basic, sigv4; got %q", b.Auth.Type)
+		}
+		if b.Auth.Type == authTypeSigV4 {
+			if err := validateSigV4(b.Auth); err != nil {
+				return err
+			}
 		}
 		if b.Auth.Type == authTypeOAuth2 {
 			// The v0.2 flows are rejected under a v0.1 declaration: this
@@ -386,6 +392,9 @@ func Validate(spec *Spec) error {
 		}
 	}
 	if err := validateUploadFeature(spec); err != nil {
+		return err
+	}
+	if err := validateGreedyLabels(spec); err != nil {
 		return err
 	}
 

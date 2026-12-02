@@ -41,6 +41,8 @@ var implementedFeatures = map[string]bool{
 	"health":             true, // §4.6: health check + synthetic health tool
 	// ToolMesh extension: tool-level upload (resumable file uploads)
 	FeatureResumableUpload: true,
+	// ToolMesh extension: greedy path labels ({name+})
+	FeatureGreedyPath: true,
 }
 
 // checkRequires enforces the file's requires block (DADL spec §15.3,

@@ -34,6 +34,8 @@ const (
 	glBkt       = "bkt"
 	glSegment   = "segment"
 	glCollect   = "collect"
+	glToken     = "objects_session_token"
+	glEmptySeg  = "empty segment"
 )
 
 // TestBuildPath_GreedyLabel checks that a greedy label ({name+}) keeps the
@@ -52,13 +54,22 @@ func TestBuildPath_GreedyLabel(t *testing.T) {
 		name, bucket, key, want, wantErr string
 	}{
 		{name: "slashes stay", bucket: glBkt, key: "dir/sub/file name.txt", want: "/bkt/dir/sub/file%20name.txt"},
-		{name: "empty segments stay", bucket: glBkt, key: "a//b", want: "/bkt/a//b"},
+		{name: "trailing slash at the end of the path", bucket: glBkt, key: "reports/", want: "/bkt/reports/"},
+		{name: "inner empty segment", bucket: glBkt, key: "a//b", wantErr: glEmptySeg},
+		{name: "only a slash", bucket: glBkt, key: "/", wantErr: glEmptySeg},
+		{name: "leading slash", bucket: glBkt, key: "/x", wantErr: glEmptySeg},
 		{name: "dots inside a segment", bucket: glBkt, key: "a..b/.hidden", want: "/bkt/a..b/.hidden"},
 		{name: "ordinary placeholder encodes the slash", bucket: "a/b", key: "k", want: "/a%2Fb/k"},
 		{name: "dot-dot segment", bucket: glBkt, key: "a/../other", wantErr: glSegment},
 		{name: "dot segment", bucket: glBkt, key: "./a", wantErr: glSegment},
 		{name: "padded dot-dot segment", bucket: glBkt, key: "a/ .. /b", wantErr: glSegment},
 		{name: "whole value dot-dot", bucket: glBkt, key: "..", wantErr: "cannot be"},
+	}
+	// A trailing slash leaves an empty segment in the middle of a path
+	// that goes on after the label.
+	acl := &dadl.ToolDef{Path: "/{bucket}/{key+}/acl?x=1", Params: tool.Params}
+	if got, err := a.buildPath(acl, map[string]any{glBucket: glBkt, glKey: "reports/"}); err == nil {
+		t.Errorf("trailing slash before /acl: buildPath = %q, want a refusal", got)
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -110,6 +121,16 @@ func TestBindUserCredentials_SigV4KeyPair(t *testing.T) {
 	if err := bind(glAccessKey, glSecretKey); err != nil {
 		t.Errorf("both keys: %v", err)
 	}
+	spec.Backend.Auth.SessionTokenCredential = glToken
+	if err := bind(glToken); err == nil || !strings.Contains(err.Error(), "together") {
+		t.Errorf("token alone: err = %v, want a refusal", err)
+	}
+	if err := bind(glAccessKey, glSecretKey, glToken); err != nil {
+		t.Errorf("keys and token: %v", err)
+	}
+	if err := bind(glAccessKey, glSecretKey); err != nil {
+		t.Errorf("keys without the token: %v", err)
+	}
 }
 
 // TestStreamingError_SigV4TokenAcrossCut checks that a session token the API
@@ -132,7 +153,7 @@ func TestStreamingError_SigV4TokenAcrossCut(t *testing.T) {
 			Type:                   "sigv4",
 			AccessKeyCredential:    glAccessKey,
 			SecretKeyCredential:    glSecretKey,
-			SessionTokenCredential: "objects_session_token",
+			SessionTokenCredential: glToken,
 			Region:                 "us-east-1",
 			Service:                "s3",
 		},
@@ -144,7 +165,7 @@ func TestStreamingError_SigV4TokenAcrossCut(t *testing.T) {
 			},
 		},
 	}}
-	creds := &testCredStore{creds: map[string]string{glAccessKey: "AKIDEXAMPLE", glSecretKey: "secret", "objects_session_token": token}}
+	creds := &testCredStore{creds: map[string]string{glAccessKey: "AKIDEXAMPLE", glSecretKey: "secret", glToken: token}}
 	adapter, err := NewRESTAdapter(spec, creds, slog.Default(), testRESTOpts)
 	if err != nil {
 		t.Fatal(err)

@@ -198,8 +198,10 @@ for the full narrative and details.
 - Greedy path labels. A placeholder `{name+}` in a tool path, as the AWS
   API references write object keys (`/{Bucket}/{Key+}`), takes a value
   whose `/` stay separators; each segment is encoded, and a `.` or `..`
-  segment is refused. A path has at most one, as a whole segment. A file
-  that uses it must list `greedy_path` in `requires.features`. See
+  segment is refused, as are empty segments (a leading `/` or `//`); a
+  trailing `/` is taken when the label ends the path. A path has at most
+  one, as a whole segment. A file that uses it must list `greedy_path` in
+  `requires.features`. See
   [Path parameters with slashes](docs/configuration.md#path-parameters-with-slashes).
 - Resumable uploads. A REST tool with `upload: {protocol: google_resumable}`
   sends the file of its `file_url` parameter through Google's resumable

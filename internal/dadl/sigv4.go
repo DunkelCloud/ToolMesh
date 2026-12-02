@@ -30,6 +30,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"golang.org/x/net/http/httpguts"
 
@@ -145,6 +146,12 @@ func (a AuthConfig) SigV4KeyPair() (accessKey, secretKey string) {
 	return a.AccessKeyCredential, a.SecretKeyCredential
 }
 
+// sigV4IsS3 reports whether service is a signing name of S3: s3 and its
+// variants (s3express, s3-outposts, s3-object-lambda), which take an
+// unsigned payload, sign the path without a second encoding and follow
+// the s3 path rules.
+func sigV4IsS3(service string) bool { return strings.HasPrefix(service, sigV4ServiceS3) }
+
 // sigV4Keys are the credentials a request is signed with.
 type sigV4Keys struct {
 	accessKey    string
@@ -158,7 +165,7 @@ type sigV4Keys struct {
 func (a *RestAuth) injectSigV4(ctx context.Context, req *http.Request, tenant credentials.TenantInfo) error {
 	// The s3 path rules hold for an unsigned request too: without keys the
 	// request goes out unsigned (see credentialNotSet).
-	if a.config.Service == sigV4ServiceS3 {
+	if sigV4IsS3(a.config.Service) {
 		if err := sigV4CheckS3Path(req.URL); err != nil {
 			return err
 		}
@@ -179,13 +186,34 @@ func (a *RestAuth) injectSigV4(ctx context.Context, req *http.Request, tenant cr
 		}
 		return fmt.Errorf("get sigv4 secret key %q: %w", a.config.SecretKeyCredential, err)
 	}
-	if a.config.SessionTokenCredential != "" {
+	if a.config.SessionTokenCredential != "" && a.sessionTokenGoesWithKeys() {
 		keys.sessionToken, err = a.creds.Get(ctx, a.config.SessionTokenCredential, tenant)
 		if err != nil && !errors.Is(err, credentials.ErrCredentialNotFound) {
 			return fmt.Errorf("get sigv4 session token %q: %w", a.config.SessionTokenCredential, err)
 		}
 	}
+	// The transport trims header values, and servers quote the token as
+	// they received it: the keys are trimmed here, so the token that is
+	// signed, sent and searched for in answers is one and the same.
+	keys.accessKey = strings.TrimSpace(keys.accessKey)
+	keys.secretKey = strings.TrimSpace(keys.secretKey)
+	keys.sessionToken = strings.TrimSpace(keys.sessionToken)
+	if strings.IndexFunc(keys.sessionToken, unicode.IsSpace) >= 0 {
+		return fmt.Errorf("sigv4: the session token %q holds white space; store it as issued", a.config.SessionTokenCredential)
+	}
 	return signSigV4(req, keys, a.config.Region, a.config.Service, time.Now(), true)
+}
+
+// sessionTokenGoesWithKeys reports whether the session token comes from the
+// same place as the key pair. With the keys of the calling user and a token
+// of the instance, the instance's token would travel with every user's
+// keys; it is not read then. A token of the user with the keys of the
+// instance is refused when the backend is loaded.
+func (a *RestAuth) sessionTokenGoesWithKeys() bool {
+	if !a.perUser || a.accounts == nil {
+		return true
+	}
+	return a.accounts.PerUser(a.config.AccessKeyCredential) == a.accounts.PerUser(a.config.SessionTokenCredential)
 }
 
 // signSigV4 signs req for region and service at time now and sets the
@@ -226,9 +254,15 @@ func signSigV4(req *http.Request, keys sigV4Keys, region, service string, now ti
 	} else {
 		req.Header.Del(headerAmzSecurityToken)
 	}
-	if hashHeader || service == sigV4ServiceS3 {
+	if hashHeader || sigV4IsS3(service) {
 		req.Header.Set(headerAmzContentSHA256, payloadHash)
 	}
+
+	// An Accept-Encoding of the DADL's would make the transport pass a
+	// compressed answer on as it is, and credentials the API quotes in it
+	// could not be redacted. Without it the transport asks for gzip itself
+	// and decompresses the answer.
+	req.Header.Del("Accept-Encoding")
 
 	canonicalHeaders, signedHeaders, err := sigV4CanonicalHeaders(req)
 	if err != nil {
@@ -293,8 +327,12 @@ func (a *RestAuth) RedactEchoedCredentials(resp *http.Response, body []byte) []b
 	lowerHex := hex.EncodeToString([]byte(token))
 	upperHex := strings.ToUpper(lowerHex)
 	forms := []string{
-		token, strings.ReplaceAll(token, "/", `\/`), url.QueryEscape(token), sigV4Escape(token),
+		token, strings.ReplaceAll(token, "/", `\/`),
+		url.QueryEscape(token), url.PathEscape(token), sigV4Escape(token),
 		lowerHex, upperHex, spaced(lowerHex), spaced(upperHex),
+	}
+	for _, escaped := range forms[2:5] {
+		forms = append(forms, sigV4LowerPercent(escaped))
 	}
 	placeholder := []byte(RedactedPlaceholder)
 	for _, form := range forms {
@@ -303,6 +341,28 @@ func (a *RestAuth) RedactEchoedCredentials(resp *http.Response, body []byte) []b
 		}
 	}
 	return body
+}
+
+// sigV4LowerPercent returns s with the hex digits of its percent-escapes in
+// lower case (%2F as %2f).
+func sigV4LowerPercent(s string) string {
+	b := []byte(s)
+	for i := 0; i+2 < len(b); i++ {
+		if b[i] == '%' {
+			b[i+1] = lowerHexDigit(b[i+1])
+			b[i+2] = lowerHexDigit(b[i+2])
+			i += 2
+		}
+	}
+	return string(b)
+}
+
+// lowerHexDigit returns c in lower case when it is a hex letter.
+func lowerHexDigit(c byte) byte {
+	if 'A' <= c && c <= 'F' {
+		return c + ('a' - 'A')
+	}
+	return c
 }
 
 // sigV4HMAC returns HMAC-SHA256(key, data).
@@ -319,7 +379,7 @@ func sigV4PayloadHash(req *http.Request, service string) (string, error) {
 		return sigV4EmptySHA256, nil
 	}
 	if req.GetBody == nil {
-		if service == sigV4ServiceS3 {
+		if sigV4IsS3(service) {
 			return sigV4Unsigned, nil
 		}
 		return "", fmt.Errorf("sigv4: the request body is streamed and cannot be hashed; service %q needs the hash of the payload (only %s takes an unsigned payload)", service, sigV4ServiceS3)
@@ -357,7 +417,7 @@ func sigV4CanonicalPath(u *url.URL, service string) (string, error) {
 	if escaped == "" {
 		return "/", nil
 	}
-	if service == sigV4ServiceS3 {
+	if sigV4IsS3(service) {
 		if err := sigV4CheckS3Path(u); err != nil {
 			return "", err
 		}
@@ -375,7 +435,7 @@ func sigV4CanonicalPath(u *url.URL, service string) (string, error) {
 		return "", errors.New("sigv4: the path cannot be encoded for signing without changing it")
 	}
 	u.RawPath = sent
-	if service == sigV4ServiceS3 {
+	if sigV4IsS3(service) {
 		return sent, nil
 	}
 	for i, segment := range segments {

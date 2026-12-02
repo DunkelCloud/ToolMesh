@@ -1637,7 +1637,8 @@ func (a *RESTAdapter) buildPath(tool *dadl.ToolDef, params map[string]any) (stri
 			return "", fmt.Errorf("path parameter %q cannot contain %q", name, str[i:i+1])
 		}
 		if greedy := "{" + name + "+}"; strings.Contains(path, greedy) {
-			escaped, err := escapeGreedyPathValue(name, str)
+			template, _, _ := strings.Cut(tool.Path, "?")
+			escaped, err := escapeGreedyPathValue(name, str, strings.HasSuffix(template, greedy))
 			if err != nil {
 				return "", err
 			}
@@ -1653,9 +1654,18 @@ func (a *RESTAdapter) buildPath(tool *dadl.ToolDef, params map[string]any) (stri
 // a path separator, every segment between them is escaped like any path
 // parameter, and a segment that is "." or ".." (white space around it
 // included) is refused, so the value cannot walk up the path.
-func escapeGreedyPathValue(name, value string) (string, error) {
+//
+// An empty segment is refused as well, so the value cannot start with "/"
+// or hold "//": a server or proxy that merges slashes would read
+// /bucket// as /bucket/, the bucket instead of an object, as it would an
+// empty value. A single trailing "/" (an S3 folder marker such as
+// "reports/") is taken when the label ends the tool path (trailingSlash).
+func escapeGreedyPathValue(name, value string, trailingSlash bool) (string, error) {
 	segments := strings.Split(value, "/")
 	for i, segment := range segments {
+		if segment == "" && (i == 0 || i < len(segments)-1 || !trailingSlash) {
+			return "", fmt.Errorf("path parameter %q cannot have an empty segment (a leading \"/\" or \"//\")", name)
+		}
 		if trimmed := strings.TrimSpace(segment); trimmed == "." || trimmed == ".." {
 			return "", fmt.Errorf("path parameter %q cannot have a %q segment", name, segment)
 		}

@@ -68,15 +68,11 @@ func newProdAccessCodeRunner(t *testing.T, mb *accessCodeRunnerBackend) *CodeRun
 		t.Fatalf("gate.New: %v", err)
 	}
 	exec := executor.New(nil, nil, mb, gate.NewPipeline([]gate.Evaluator{g}), nil, 120*time.Second, logger, nil, nil)
-	nameMap := map[string]string{
-		"test_foo": testToolFoo,
-		"test_bar": testToolBar,
-	}
 	tools, err := mb.ListTools(context.Background())
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	return NewCodeRunner(nameMap, tools, exec, nil, logger)
+	return NewCodeRunner(tools, nil, exec, nil, logger)
 }
 
 // TestCodeRunner_ProdAccessPolicy_DenialReachesScript runs execute_code for

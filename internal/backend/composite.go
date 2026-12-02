@@ -118,6 +118,13 @@ type CompositeBackend struct {
 	// message appears at most once per canonical name even though
 	// PromotedTools is called on every tools/list request.
 	warnedReservedAlias sync.Map // key: canonical "<backend>_<tool>", value: struct{}
+
+	// unreachableMu guards unreachableLogged, the tools left out of the
+	// last ListTools because their names are routed to another backend and
+	// that have been logged, so that a tool is logged once while it stays
+	// unreachable, not at every listing.
+	unreachableMu     sync.Mutex
+	unreachableLogged map[unreachableTool]struct{}
 }
 
 // sortedNames returns the names of the named backends in ascending order.
@@ -314,49 +321,168 @@ type prefixMatch struct {
 // — and returns the longest match for toolName. Ties prefer named
 // backends so explicit registration wins over aggregated discovery.
 func (c *CompositeBackend) longestPrefix(toolName string, s *compositeState) (prefixMatch, bool) {
-	var best prefixMatch
-	found := false
+	return longestRoute(toolName, routesOf(s))
+}
 
+// route is a name the composite routes tool calls by: a named backend or a
+// sub-backend that a passthrough reports.
+type route struct {
+	name    string
+	named   bool
+	backend ToolBackend // the named backend; nil for a passthrough's sub-backend
+}
+
+// routesOf lists the routes of a state, the named backends first.
+func routesOf(s *compositeState) []route {
+	out := make([]route, 0, len(s.backends))
 	for name, b := range s.backends {
-		prefix := name + "_"
-		if !strings.HasPrefix(toolName, prefix) {
-			continue
-		}
-		if !found || len(prefix) > best.length {
-			best = prefixMatch{isNamed: true, name: name, backend: b, length: len(prefix)}
-			found = true
-		}
+		out = append(out, route{name: name, named: true, backend: b})
 	}
-
 	for _, b := range s.passthroughs {
 		sum, ok := b.(BackendSummarizer)
 		if !ok {
 			continue
 		}
 		for _, info := range sum.BackendSummaries() {
-			if info.Name == "" {
-				continue
-			}
-			prefix := info.Name + "_"
-			if !strings.HasPrefix(toolName, prefix) {
-				continue
-			}
-			// Strict > so a named backend with equal-length prefix wins
-			// the tie (named registration is explicit; passthrough
-			// surfacing is derivative).
-			if !found || len(prefix) > best.length {
-				best = prefixMatch{isNamed: false, name: info.Name, length: len(prefix)}
-				found = true
+			if info.Name != "" {
+				out = append(out, route{name: info.Name})
 			}
 		}
 	}
+	return out
+}
 
+// routePrefixes reports whether toolName belongs under the route name: it
+// starts with the name followed by "_".
+func routePrefixes(name, toolName string) bool {
+	return len(toolName) > len(name) && toolName[len(name)] == '_' && strings.HasPrefix(toolName, name)
+}
+
+// longestRoute returns the route with the longest name under which toolName
+// falls. Of two equally long names the one listed first wins, so a named
+// backend wins over a passthrough's sub-backend (named registration is
+// explicit; passthrough surfacing is derivative).
+func longestRoute(toolName string, routes []route) (prefixMatch, bool) {
+	var best prefixMatch
+	found := false
+	for _, r := range routes {
+		if !routePrefixes(r.name, toolName) {
+			continue
+		}
+		length := len(r.name) + 1 // with the "_"
+		if !found || length > best.length {
+			best = prefixMatch{isNamed: r.named, name: r.name, backend: r.backend, length: length}
+			found = true
+		}
+	}
 	return best, found
 }
 
-// ListTools aggregates tools from all backends.
+// routesNested reports whether a route name starts another or two routes
+// share a name, or whether a passthrough reports no names at all. Only then
+// can a tool a backend lists be routed to another backend: a named backend
+// lists its tools under its own name, and a passthrough under the names it
+// reports in BackendSummaries, as the MCP adapter does. A passthrough that
+// reports none may list any name, so its tools are checked one by one.
+func routesNested(s *compositeState, routes []route) bool {
+	for _, b := range s.passthroughs {
+		if _, ok := b.(BackendSummarizer); !ok {
+			return true
+		}
+	}
+	for i, a := range routes {
+		for j, b := range routes {
+			if i != j && (a.name == b.name || routePrefixes(a.name, b.name)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// listingRoute returns the longest name of a passthrough's sub-backend under
+// which toolName falls: the backend that lists the tool.
+func listingRoute(toolName string, routes []route) string {
+	best := ""
+	for _, r := range routes {
+		if !r.named && len(r.name) > len(best) && routePrefixes(r.name, toolName) {
+			best = r.name
+		}
+	}
+	return best
+}
+
+// unreachableTool is a tool that a backend lists and that calls cannot
+// reach, because its name is routed to another backend.
+type unreachableTool struct {
+	backend  string // the backend that lists the tool
+	tool     string // the tool's name
+	routedTo string // the backend a call of the name is routed to
+}
+
+// maxUnreachableRemembered bounds the tools reportUnreachable remembers
+// across incomplete listings.
+const maxUnreachableRemembered = 1000
+
+// reportUnreachable logs the tools of a listing that calls cannot reach,
+// each once while it stays unreachable, and at most maxLoggedToolNames per
+// listing: a backend chooses its tool names and their number. After a
+// complete listing it remembers just the tools found; a listing that missed
+// a child, whose tools may still be unreachable, adds to what it remembers,
+// up to maxUnreachableRemembered tools.
+func (c *CompositeBackend) reportUnreachable(found []unreachableTool, complete bool) {
+	c.unreachableMu.Lock()
+	defer c.unreachableMu.Unlock()
+	if len(found) == 0 && len(c.unreachableLogged) == 0 {
+		return
+	}
+	current := make(map[unreachableTool]struct{}, len(found))
+	var fresh []unreachableTool
+	for _, u := range found {
+		current[u] = struct{}{}
+		if _, done := c.unreachableLogged[u]; !done {
+			fresh = append(fresh, u)
+		}
+	}
+	if !complete && len(c.unreachableLogged)+len(fresh) <= maxUnreachableRemembered {
+		for u := range c.unreachableLogged {
+			current[u] = struct{}{}
+		}
+	}
+	c.unreachableLogged = current
+	logger := c.logger.Load()
+	if logger == nil {
+		return
+	}
+	for i, u := range fresh {
+		if i == maxLoggedToolNames {
+			logger.Warn("more tools are not reachable: their names are routed to another backend",
+				"more", len(fresh)-i,
+			)
+			break
+		}
+		logger.Warn("tool is not reachable: its name is routed to another backend, rename one of the two backends to expose it",
+			"backend", u.backend,
+			"tool", loggedToolName(u.tool),
+			"routed_to", u.routedTo,
+		)
+	}
+}
+
+// ListTools aggregates tools from all backends. A tool whose name is routed
+// to another backend than the one that lists it is left out and logged:
+// calls of the name reach the other backend, so listing it would describe a
+// tool the name does not reach.
 func (c *CompositeBackend) ListTools(ctx context.Context) ([]ToolDescriptor, error) {
 	s := c.state.Load()
+
+	routes := routesOf(s)
+	// Only where one route's name starts another's can a listed tool be
+	// routed elsewhere. Most configurations have no such names, and the
+	// check per tool is skipped.
+	nested := routesNested(s, routes)
+	var unreachable []unreachableTool
+	complete := true // every child answered; see reportUnreachable
 
 	var all []ToolDescriptor
 
@@ -366,11 +492,19 @@ func (c *CompositeBackend) ListTools(ctx context.Context) ([]ToolDescriptor, err
 		b := s.backends[name]
 		tools, err := b.ListTools(ctx)
 		if err != nil {
+			complete = false
 			continue
 		}
 		for _, t := range tools {
+			full := name + "_" + t.Name
+			if nested {
+				if m, _ := longestRoute(full, routes); !m.isNamed || m.name != name {
+					unreachable = append(unreachable, unreachableTool{backend: name, tool: full, routedTo: m.name})
+					continue
+				}
+			}
 			all = append(all, ToolDescriptor{
-				Name:        name + "_" + t.Name,
+				Name:        full,
 				Description: t.Description,
 				InputSchema: t.InputSchema,
 				Backend:     t.Backend,
@@ -384,11 +518,23 @@ func (c *CompositeBackend) ListTools(ctx context.Context) ([]ToolDescriptor, err
 	for _, b := range s.passthroughs {
 		tools, err := b.ListTools(ctx)
 		if err != nil {
+			complete = false
 			continue
 		}
-		all = append(all, tools...)
+		if !nested {
+			all = append(all, tools...)
+			continue
+		}
+		for _, t := range tools {
+			if m, ok := longestRoute(t.Name, routes); ok && m.isNamed {
+				unreachable = append(unreachable, unreachableTool{backend: listingRoute(t.Name, routes), tool: t.Name, routedTo: m.name})
+				continue
+			}
+			all = append(all, t)
+		}
 	}
 
+	c.reportUnreachable(unreachable, complete)
 	return all, nil
 }
 
@@ -608,12 +754,32 @@ func (c *CompositeBackend) PromotedTools() []Promotion {
 		return nil
 	}
 
+	// A promotion whose canonical name is routed to another backend would
+	// advertise one backend's tool for calls that reach the other one;
+	// ListTools leaves such a tool out and logs it, and so does this, without
+	// logging it a second time.
+	routes := routesOf(s)
+	nested := routesNested(s, routes)
 	all := make([]Promotion, 0, len(s.backends)+len(s.passthroughs))
 	for _, name := range s.sortedNames() {
-		all = append(all, collect(s.backends[name])...)
+		for _, p := range collect(s.backends[name]) {
+			if nested {
+				if m, _ := longestRoute(p.Canonical, routes); !m.isNamed || m.name != name {
+					continue
+				}
+			}
+			all = append(all, p)
+		}
 	}
 	for _, b := range s.passthroughs {
-		all = append(all, collect(b)...)
+		for _, p := range collect(b) {
+			if nested {
+				if m, ok := longestRoute(p.Canonical, routes); ok && m.isNamed {
+					continue
+				}
+			}
+			all = append(all, p)
+		}
 	}
 
 	// Count bare names so we can detect cross-backend collisions.

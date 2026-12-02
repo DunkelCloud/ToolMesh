@@ -83,15 +83,18 @@ func NewHandler(exec *executor.Executor, back backend.ToolBackend, coercer *tsde
 		version = versioned.ToolSetVersion()
 	}
 
-	// Build the code mode parser with reverse name lookup from all registered tools
+	// The resolver decides which of two tools keeps a sandbox name they
+	// share (see sandboxNames) and labels the code runner's metrics.
+	resolver, _ := back.(backend.BackendNameResolver)
+
+	// Build the sandbox name table from all registered tools.
 	tools, _ := back.ListTools(context.Background())
-	parser := NewCodeModeParser(tools)
-	for sanitized, canonical := range parser.nameMap {
+	runner := NewCodeRunner(tools, resolver, exec, coercer, logger)
+	nameMap := runner.view.Load().nameMap
+	for sanitized, canonical := range nameMap {
 		logger.Debug("codeParser nameMap entry", "sanitized", sanitized, "canonical", canonical)
 	}
-	logger.Info("codeParser initialized", "nameMapSize", len(parser.nameMap), "toolCount", len(tools))
-
-	runner := NewCodeRunner(parser.nameMap, tools, exec, coercer, logger)
+	logger.Info("codeParser initialized", "nameMapSize", len(nameMap), "toolCount", len(tools))
 	if versioned != nil {
 		runner.followToolSet(versioned, version)
 	}
@@ -119,9 +122,6 @@ func NewHandler(exec *executor.Executor, back backend.ToolBackend, coercer *tsde
 		toolRequestGrant:   h.codeModeMetaTool(toolRequestGrant, h.handleRequestGrant),
 	}
 	runner.metrics = m
-	if resolver, ok := back.(backend.BackendNameResolver); ok {
-		runner.backends = resolver
-	}
 	runner.initSwallowedErrors(tools)
 	warnUnmatchedHintEntries(back, tools, logger)
 	return h
@@ -340,6 +340,10 @@ func (h *Handler) handleDiscoverTools(ctx context.Context, params map[string]any
 	if err != nil {
 		return nil, fmt.Errorf("list tools: %w", err)
 	}
+	// Every name printed below is a sandbox name, so a tool that lost its
+	// sandbox name to another tool is left out: under that name the sandbox
+	// reaches the other one.
+	tools = h.sandboxTools(tools)
 
 	// Filter tools by pattern, matched against the description and against
 	// both spellings of the name: the canonical one and the sanitized form
@@ -444,6 +448,16 @@ func (h *Handler) handleDiscoverTools(ctx context.Context, params map[string]any
 			contentKeyText: definitions,
 		}},
 	}, nil
+}
+
+// sandboxTools keeps the tools of a listing that a sandbox name reaches, by
+// the rule the code runner applies (see sandboxNames), in listing order.
+func (h *Handler) sandboxTools(tools []backend.ToolDescriptor) []backend.ToolDescriptor {
+	var resolver backend.BackendNameResolver
+	if h.codeRunner != nil {
+		resolver = h.codeRunner.backends
+	}
+	return newSandboxNames(tools, resolver).tools
 }
 
 // discoverErrorResult wraps a parameter validation message into an MCP error

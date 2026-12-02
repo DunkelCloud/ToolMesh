@@ -96,8 +96,7 @@ func TestCodeRunner_DiscoverSkipsUnrankedButDescribes(t *testing.T) {
 	mb := &mockToolBackend{tools: tools}
 	logger := handlerTestLogger()
 	exec := executor.New(nil, nil, mb, nil, nil, 120*time.Second, logger, nil, nil)
-	nameMap := map[string]string{testGitLabStatus: testGitLabStatus, testHealthTool: testHealthTool}
-	runner := NewCodeRunner(nameMap, tools, exec, nil, logger)
+	runner := NewCodeRunner(tools, nil, exec, nil, logger)
 
 	result, err := runner.Execute(testCtx(), `return toolmesh.discover("health status check").map(t => t.name).join(",");`)
 	if err != nil {

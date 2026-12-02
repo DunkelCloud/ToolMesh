@@ -100,6 +100,11 @@ type CodeRunner struct {
 	// refreshMu lets one run list the tools after a change while concurrent
 	// runs wait for its result instead of each listing them again.
 	refreshMu sync.Mutex
+	// reportedShadowed are the tools of the current tool set that lost
+	// their sandbox name to another tool and have been logged, so that a
+	// pair is logged once while it lasts, not at every change of the tool
+	// set. Guarded by refreshMu.
+	reportedShadowed map[nameCollision]struct{}
 
 	executor *executor.Executor
 	coercer  *tsdef.Coercer
@@ -134,8 +139,9 @@ type CodeRunner struct {
 	// value instead of an exception and may have carried on without the
 	// data. Set by NewHandler; nil records nothing.
 	metrics *metrics.Registry
-	// backends names the backend that owns a tool for the metrics' backend
-	// label. Set by NewHandler; nil labels every tool "unknown".
+	// backends names the backend that owns a tool: for the metrics' backend
+	// label and to decide which of two tools keeps a shared sandbox name
+	// (see sandboxNames). nil labels every tool "unknown".
 	backends backend.BackendNameResolver
 }
 
@@ -158,30 +164,24 @@ type toolView struct {
 	index           *toolindex.Index // BM25 index for toolmesh.discover()
 }
 
-// newToolView builds the view of tools, listed at the given version, under
-// the name map NewCodeModeParser built from them.
-func newToolView(version uint64, nameMap map[string]string, tools []backend.ToolDescriptor) *toolView {
-	descBySanitized := make(map[string]backend.ToolDescriptor, len(tools))
-	for _, t := range tools {
-		// Last entry wins on sanitized-name collisions, matching the
-		// nameMap construction in NewCodeModeParser.
-		descBySanitized[sanitizeName(t.Name)] = t
-	}
-
-	docs := make([]toolindex.Doc, 0, len(descBySanitized))
-	for sanitized, t := range descBySanitized {
+// newToolView builds the view of a name table, listed at the given version.
+// Name map, descriptors and index come from the same table, so discover()
+// and describe() show exactly the tools a sandbox name reaches.
+func newToolView(version uint64, names *sandboxNames) *toolView {
+	docs := make([]toolindex.Doc, 0, len(names.tools))
+	for _, t := range names.tools {
 		// Unranked tools stay callable and describable, but discover()
 		// never ranks them (see backend.ToolDescriptor.Unranked).
 		if t.Unranked {
 			continue
 		}
-		docs = append(docs, descriptorDoc(t, sanitized))
+		docs = append(docs, descriptorDoc(t, sanitizeName(t.Name)))
 	}
 
 	return &toolView{
 		version:         version,
-		nameMap:         nameMap,
-		descBySanitized: descBySanitized,
+		nameMap:         names.nameMap,
+		descBySanitized: names.descs,
 		index:           toolindex.Build(docs),
 	}
 }
@@ -270,18 +270,65 @@ func (r *CodeRunner) acquireSlot(ctx context.Context) (release func(), err error
 	}
 }
 
-// NewCodeRunner creates a CodeRunner with the given name mapping and executor.
-// The descriptors back the in-sandbox toolmesh.discover()/describe() helpers;
-// the BM25 index over them is built here, once per tool set. The tool set
-// stays fixed unless followToolSet ties the runner to a changing source.
-func NewCodeRunner(nameMap map[string]string, tools []backend.ToolDescriptor, exec *executor.Executor, coercer *tsdef.Coercer, logger *slog.Logger) *CodeRunner {
+// NewCodeRunner creates a CodeRunner over the given tools and executor. The
+// sandbox names come from the tools (see sandboxNames); resolver names the
+// backend that owns a tool and may be nil. The descriptors back the
+// in-sandbox toolmesh.discover()/describe() helpers; the BM25 index over
+// them is built here, once per tool set. The tool set stays fixed unless
+// followToolSet ties the runner to a changing source.
+func NewCodeRunner(tools []backend.ToolDescriptor, resolver backend.BackendNameResolver, exec *executor.Executor, coercer *tsdef.Coercer, logger *slog.Logger) *CodeRunner {
 	r := &CodeRunner{
 		executor: exec,
 		coercer:  coercer,
 		logger:   logger,
+		backends: resolver,
 	}
-	r.view.Store(newToolView(0, nameMap, tools))
+	names := newSandboxNames(tools, resolver)
+	r.view.Store(newToolView(0, names))
+	r.reportShadowed(context.Background(), names.shadowed)
 	return r
+}
+
+// msgShadowedTool is the warning for a tool that lost its sandbox name to
+// another tool.
+const msgShadowedTool = "tool is not reachable from execute_code: another tool has its sandbox name"
+
+// reportShadowed logs each tool that lost its sandbox name to another tool,
+// once while the pair lasts: a pair that was logged for the previous tool
+// set is not logged again. A backend chooses its tool names and their
+// number, so one tool set logs at most backend.MaxLoggedToolNames pairs,
+// and a name goes into the log cut to the length of a tool name in MCP.
+// The caller holds refreshMu or is the only one with access to r.
+func (r *CodeRunner) reportShadowed(ctx context.Context, shadowed []nameCollision) {
+	reported := make(map[nameCollision]struct{}, len(shadowed))
+	var fresh []nameCollision
+	for _, c := range shadowed {
+		reported[c] = struct{}{}
+		if _, done := r.reportedShadowed[c]; !done {
+			fresh = append(fresh, c)
+		}
+	}
+	r.reportedShadowed = reported
+	for i, c := range fresh {
+		if i == backend.MaxLoggedToolNames {
+			r.logger.WarnContext(ctx, "more tools are not reachable from execute_code: other tools have their sandbox names",
+				"more", len(fresh)-i,
+			)
+			break
+		}
+		fix := "rename one of the two backends to make both tools reachable"
+		if c.keptBackend != "" && c.keptBackend == c.shadowedBackend {
+			fix = "both tools belong to one backend; only renaming one of them there makes both reachable"
+		}
+		r.logger.WarnContext(ctx, msgShadowedTool,
+			"sandboxName", backend.LoggedToolName(c.name),
+			logKeyTool, backend.LoggedToolName(c.shadowed),
+			argNameBackend, c.shadowedBackend,
+			"keptBy", backend.LoggedToolName(c.kept),
+			"keptByBackend", c.keptBackend,
+			"fix", fix,
+		)
+	}
 }
 
 // followToolSet makes the runner pick up changes of src's tool set, such as
@@ -323,8 +370,10 @@ func (r *CodeRunner) currentView(ctx context.Context) *toolView {
 		r.logger.WarnContext(ctx, "execute_code: listing tools failed, keeping the previous tool set", outcomeError, err)
 		return v
 	}
-	next := newToolView(version, NewCodeModeParser(tools).nameMap, tools)
+	names := newSandboxNames(tools, r.backends)
+	next := newToolView(version, names)
 	r.view.Store(next)
+	r.reportShadowed(ctx, names.shadowed)
 	r.initSwallowedErrors(tools)
 	r.logger.InfoContext(ctx, "execute_code tool set changed",
 		"nameMapSize", len(next.nameMap), "toolCount", len(tools))

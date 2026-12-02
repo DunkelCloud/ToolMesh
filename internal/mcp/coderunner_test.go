@@ -67,15 +67,11 @@ func newTestCodeRunner(t *testing.T, mb *codeRunnerTestBackend) *CodeRunner {
 	t.Helper()
 	logger := handlerTestLogger()
 	exec := executor.New(nil, nil, mb, nil, nil, 120*time.Second, logger, nil, nil)
-	nameMap := map[string]string{
-		"test_foo": testToolFoo,
-		"test_bar": testToolBar,
-	}
 	tools, err := mb.ListTools(context.Background())
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	return NewCodeRunner(nameMap, tools, exec, nil, logger)
+	return NewCodeRunner(tools, nil, exec, nil, logger)
 }
 
 func testCtx() context.Context {
@@ -764,12 +760,9 @@ func TestCodeRunner_DiscoverToolsGuard_NotShadowedByRealTool(t *testing.T) {
 	mb := &codeRunnerTestBackend{}
 	logger := handlerTestLogger()
 	exec := executor.New(nil, nil, mb, nil, nil, 120*time.Second, logger, nil, nil)
-	const realDiscoverTool = "test:discover_tools"
-	nameMap := map[string]string{
-		"discover_tools": realDiscoverTool,
-	}
+	const realDiscoverTool = "discover_tools"
 	tools := []backend.ToolDescriptor{{Name: realDiscoverTool, Description: "real tool"}}
-	runner := NewCodeRunner(nameMap, tools, exec, nil, logger)
+	runner := NewCodeRunner(tools, nil, exec, nil, logger)
 
 	result, err := runner.Execute(testCtx(), `await toolmesh.discover_tools({foo: "bar"});`)
 	if err != nil {
@@ -779,7 +772,7 @@ func TestCodeRunner_DiscoverToolsGuard_NotShadowedByRealTool(t *testing.T) {
 		t.Fatalf("unexpected IsError: %v", result.Content)
 	}
 	if len(mb.calls) != 1 || mb.calls[0].ToolName != realDiscoverTool {
-		t.Errorf("expected 1 call to test:discover_tools, got %d calls: %v", len(mb.calls), mb.calls)
+		t.Errorf("expected 1 call to discover_tools, got %d calls: %v", len(mb.calls), mb.calls)
 	}
 }
 

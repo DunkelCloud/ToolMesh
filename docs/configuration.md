@@ -2057,6 +2057,7 @@ A REST backend in `backends.yaml` takes these keys under `options`:
 | `streaming_timeout` | `10m` | HTTP timeout of a streaming call (SSE), a Go duration. |
 | `blob_ttl` | `1h` | How long the download URL of a binary response stays valid. |
 | `max_response_size` | `10MB` | Largest non-binary response body the backend may return, a size such as `25MB` or `512KiB` (KB, MB and GB count in 1024). At most `100MB`; a larger value is clamped, with a warning. |
+| `sigv4_region` | the DADL's `auth.region` | Region a backend with `auth.type: sigv4` signs for. See [AWS Signature Version 4](#aws-signature-version-4). |
 
 ```yaml
 - name: osv
@@ -2066,7 +2067,7 @@ A REST backend in `backends.yaml` takes these keys under `options`:
     max_response_size: "50MB"
 ```
 
-A value that does not parse is reported at startup with a warning, and the default applies. A ToolMesh version that does not know an option ignores it.
+A value that does not parse is reported at startup with a warning, and the default applies; a malformed `sigv4_region` instead keeps the backend from loading, since its requests would be signed for the wrong region. A ToolMesh version that does not know an option ignores it.
 
 ### Response size
 
@@ -2103,6 +2104,64 @@ get_stats_contributors:
 - **What it does not do.** It repeats one request. It does not follow a `Location` header, call another endpoint or read a job state from the body; an API that hands out a job to poll is outside its scope.
 
 `not_ready_on` is a ToolMesh extension: DADL spec v0.2 does not define the key. A ToolMesh version that does not know it warns and ignores it, and the tool then returns the not-ready response as its result; a validator that checks strictly against the v0.2 schema rejects the file.
+
+### Path parameters with slashes
+
+A path parameter takes one segment of the path: a `/` in its value goes out encoded as `%2F`. Some APIs need a value that spans several segments, such as an S3 object key `reports/2026/q1.csv`. A placeholder written `{name+}` (a greedy label, the notation of the AWS API references: `/{Bucket}/{Key+}`) takes such a value. Its `/` stay separators, each segment between them is encoded like any path parameter, and a value with a `.` or `..` segment, also with white space around it, is refused, so it cannot walk up the path. An empty segment is refused too, so the value cannot start with `/` or hold `//`: a server that merges slashes would read `/bucket//` as `/bucket/`. A single trailing `/` (`reports/`, an S3 folder marker) is taken when the label ends the path. The parameter is declared as usual (`key: { type: string, in: path, required: true }`). A path has at most one greedy label, and it fills a whole segment: `/` before it, and `/`, `?` or the end of the path after it.
+
+```yaml
+requires:
+  features: [greedy_path]
+```
+
+`{name+}` is a ToolMesh extension: DADL spec v0.2 does not define it. A file with a greedy label must list `greedy_path` in `requires.features`, or it is refused when it is parsed, so that a ToolMesh version without the notation refuses the whole file instead of sending the placeholder as it stands. A greedy label must name a parameter of its tool declared with `in: path`.
+
+### AWS Signature Version 4
+
+S3, IAM and STS, and the object stores that speak the S3 API (Wasabi, MinIO, Cloudflare R2, Hetzner and Linode Object Storage, among others), take no token: the client signs every request with its secret key. A DADL declares this with `auth.type: sigv4`:
+
+```yaml
+requires:
+  features: [greedy_path]       # for {key+} below
+
+backend:
+  name: objects
+  type: rest
+  base_url: https://s3.eu-central-2.wasabisys.com
+  auth:
+    type: sigv4
+    access_key_credential: objects_access_key
+    secret_key_credential: objects_secret_key
+    session_token_credential: objects_session_token   # optional
+    region: eu-central-2
+    service: s3
+  tools:
+    list_objects:
+      method: GET
+      path: /{bucket}?list-type=2
+      access: read
+      params:
+        bucket: { type: string, in: path, required: true }
+        prefix: { type: string, in: query }
+    get_object:
+      method: GET
+      path: /{bucket}/{key+}
+      access: read
+      params:
+        bucket: { type: string, in: path, required: true }
+        key:    { type: string, in: path, required: true }
+```
+
+- **What happens.** ToolMesh signs each request with AWS Signature Version 4 (`AWS4-HMAC-SHA256`) for `region` and `service`, the signing name of the API (`s3`, `iam`, `sts`, ...). It sets `X-Amz-Date`, `X-Amz-Content-Sha256` (the hash of the body, which S3 and the IAM API of some S3-compatible stores require) and `Authorization`, with a session token also `X-Amz-Security-Token`. The signature covers method, path, query, the headers of the request, the idempotency key among them, and the hash of its body; the secret key never leaves ToolMesh. Path and query go out in the encoding the signature covers, the query parameters sorted. A retry is signed anew. A header value with a tab, a control character or a character outside ASCII is refused, since servers normalize such values differently.
+- **Credentials.** `access_key_credential` and `secret_key_credential` are required. `session_token_credential` is optional: temporary credentials from STS come with a token, long-term keys without one, and with no value in the store the request is signed without a token. The token is used without white space around it, as the transport sends it; one with white space inside is refused. S3 quotes the token in some error answers, as text and as hex bytes; ToolMesh replaces it there, and in the usual encodings of it, with `[REDACTED]` before the answer reaches the caller, a log or the audit trail. An `Accept-Encoding` of the DADL is not sent, so compressed answers are decompressed before they are searched. This holds for an API that quotes the token in these forms; it is no guarantee against an API that hides it. Successful answers are passed on as the API sent them: a tool that hands out credentials, such as STS `GetSessionToken` or `AssumeRole`, needs `response.redact`. The access key ID is not secret and is not replaced. As with the other auth types, a backend whose access key or secret key is not set sends its requests unsigned, which a bucket with public read access answers.
+- **Keys per user.** With `user_credentials`, list the access key and the secret key together, or neither: a pair of which one half comes from the user and the other from the instance is refused at load. A session token listed there is required like the keys, so list it only when every user stores temporary credentials, and only together with the keys. With the users' keys and no token listed, the instance's token is not sent. A call without the user's keys is not sent.
+- **Body.** A body that ToolMesh builds (JSON, form or multipart) is hashed, and the hash is signed. A `file_url` passed on as the raw body is streamed and goes out as `UNSIGNED-PAYLOAD`, which S3 accepts when the length is known; a source that answers without `Content-Length` is sent in chunks, and S3 refuses that. Over an `http` `base_url` such a body has no protection against changes on the way. For another service a streamed body is refused.
+- **Object keys.** An object key with `/` goes in a greedy label, `/{bucket}/{key+}` (see [Path parameters with slashes](#path-parameters-with-slashes)), which sends its `/` as `/`, the way the AWS SDKs do. For `s3` and its variants (`s3express`, `s3-outposts`, `s3-object-lambda`), a path with an encoded `/` (`%2F`) or a `.` or `..` segment is refused, signed or not: S3 knows no other reading for `%2F` than a separator, and a server that decodes the path first would take a bucket value `bucket/key` as an object, turning a bucket operation into an object operation. For other services an encoded `/` stays encoded. As with every path parameter, a value with `;` or `\` is refused, so keys with these characters cannot be addressed.
+- **Region.** `options.sigv4_region` in the `backends.yaml` entry replaces `auth.region`, for an entry whose `url` points to another region or provider than the DADL's (Cloudflare R2 signs for `auto`). A malformed region, or the option on a backend without `sigv4`, keeps the backend from loading.
+- **Responses.** S3, IAM and STS answer in XML, and the result is that text. `result_path` and `transform` read JSON and leave it as it is; a tool with `response.redact` fails on it instead of passing it on unredacted.
+- **What it does not do.** No presigned URLs, no `aws-chunked` signing of a streamed body (it goes out as `UNSIGNED-PAYLOAD`), no bucket in the host name (the bucket is part of the path), no renewal of temporary credentials, and no AWS credential chain such as instance roles or profiles: the keys come from the credential store.
+
+`auth.type: sigv4` is a ToolMesh extension: DADL spec v0.2 does not define it. A ToolMesh version without it refuses the file, as the spec requires for an `auth.type` it does not implement, instead of calling the API unsigned. A validator that checks strictly against the v0.2 schema rejects the file.
 
 ### Resumable uploads
 

@@ -201,7 +201,7 @@ type healthAttempt struct {
 // healthAttempt sends the check request once and reads at most
 // maxHealthBodyBytes of the response.
 func (a *RESTAdapter) healthAttempt(ctx context.Context, tool *dadl.ToolDef) healthAttempt {
-	req, err := a.buildHTTPRequest(ctx, tool, map[string]any{})
+	req, err := a.buildHTTPRequest(ctx, tool, map[string]any{}, "")
 	if err != nil {
 		return healthAttempt{err: err, setup: true}
 	}
@@ -214,6 +214,7 @@ func (a *RESTAdapter) healthAttempt(ctx context.Context, tool *dadl.ToolDef) hea
 	if err != nil {
 		return healthAttempt{err: fmt.Errorf("read response: %w", err)}
 	}
+	body = a.auth.RedactEchoedCredentials(resp, body)
 	at := healthAttempt{status: resp.StatusCode, body: body, sent: sentRequest(resp)}
 	if len(body) > maxHealthBodyBytes {
 		at.body, at.truncated = body[:maxHealthBodyBytes], true

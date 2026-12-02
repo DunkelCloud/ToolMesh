@@ -840,6 +840,9 @@ func validateCredentialNames(auth AuthConfig) error {
 		{"auth.client_secret_credential", auth.ClientSecretCredential},
 		{"auth.refresh_token_credential", auth.RefreshTokenCredential},
 		{"auth.service_account_credential", auth.ServiceAccountCredential},
+		{"auth.access_key_credential", auth.AccessKeyCredential},
+		{"auth.secret_key_credential", auth.SecretKeyCredential},
+		{"auth.session_token_credential", auth.SessionTokenCredential},
 	}
 	if auth.Login != nil {
 		walkCredentialRefs(auth.Login.Body, func(name string) {
@@ -886,6 +889,10 @@ func staticCredentialRefs(auth AuthConfig) []credentialRef {
 		if auth.Login != nil {
 			walkCredentialRefs(auth.Login.Body, func(name string) { add("auth.login.body", name) })
 		}
+	case authTypeSigV4:
+		add("auth.access_key_credential", auth.AccessKeyCredential)
+		add("auth.secret_key_credential", auth.SecretKeyCredential)
+		add("auth.session_token_credential", auth.SessionTokenCredential)
 	}
 	return refs
 }

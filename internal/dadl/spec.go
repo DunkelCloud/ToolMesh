@@ -295,7 +295,7 @@ func (r *ResponseConfig) FileURLTTL() time.Duration {
 
 // AuthConfig describes how to authenticate with the REST API.
 type AuthConfig struct {
-	Type       string `yaml:"type"`        // bearer, oauth2, session, apikey, basic
+	Type       string `yaml:"type"`        // bearer, oauth2, session, apikey, basic, sigv4
 	Credential string `yaml:"credential"`  // logical name for CredentialStore
 	InjectInto string `yaml:"inject_into"` // header, query
 	HeaderName string `yaml:"header_name"` // e.g. "Authorization"
@@ -325,6 +325,16 @@ type AuthConfig struct {
 	AuthorizeURL        string            `yaml:"authorize_url"`
 	AuthorizationParams map[string]string `yaml:"authorization_params"`
 	RedirectURI         string            `yaml:"redirect_uri"`
+	// sigv4 (AWS Signature Version 4, a ToolMesh extension that DADL spec
+	// v0.2 does not define): the access key and secret key sign every
+	// request for Region and Service (the signing name: s3, iam, sts, ...).
+	// SessionTokenCredential is optional and holds the token of temporary
+	// credentials.
+	AccessKeyCredential    string `yaml:"access_key_credential"`
+	SecretKeyCredential    string `yaml:"secret_key_credential"`
+	SessionTokenCredential string `yaml:"session_token_credential"`
+	Region                 string `yaml:"region"`
+	Service                string `yaml:"service"`
 	// Session
 	Login   *SessionLogin  `yaml:"login"`
 	Inject  []InjectRule   `yaml:"inject"`

@@ -975,6 +975,12 @@ func loadRESTBackendsInto(named map[string]backend.ToolBackend, backendsConfigPa
 		if entry.URL != "" {
 			spec.Backend.BaseURL = entry.URL
 		}
+		// A sigv4 backend signs for the region the entry sets, which goes
+		// with its url.
+		if err := dadl.SetSigV4Region(spec, entry.Options[dadl.OptionSigV4Region]); err != nil {
+			logger.Error("failed to create REST adapter", "name", entry.Name, "error", err)
+			continue
+		}
 
 		// Override backend name from backends.yaml if it differs
 		if entry.Name != "" && entry.Name != spec.Backend.Name {

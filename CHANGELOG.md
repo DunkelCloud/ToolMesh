@@ -384,6 +384,14 @@ for the full narrative and details.
 
 ### Fixed
 
+- A policy's refusal in a preflight is no longer logged as the warning
+  `policy rejected request`, only at debug level as `policy rejected
+  preflight`. Until now one overview of `tell_me_my_rights` wrote a warning
+  for every tool a policy refuses the caller, and a refused call wrote more
+  warnings while ToolMesh looked for kits that would lift the refusal. A
+  refused call now logs one warning of the gate. See
+  [Gate Policies](docs/configuration.md#gate-policies).
+
 - Two tools whose names become the same name in `execute_code`, such as
   `notes-app_read` and `notes_app_read` (both `toolmesh.notes_app_read`),
   no longer depend on the order in which they are listed: the tool of the

@@ -138,7 +138,8 @@ func (g *Gate) Name() string {
 //
 // A preflight (gctx.Preflight) asks the policies without a call behind it:
 // it is not recorded for rate limiting, so that a caller's lookups do not
-// count as calls.
+// count as calls, and a refusal is logged at debug level only (see
+// logRejection).
 func (g *Gate) Evaluate(gctx GateContext) (*EvalResult, error) {
 	// Record the request once for rate limiting, separate from the Check call
 	// exposed to policies (which is read-only to prevent counter pollution).
@@ -155,12 +156,7 @@ func (g *Gate) Evaluate(gctx GateContext) (*EvalResult, error) {
 		}
 		policyMods, err := g.evalPolicy(p, gctx)
 		if err != nil {
-			g.logger.Warn("policy rejected request",
-				"policy", p.name,
-				"tool", gctx.Tool,
-				"user", gctx.User.UserID,
-				"error", err,
-			)
+			g.logRejection(p.name, gctx, err)
 			return &EvalResult{Allowed: false, Policy: p.name, Reason: fmt.Sprintf("policy %s: %s", p.name, err)}, nil
 		}
 		if len(policyMods) > 0 {
@@ -168,6 +164,31 @@ func (g *Gate) Evaluate(gctx GateContext) (*EvalResult, error) {
 		}
 	}
 	return &EvalResult{Allowed: true, Modifications: mods, Skipped: skipped}, nil
+}
+
+// Log messages of a policy's refusal.
+const (
+	msgPolicyRejectedRequest   = "policy rejected request"
+	msgPolicyRejectedPreflight = "policy rejected preflight"
+)
+
+// logRejection logs the refusal of the policy: a call's as a warning, a
+// preflight's at debug level under a message of its own. A preflight is no
+// call, and one overview of tell_me_my_rights asks the policies about every
+// tool the caller may use, so its refusals as warnings would bury the
+// refusals of calls.
+func (g *Gate) logRejection(policy string, gctx GateContext, err error) {
+	attrs := []any{
+		"policy", policy,
+		"tool", gctx.Tool,
+		"user", gctx.User.UserID,
+		"error", err,
+	}
+	if gctx.Preflight {
+		g.logger.Debug(msgPolicyRejectedPreflight, attrs...)
+		return
+	}
+	g.logger.Warn(msgPolicyRejectedRequest, attrs...)
 }
 
 // gatePolicyTimeout is the maximum time a gate policy may run before being interrupted.

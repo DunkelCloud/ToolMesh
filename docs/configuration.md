@@ -968,6 +968,12 @@ Policies load at startup. The log shows one line `loaded policy` per file,
 and a warning for every tool-name literal in a policy that matches no
 registered tool, a branch that would never fire.
 
+A policy's refusal of a call is logged as the warning `policy rejected
+request`, with the policy, the tool, the user and the error. A refusal in a
+preflight is logged at debug level only, as `policy rejected preflight`:
+one overview of `tell_me_my_rights` asks the policies about every tool the
+caller may use.
+
 **Directives.** A policy declares how it relates to kits in its header
 comment, the comment lines at the top of the file before the first line of
 code, with a line of the form:

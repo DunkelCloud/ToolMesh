@@ -425,7 +425,7 @@ func TestCodeRunner_SandboxDiscover_ShowsAccess(t *testing.T) {
 		{Name: "dns:delete_zone", Description: "Delete a DNS zone", Backend: "rest:dns", Access: "dangerous"},
 		{Name: "dns:list_zones", Description: "List DNS zones", Backend: "rest:dns"},
 	}
-	runner := NewCodeRunner(map[string]string{"dns_delete_zone": "dns:delete_zone", "dns_list_zones": "dns:list_zones"}, tools, exec, nil, logger)
+	runner := NewCodeRunner(tools, nil, exec, nil, logger)
 
 	result, err := runner.Execute(testCtx(), `return toolmesh.discover("dns zone").map(d => d.name + "=" + (d.access || "none"));`)
 	if err != nil {
@@ -456,7 +456,7 @@ func TestCodeRunner_SandboxDescribe(t *testing.T) {
 			schemaKeyRequired: []any{testParamCity},
 		},
 	}}
-	runner := NewCodeRunner(map[string]string{"test_weather": "test:weather"}, tools, exec, nil, logger)
+	runner := NewCodeRunner(tools, nil, exec, nil, logger)
 
 	t.Run("describe returns schema and metadata", func(t *testing.T) {
 		result, err := runner.Execute(testCtx(), `return toolmesh.describe("test_weather");`)

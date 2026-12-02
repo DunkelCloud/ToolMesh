@@ -384,6 +384,24 @@ for the full narrative and details.
 
 ### Fixed
 
+- Two tools whose names become the same name in `execute_code`, such as
+  `notes-app_read` and `notes_app_read` (both `toolmesh.notes_app_read`),
+  no longer depend on the order in which they are listed: the tool of the
+  backend with the longer name keeps the name, the log warns about the
+  other, and `discover_tools`, `toolmesh.discover`, `toolmesh.describe` and
+  `tell_me_my_rights` show only the tool the name reaches. Until now the
+  tool listed last took the name, so with rights to both backends a script
+  could send its arguments to another tool than the one `discover_tools`
+  described, for example after an MCP server added a tool while ToolMesh
+  ran. See [MCP server backends](docs/configuration.md#mcp-server-backends).
+- A tool whose name is routed to another backend than the one that lists
+  it is no longer listed or promoted, whatever the transports of the two
+  backends: with a REST backend `git_hub`, a tool `hub_search` that the
+  MCP backend `git` offers. Calls of `git_hub_search` always reached `git_hub`, but
+  discovery showed the description and input schema of the MCP server's
+  tool. The log names such a tool with the warning `tool is not reachable:
+  its name is routed to another backend`, as it did for two MCP backends.
+
 - `POST /files/upload` no longer breaks off a large file on a slow
   connection after 30 seconds, the read timeout of the server: an
   authenticated upload now has 10 minutes to send its body.

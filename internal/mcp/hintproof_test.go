@@ -83,8 +83,7 @@ func newProofBackend(t *testing.T, day time.Time) (*proofBackend, *executor.Exec
 func newProofRunner(t *testing.T, day time.Time) (*CodeRunner, *proofBackend) {
 	t.Helper()
 	b, exec, tools := newProofBackend(t, day)
-	nameMap := map[string]string{sanitizeName(testToolFoo): testToolFoo, sanitizeName(testToolBar): testToolBar}
-	return NewCodeRunner(nameMap, tools, exec, nil, handlerTestLogger()), b
+	return NewCodeRunner(tools, nil, exec, nil, handlerTestLogger()), b
 }
 
 func calledTools(b *proofBackend) []string {

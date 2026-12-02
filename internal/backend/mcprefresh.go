@@ -535,6 +535,17 @@ func loggedToolNames(names []string) []string {
 	return out
 }
 
+// MaxLoggedToolNames bounds how many tool names, or log lines about one
+// tool each, a single event writes to the log: a backend chooses the names
+// and their number.
+const MaxLoggedToolNames = maxLoggedToolNames
+
+// LoggedToolName returns a tool name as it goes into a log line: no more
+// than the 128 bytes MCP lets a tool name be.
+func LoggedToolName(name string) string {
+	return loggedToolName(name)
+}
+
 // loggedToolName returns a tool name as it goes into a log line: no more
 // than maxLoggedToolNameLen bytes of it.
 func loggedToolName(name string) string {

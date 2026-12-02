@@ -77,23 +77,169 @@ const (
 	jsonTypeNull    = "null"
 )
 
-// CodeModeParser maintains a reverse lookup from sanitized JS names back to
-// canonical tool names. Used by CodeRunner for name resolution and by
-// GenerateToolDefinitions for discover_tools output.
-type CodeModeParser struct {
-	// nameMap maps sanitized names (e.g. "memorizer_knowledge_status")
-	// back to canonical tool names (e.g. "memorizer:knowledge_status").
+// sandboxNames is the name table of the execute_code sandbox: the tool a
+// script reaches as toolmesh.<name>. A tool's sandbox name is its canonical
+// name with every character outside [A-Za-z0-9_] replaced by "_" (see
+// sanitizeName), so two tools can share one: "notes-app_read" (tool read of
+// backend notes-app) and "notes_app_read" (tool app_read of backend notes)
+// are both toolmesh.notes_app_read. A shared name goes to one of
+// them by a fixed rule (see takesSandboxName), whatever order the tools are
+// listed in; the other cannot be called from the sandbox. discover_tools,
+// toolmesh.discover, toolmesh.describe and tell_me_my_rights show the tools
+// of the table only, so that every name they print reaches the tool they
+// describe.
+type sandboxNames struct {
+	// nameMap maps a sandbox name (e.g. "memorizer_knowledge_status") to
+	// the canonical name of the tool it reaches (e.g.
+	// "memorizer:knowledge_status").
 	nameMap map[string]string
+	// descs maps a sandbox name to the descriptor of the tool it reaches.
+	descs map[string]backend.ToolDescriptor
+	// tools are the tools a sandbox name reaches, in listing order.
+	tools []backend.ToolDescriptor
+	// shadowed lists each tool that lost its sandbox name to another tool.
+	shadowed []nameCollision
 }
 
-// NewCodeModeParser creates a parser with a reverse name lookup built from
-// the registered tool descriptors.
-func NewCodeModeParser(tools []backend.ToolDescriptor) *CodeModeParser {
-	m := make(map[string]string, len(tools))
-	for _, t := range tools {
-		m[sanitizeName(t.Name)] = t.Name
+// nameCollision is a tool that lost its sandbox name to another tool.
+type nameCollision struct {
+	name            string // the sandbox name both tools share
+	kept            string // canonical name of the tool the sandbox name reaches
+	keptBackend     string // its backend; "" when no backend claims it
+	shadowed        string // canonical name of the tool that lost the name
+	shadowedBackend string // its backend; "" when no backend claims it
+}
+
+// nameCandidate is one of the tools that share a sandbox name.
+type nameCandidate struct {
+	at      int    // position of the tool in the listing
+	tool    string // canonical name of the tool
+	owner   string // backend that owns the tool
+	ownerOK bool   // whether a backend claims the tool
+}
+
+// newSandboxNames builds the name table of a tool listing. resolver names
+// the backend that owns a tool, which decides who keeps a shared name; with
+// a nil resolver the tie-break of takesSandboxName decides alone. Two
+// entries with the same canonical name are one tool to the sandbox, which
+// calls it by that name; the later entry's descriptor is kept. The work is
+// linear in the length of the listing, also when a backend lists many tools
+// with one sandbox name.
+func newSandboxNames(tools []backend.ToolDescriptor, resolver backend.BackendNameResolver) *sandboxNames {
+	// last is the position of the last entry of each canonical name, the
+	// entry that stands for the tool.
+	last := make(map[string]int, len(tools))
+	for i, t := range tools {
+		last[t.Name] = i
 	}
-	return &CodeModeParser{nameMap: m}
+
+	// holder is the position of the tool that holds a sandbox name;
+	// contested collects the positions of all tools of a name that more
+	// than one tool maps to.
+	holder := make(map[string]int, len(last))
+	var contested map[string][]int
+	for i, t := range tools {
+		if last[t.Name] != i {
+			continue
+		}
+		name := sanitizeName(t.Name)
+		first, taken := holder[name]
+		if !taken {
+			holder[name] = i
+			continue
+		}
+		if contested == nil {
+			contested = make(map[string][]int)
+		}
+		if _, ok := contested[name]; !ok {
+			contested[name] = []int{first}
+		}
+		contested[name] = append(contested[name], i)
+	}
+
+	var shadowed []nameCollision
+	for name, group := range contested {
+		cands := make([]nameCandidate, len(group))
+		for j, at := range group {
+			cands[j] = nameCandidate{at: at, tool: tools[at].Name}
+			if resolver != nil {
+				cands[j].owner, cands[j].ownerOK = resolver.ResolveBackendName(cands[j].tool)
+			}
+		}
+		win := cands[0]
+		for _, c := range cands[1:] {
+			if takesSandboxName(name, c, win) {
+				win = c
+			}
+		}
+		holder[name] = win.at
+		for _, c := range cands {
+			if c.at == win.at {
+				continue
+			}
+			shadowed = append(shadowed, nameCollision{
+				name:            name,
+				kept:            win.tool,
+				keptBackend:     win.owner,
+				shadowed:        c.tool,
+				shadowedBackend: c.owner,
+			})
+		}
+	}
+	sort.Slice(shadowed, func(i, j int) bool {
+		a, b := shadowed[i], shadowed[j]
+		if a.name != b.name {
+			return a.name < b.name
+		}
+		return a.shadowed < b.shadowed
+	})
+
+	names := &sandboxNames{
+		nameMap:  make(map[string]string, len(holder)),
+		descs:    make(map[string]backend.ToolDescriptor, len(holder)),
+		tools:    make([]backend.ToolDescriptor, 0, len(holder)),
+		shadowed: shadowed,
+	}
+	for i, t := range tools {
+		if last[t.Name] != i {
+			continue
+		}
+		name := sanitizeName(t.Name)
+		if holder[name] != i {
+			continue
+		}
+		names.nameMap[name] = t.Name
+		names.descs[name] = t
+		names.tools = append(names.tools, t)
+	}
+	return names
+}
+
+// takesSandboxName reports whether tool a takes the sandbox name it shares
+// with tool b. The tool of the backend with the
+// longer name wins, as the composite routes a canonical name to the backend
+// with the longest name that starts it: toolmesh.notes_app_read reaches the
+// tool read of notes-app, not the tool app_read of notes. A tool no
+// backend claims loses to one a backend claims. Between tools of backends
+// whose names are equally long, among them two tools of one backend, the
+// tool whose canonical name is the sandbox name itself wins, then the
+// canonical name that sorts first. The order is total, so the winner does
+// not depend on the order of the listing.
+func takesSandboxName(name string, a, b nameCandidate) bool {
+	aLen, bLen := -1, -1
+	if a.ownerOK {
+		aLen = len(a.owner)
+	}
+	if b.ownerOK {
+		bLen = len(b.owner)
+	}
+	if aLen != bLen {
+		return aLen > bLen
+	}
+	if aExact, bExact := a.tool == name, b.tool == name; aExact != bExact {
+		return aExact
+	}
+	return a.tool < b.tool
 }
 
 // grantNotes maps a canonical tool name to the kits that cover a tool the

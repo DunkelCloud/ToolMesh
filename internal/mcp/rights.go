@@ -202,6 +202,12 @@ func (h *Handler) rights(ctx context.Context, params map[string]any) (answer *ri
 	if lerr != nil {
 		return nil, fmt.Sprintf("%s: list tools: %s", toolTellMeMyRights, lerr)
 	}
+	// The answer names tools as discover_tools does, by sandbox name, so it
+	// covers the tools those names reach and resolves a name the way the
+	// sandbox does. A promoted alias is the one name that reaches a tool
+	// outside the sandbox; preflight looks it up in the full listing.
+	listed := all
+	all = h.sandboxTools(all)
 
 	answer = &rightsAnswer{Caller: uc.UserID, Note: rightsNote}
 	if !h.executor.Authorizes() {
@@ -216,7 +222,7 @@ func (h *Handler) rights(ctx context.Context, params map[string]any) (answer *ri
 	}
 	switch {
 	case len(names) > 0:
-		h.preflight(ctx, uc, all, names, answer, kitsUsed)
+		h.preflight(ctx, uc, all, listed, names, answer, kitsUsed)
 	case backendName != "":
 		h.backendRights(ctx, uc, all, backendName, answer, kitsUsed)
 	default:
@@ -283,8 +289,14 @@ func formatRemaining(d time.Duration) string {
 // preflight gives the verdict for each named tool and the bundle of kits
 // that covers the escalatable ones. A built-in tool the handler offers is
 // allowed: HandleToolCall dispatches it itself, without the authorization
-// and the policies of the executor.
-func (h *Handler) preflight(ctx context.Context, uc *userctx.UserContext, all []backend.ToolDescriptor, names []string, answer *rightsAnswer, kitsUsed map[string]bool) {
+// and the policies of the executor. all are the tools a sandbox name
+// reaches, by which a name is resolved. Two kinds of name are no sandbox
+// names and are resolved in listed, every tool the backends list, to the
+// tool a direct call reaches, whether a sandbox name reaches it or not: a
+// promoted alias, and a name with a character a sandbox name cannot have.
+// A name of the sandbox's form that is at once the sandbox name of one tool
+// and the full name of another is answered for the first.
+func (h *Handler) preflight(ctx context.Context, uc *userctx.UserContext, all, listed []backend.ToolDescriptor, names []string, answer *rightsAnswer, kitsUsed map[string]bool) {
 	const (
 		unknownTool = -1 // at: no offered built-in or backend tool has the name
 		builtinTool = -2 // at: a built-in tool the handler offers
@@ -298,16 +310,37 @@ func (h *Handler) preflight(ctx context.Context, uc *userctx.UserContext, all []
 	}
 	found := make([]backend.ToolDescriptor, 0, len(names))
 	at := make([]int, len(names)) // index into found, or unknownTool or builtinTool
+	// byCanonical holds listed by canonical name, built for the first
+	// name that is no sandbox name.
+	var byCanonical map[string]backend.ToolDescriptor
 	for i, n := range names {
 		name := n
+		direct := false // a name that is no sandbox name
 		if h.aliasResolver != nil {
 			name = h.aliasResolver.ResolveAlias(name)
+			direct = name != n
 		}
+		direct = direct || name != sanitizeName(name)
 		if h.offersBuiltinTool(name) {
 			at[i] = builtinTool
 			continue
 		}
-		d, ok := byName[name]
+		var (
+			d  backend.ToolDescriptor
+			ok bool
+		)
+		if direct {
+			if byCanonical == nil {
+				byCanonical = make(map[string]backend.ToolDescriptor, len(listed))
+				for _, t := range listed {
+					byCanonical[t.Name] = t
+				}
+			}
+			d, ok = byCanonical[name]
+		}
+		if !ok {
+			d, ok = byName[name]
+		}
 		if !ok {
 			d, ok = byName[sanitizeName(name)]
 		}

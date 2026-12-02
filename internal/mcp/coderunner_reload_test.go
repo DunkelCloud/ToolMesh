@@ -384,7 +384,7 @@ func (s *fakeToolSource) set(err error, names ...string) {
 func newFollowingRunner(src *fakeToolSource) *CodeRunner {
 	version := src.ToolSetVersion()
 	tools, _ := src.ListTools(context.Background())
-	r := NewCodeRunner(NewCodeModeParser(tools).nameMap, tools, nil, nil, newQuietMCPLogger())
+	r := NewCodeRunner(tools, nil, nil, nil, newQuietMCPLogger())
 	r.followToolSet(src, version)
 	return r
 }

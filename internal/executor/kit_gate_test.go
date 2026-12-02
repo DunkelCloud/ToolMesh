@@ -16,6 +16,7 @@ package executor
 
 import (
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -66,6 +67,12 @@ var kitTestPolicies = map[string]string{
 // policies (file name → source) into a gate pipeline.
 func newKitGate(t *testing.T, policies map[string]string) *gate.Pipeline {
 	t.Helper()
+	return newKitGateLogged(t, policies, newTestLogger())
+}
+
+// newKitGateLogged is newKitGate with the gate logging to logger.
+func newKitGateLogged(t *testing.T, policies map[string]string, logger *slog.Logger) *gate.Pipeline {
+	t.Helper()
 	src, err := os.ReadFile(filepath.Join(prodAccessPolicyDir, prodAccessPolicyFile)) //nolint:gosec // G304: fixed path inside the repository
 	if err != nil {
 		t.Fatalf("read example policy: %v", err)
@@ -80,7 +87,7 @@ func newKitGate(t *testing.T, policies map[string]string) *gate.Pipeline {
 	for name, source := range policies {
 		write(name, source)
 	}
-	g, err := gate.New(dir, newTestLogger())
+	g, err := gate.New(dir, logger)
 	if err != nil {
 		t.Fatalf("gate.New: %v", err)
 	}

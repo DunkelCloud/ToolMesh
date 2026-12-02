@@ -15,7 +15,11 @@
 package executor
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
+	"log/slog"
 	"maps"
 	"slices"
 	"strings"
@@ -138,6 +142,112 @@ func TestAssessTools_PreflightSeesFlag(t *testing.T) {
 	res, err = exec.ExecuteTool(callerCtx(dave), ExecuteToolRequest{ToolName: testGraylogSearch, Params: map[string]any{paramReason: "audit"}})
 	if err != nil || res.IsError {
 		t.Errorf("call with a reason = %q, %v; want it to pass", resultText(res), err)
+	}
+}
+
+// Messages of the gate's log lines for a policy's refusal.
+const (
+	gateMsgRefusal          = "policy rejected request"
+	gateMsgPreflightRefusal = "policy rejected preflight"
+)
+
+// gateLogLine is a line of the gate's JSON log.
+type gateLogLine struct {
+	Level  string `json:"level"`
+	Msg    string `json:"msg"`
+	Policy string `json:"policy"`
+	Tool   string `json:"tool"`
+	User   string `json:"user"`
+}
+
+// takeGateLog decodes the gate's log lines in buf and empties it. It
+// returns the warnings and how many refusals of a preflight the gate logged
+// at debug level.
+func takeGateLog(t *testing.T, buf *bytes.Buffer) (warnings []gateLogLine, preflights int) {
+	t.Helper()
+	sc := bufio.NewScanner(bytes.NewReader(buf.Bytes()))
+	for sc.Scan() {
+		var l gateLogLine
+		if err := json.Unmarshal(sc.Bytes(), &l); err != nil {
+			t.Fatalf("log line %q: %v", sc.Text(), err)
+		}
+		switch {
+		case l.Level == slog.LevelWarn.String():
+			warnings = append(warnings, l)
+		case l.Level == slog.LevelDebug.String() && l.Msg == gateMsgPreflightRefusal:
+			preflights++
+		}
+	}
+	buf.Reset()
+	return warnings, preflights
+}
+
+// TestPreflightRefusalsNotWarned: the preflights behind an overview of the
+// rights, the coverage of a kit and the kits named for a refused call log
+// the policies' refusals at debug level only; the verdicts stay as they
+// were. A call the gate refuses logs exactly one warning of the gate, which
+// names the policy, the tool and the user.
+func TestPreflightRefusalsNotWarned(t *testing.T) {
+	policies := withPolicies(map[string]string{policyFrozen: policyFrozenSource})
+	exec, _ := newKitGateExecutor(t, policies)
+	var buf bytes.Buffer
+	exec.gate = newKitGateLogged(t, policies, slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	buf.Reset() // the "loaded policy" lines
+	dave := kitCaller(testUserDave, prodClassRestricted)
+	bob := kitCaller(testUserBob, prodClassRestricted)
+	kits := exec.Kits()
+	k := slices.IndexFunc(kits, func(k authz.Kit) bool { return k.Name == testKitGraylogWrite })
+	if k < 0 {
+		t.Fatalf("kit %s not in %+v", testKitGraylogWrite, kits)
+	}
+	all, err := exec.backend.ListTools(context.Background())
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+
+	steps := []struct {
+		name  string
+		run   func()
+		warns int
+	}{
+		{"overview of the rights", func() {
+			r := exec.AssessTools(context.Background(), dave, descriptors(testGraylogSearch, testGraylogDelete), true)
+			if r[0].Verdict != VerdictAllowed || r[1].Verdict != VerdictDenied || !strings.HasSuffix(r[1].PolicyRefusal, policyFrozen+": "+reasonFrozen) {
+				t.Errorf("rights = %+v, want %s allowed and %s denied by %s", r, testGraylogSearch, testGraylogDelete, policyFrozen)
+			}
+		}, 0},
+		{"coverage of a kit", func() {
+			if cov := exec.KitCoverage(context.Background(), dave, kits[k], all); len(cov) != 1 || cov[0].Tools != 1 || cov[0].New != 0 {
+				t.Errorf("coverage = %+v, want the write tool and nothing new: the kit does not lift %s", cov, policyFrozen)
+			}
+		}, 0},
+		{"call refused by the gate", func() {
+			if res, err := exec.ExecuteTool(callerCtx(dave), ExecuteToolRequest{ToolName: testGraylogDelete}); err != nil || !res.IsError {
+				t.Errorf("call = %q, %v; want the gate's refusal", resultText(res), err)
+			}
+		}, 1},
+		{"call denied by the authorizer", func() {
+			if res, err := exec.ExecuteTool(callerCtx(bob), ExecuteToolRequest{ToolName: testGraylogDelete}); err != nil || !res.IsError {
+				t.Errorf("call = %q, %v; want the authorizer's denial", resultText(res), err)
+			}
+		}, 0},
+	}
+	for _, s := range steps {
+		s.run()
+		warnings, preflights := takeGateLog(t, &buf)
+		if preflights == 0 {
+			t.Errorf("%s: no refusal of a preflight logged at debug level, want the preflights to have asked the policies", s.name)
+		}
+		if len(warnings) != s.warns {
+			t.Errorf("%s: the gate logged the warnings %+v, want %d", s.name, warnings, s.warns)
+			continue
+		}
+		want := gateLogLine{Level: slog.LevelWarn.String(), Msg: gateMsgRefusal, Policy: policyFrozen, Tool: testGraylogDelete, User: testUserDave}
+		for _, w := range warnings {
+			if w != want {
+				t.Errorf("%s: warning %+v, want %+v", s.name, w, want)
+			}
+		}
 	}
 }
 

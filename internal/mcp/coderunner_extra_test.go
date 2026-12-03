@@ -41,7 +41,7 @@ func TestExtractJSValue(t *testing.T) {
 	v := extractJSValue(rt, r)
 	exp := v.Export()
 	m, ok := exp.(map[string]any)
-	if !ok || m["x"] != float64(1) {
+	if !ok || m["x"] != int64(1) {
 		t.Errorf("parsed: got %T %v", exp, exp)
 	}
 
@@ -60,5 +60,9 @@ func TestExtractJSValue(t *testing.T) {
 	v3 := extractJSValue(rt, r3)
 	if v3 == goja.Undefined() {
 		t.Error("expected non-undefined for image-only content")
+	}
+	// The raw result keeps the names of its fields.
+	if data := v3.ToObject(rt).Get("Content").ToObject(rt).Get("0").ToObject(rt).Get("data"); data.String() != "abc" {
+		t.Errorf("image-only content: Content[0].data = %v, want abc", data)
 	}
 }

@@ -27,11 +27,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
-	"unicode"
+	"unicode/utf8"
 
 	"github.com/DunkelCloud/ToolMesh/internal/blob"
 	"github.com/DunkelCloud/ToolMesh/internal/composite"
@@ -740,9 +741,9 @@ func (a *RESTAdapter) included(name string) bool {
 //
 // For a backend with user credentials the account label is put into its
 // stored form first, so the pre-execution gate and the backend see the same
-// label, whatever case or padding the caller wrote. The audit entry keeps
-// the arguments as the caller wrote them and names the account the call
-// used in its metadata.
+// label, whatever case or padding the caller wrote. The audit entry records
+// the arguments in that form, as the gate saw them, and names the account
+// the call used in its metadata.
 func (a *RESTAdapter) ValidateToolParams(toolName string, params map[string]any) (map[string]any, error) {
 	if !a.included(toolName) {
 		return params, nil
@@ -905,7 +906,7 @@ func (a *RESTAdapter) execute(ctx context.Context, toolName string, params map[s
 	errConfig := a.effectiveErrorConfig(&tool)
 	var mapper *dadl.ErrorMapper
 	if errConfig != nil {
-		mapper = dadl.NewErrorMapper(*errConfig)
+		mapper = a.toolErrorMapper(&tool, errConfig)
 	}
 	classify := func(status int, b []byte) (retryable bool, apiErr error) {
 		if notReady := tool.NotReadyError(status); notReady != nil {
@@ -982,18 +983,14 @@ func (a *RESTAdapter) execute(ctx context.Context, toolName string, params map[s
 			return a.apiErrorResult(apiErr), nil
 		}
 	}
-	if mapper == nil && resp.StatusCode >= 400 {
+	if mapper == nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
 		// No errors config: no retry semantics, but the §8.2 semantic code
-		// still applies so error-handling code can branch uniformly.
-		code := dadl.DefaultSemanticCode(resp.StatusCode)
-		return &ToolResult{
-			Content: []any{textContent(fmt.Sprintf("[%s] HTTP %d: %s", code, resp.StatusCode, string(body)))},
-			IsError: true,
-			Metadata: map[string]any{
-				metadataKeyErrorCode:  code,
-				metadataKeyStatusCode: resp.StatusCode,
-			},
-		}, nil
+		// still applies so error-handling code can branch uniformly. Every
+		// status outside 2xx is an error (spec §8), a 3xx included: the
+		// client follows redirects, so a 3xx that arrives here is one it
+		// did not follow (304, 300, no Location, a body it cannot send
+		// again), and its body is not the API's answer.
+		return a.statusErrorResult(&tool, resp.StatusCode, body), nil
 	}
 
 	// Check for binary/file_url response — skip pagination/transform, route
@@ -1027,12 +1024,12 @@ func (a *RESTAdapter) execute(ctx context.Context, toolName string, params map[s
 
 // finishResult runs a successful response body through the response
 // pipeline and returns the tool result: transform, then redact (DADL spec
-// §9.3 pipeline order: result_path → transform → redact). Redaction is
-// fail-closed: with a redact list declared, neither a transform error
-// (paths are relative to the transformed result — positions would be
-// unverifiable) nor a redact error may leak the unredacted body. An
-// expression that cannot be parsed fails the call in any case (see
-// transformResponse).
+// §9.3 pipeline order: result_path → transform → redact; an XML answer is
+// converted to JSON before all of them). Redaction is fail-closed: with a
+// redact list declared, neither a conversion or transform error (paths are
+// relative to the transformed result — positions would be unverifiable)
+// nor a redact error may leak the unredacted body. An expression that
+// cannot be parsed fails the call in any case (see transformResponse).
 func (a *RESTAdapter) finishResult(ctx context.Context, toolName string, tool *dadl.ToolDef, status int, body []byte) *ToolResult {
 	body, err := a.transformResponse(tool, body)
 	var exprErr *dadl.ExpressionError
@@ -1047,7 +1044,11 @@ func (a *RESTAdapter) finishResult(ctx context.Context, toolName string, tool *d
 				IsError: true,
 			}
 		}
-		body, err = dadl.RedactResult(body, redactPaths)
+		redact := dadl.RedactResult
+		if _, isXML := a.xmlOptions(tool); isXML {
+			redact = dadl.RedactXMLResult
+		}
+		body, err = redact(body, redactPaths)
 		if err != nil {
 			return &ToolResult{
 				Content: []any{textContent(fmt.Sprintf("Error: response redaction failed: %s", err))},
@@ -1227,7 +1228,7 @@ func (a *RESTAdapter) doRequest(ctx context.Context, tool *dadl.ToolDef, params 
 	}
 	// An API may quote a credential of the request in its answer (S3 quotes
 	// the session token in some error answers); it never reaches the caller.
-	body = a.auth.RedactEchoedCredentials(resp, body)
+	body = a.redactEchoed(tool, resp, body)
 
 	return resp, body, nil
 }
@@ -1351,7 +1352,10 @@ func (a *RESTAdapter) buildToolURL(tool *dadl.ToolDef, params map[string]any) (s
 
 	// A tool path may carry a query of its own ("/search?kind=issue"); the
 	// query parameters then continue it.
-	query := a.buildQuery(tool, params)
+	query, err := a.buildQuery(tool, params)
+	if err != nil {
+		return "", err
+	}
 	if query != "" {
 		sep := "?"
 		if strings.Contains(urlStr, "?") {
@@ -1545,7 +1549,7 @@ func joinURL(baseURL, toolPath string) (string, error) {
 // checkPathStaysRelative refuses a tool path that is an absolute URL only
 // after its parameters were filled in. joinURL sends an absolute path to
 // the host it names, which is meant for a DADL that writes that host
-// itself. url.PathEscape leaves ":" as it is, so a template such as
+// itself. escapePathSegment leaves ":" as it is, so a template such as
 // "{a}//{b}/x" turns into "https://other.example/x" with the values
 // "https:" and "other.example": a URL on a host of the caller's choosing.
 // The credential binding would keep the backend's credentials from going
@@ -1607,75 +1611,70 @@ func (a *RESTAdapter) buildPath(tool *dadl.ToolDef, params map[string]any) (stri
 		if str == "" {
 			return "", fmt.Errorf("path parameter %q cannot be empty", name)
 		}
-		// url.PathEscape keeps "." and "..", and URL resolution would then
+		// The escaping keeps "." and "..", and URL resolution would then
 		// turn them into dot segments that walk up the path, e.g.
-		// /projects/{id}/issues with id ".." reaching /issues. The value is
-		// refused whatever its position, also where it could not form a
-		// segment of its own ({id}.json); such values are not legitimate
-		// IDs. An encoded slash in a value (a%2F..%2Fb) stays one segment
-		// here; see the DADL docs on proxies that decode %2F.
-		// The same holds for a dot segment with white space around it,
-		// which a server or proxy may trim.
-		if trimmed := strings.TrimSpace(str); trimmed == "." || trimmed == ".." {
-			return "", fmt.Errorf("path parameter %q cannot be %q", name, str)
+		// /projects/{id}/issues with id ".." reaching /issues. Such values
+		// are refused whatever their position, also where they could not
+		// form a segment of their own ({id}.json), and so are values that a
+		// server or proxy could read as one, or as an empty segment: see
+		// checkPathParamValue. A single trailing "/" (an S3 folder marker
+		// such as "reports/") is taken only for a greedy label that ends
+		// the tool path and is the parameter's only placeholder.
+		greedy := "{" + name + "+}"
+		plain := "{" + name + "}"
+		template, _, _ := strings.Cut(tool.Path, "?")
+		trailingSlash := strings.HasSuffix(template, greedy) && !strings.Contains(tool.Path, plain)
+		if err := checkPathParamValue(name, str, trailingSlash); err != nil {
+			return "", err
 		}
-		// No ID holds a control character, and a layer that cuts a value at
-		// a NUL or drops such characters would see another value, ".."
-		// among them.
-		if strings.IndexFunc(str, unicode.IsControl) >= 0 {
-			return "", fmt.Errorf("path parameter %q cannot contain control characters", name)
-		}
-		// A server can read more into a segment than the URL says. Many
-		// (Tomcat, Jetty and what is built on them) cut a ";..." suffix off
-		// every segment before they route, and some read "\" as "/".
-		// url.PathEscape sends the two as %3B and %5C; a server, or a proxy
-		// in front of it, that decodes them first would read "..;" and
-		// "..\" as the dot segments refused above, and "42;x" as another ID
-		// than the one a policy has seen. Both characters are refused
-		// wherever they stand in the value.
-		if i := strings.IndexAny(str, `;\`); i >= 0 {
-			return "", fmt.Errorf("path parameter %q cannot contain %q", name, str[i:i+1])
-		}
-		if greedy := "{" + name + "+}"; strings.Contains(path, greedy) {
-			template, _, _ := strings.Cut(tool.Path, "?")
-			escaped, err := escapeGreedyPathValue(name, str, strings.HasSuffix(template, greedy))
-			if err != nil {
-				return "", err
-			}
-			path = strings.ReplaceAll(path, greedy, escaped)
-		}
-		path = strings.ReplaceAll(path, "{"+name+"}", url.PathEscape(str))
+		path = fillPathPlaceholder(path, greedy, func(whole bool) string { return escapeGreedyPathValue(str, whole) })
+		path = fillPathPlaceholder(path, plain, func(whole bool) string { return escapePathSegment(str, whole) })
 	}
 	return path, nil
 }
 
 // escapeGreedyPathValue escapes the value of a greedy label ({name+}, as AWS
 // writes it for S3 object keys: /{Bucket}/{Key+}): a "/" in the value stays
-// a path separator, every segment between them is escaped like any path
-// parameter, and a segment that is "." or ".." (white space around it
-// included) is refused, so the value cannot walk up the path.
-//
-// An empty segment is refused as well, so the value cannot start with "/"
-// or hold "//": a server or proxy that merges slashes would read
-// /bucket// as /bucket/, the bucket instead of an object, as it would an
-// empty value. A single trailing "/" (an S3 folder marker such as
-// "reports/") is taken when the label ends the tool path (trailingSlash).
-func escapeGreedyPathValue(name, value string, trailingSlash bool) (string, error) {
+// a path separator, and every segment between them is escaped like any path
+// parameter. checkPathParamValue has refused a value with a "." or ".."
+// segment, so the value cannot walk up the path, and one with an empty
+// segment: a server or proxy that merges slashes would read /bucket// as
+// /bucket/, the bucket instead of an object, as it would an empty value.
+func escapeGreedyPathValue(value string, whole bool) string {
 	segments := strings.Split(value, "/")
 	for i, segment := range segments {
-		if segment == "" && (i == 0 || i < len(segments)-1 || !trailingSlash) {
-			return "", fmt.Errorf("path parameter %q cannot have an empty segment (a leading \"/\" or \"//\")", name)
-		}
-		if trimmed := strings.TrimSpace(segment); trimmed == "." || trimmed == ".." {
-			return "", fmt.Errorf("path parameter %q cannot have a %q segment", name, segment)
-		}
-		segments[i] = url.PathEscape(segment)
+		segments[i] = escapePathSegment(segment, whole)
 	}
-	return strings.Join(segments, "/"), nil
+	return strings.Join(segments, "/")
 }
 
-func (a *RESTAdapter) buildQuery(tool *dadl.ToolDef, params map[string]any) string {
-	var parts []string
+// buildQuery renders the `in: query` parameters of a call as an encoded
+// query string, ordered by parameter name. A scalar value is one pair. An
+// array of a parameter declared array is one pair per element under the
+// declared name, in the order the caller gave: ids [1, 2] goes out as
+// ids=1&ids=2, and a name declared with brackets keeps them ("tags[]" as
+// tags%5B%5D=a&tags%5B%5D=b, the form PHP and Rails read as a list). A nil
+// element is skipped, and an empty array sends nothing. The signer of
+// auth type sigv4 then sends the query in its canonical form, sorted by
+// name and value, so there the elements go out sorted.
+//
+// dadl.ValidateParams refuses what has no form in a query before the gate:
+// an array for a parameter of another type, a byte slice or an element
+// that is not a string, finite number, boolean or null, more than
+// dadl.MaxQueryArrayElements elements, and a required array without an
+// element that is not nil. The
+// parser refuses a declared default of that kind when the DADL is loaded.
+// All four are checked here again, with the same element rule
+// (dadl.QueryListProblem), for a value that passed neither check, such as
+// the default of a spec that was not parsed; the call then fails instead
+// of sending Go's rendering of the value, or a request without a required
+// filter.
+func (a *RESTAdapter) buildQuery(tool *dadl.ToolDef, params map[string]any) (string, error) {
+	type queryParam struct {
+		prefix string // the escaped name with "=", the sort key
+		values []string
+	}
+	var entries []queryParam
 	for name, def := range tool.Params {
 		if def.In != paramInQuery {
 			continue
@@ -1688,10 +1687,56 @@ func (a *RESTAdapter) buildQuery(tool *dadl.ToolDef, params map[string]any) stri
 				continue
 			}
 		}
-		parts = append(parts, url.QueryEscape(name)+"="+url.QueryEscape(formatScalarParam(val)))
+		values, err := queryParamValues(name, def.Type, val)
+		if err != nil {
+			return "", err
+		}
+		if def.Required && len(values) == 0 {
+			return "", fmt.Errorf("required query parameter %q: the array holds no element other than null, so the request would go out without it", name)
+		}
+		entries = append(entries, queryParam{prefix: url.QueryEscape(name) + "=", values: values})
 	}
-	sort.Strings(parts)
-	return strings.Join(parts, "&")
+	// Names are unique, so ordering by "name=" orders scalar pairs exactly
+	// as sorting the whole "name=value" strings did, and the elements of an
+	// array keep their order.
+	sort.Slice(entries, func(i, j int) bool { return entries[i].prefix < entries[j].prefix })
+	var parts []string
+	for _, e := range entries {
+		for _, v := range e.values {
+			parts = append(parts, e.prefix+url.QueryEscape(v))
+		}
+	}
+	return strings.Join(parts, "&"), nil
+}
+
+// queryParamValues returns the texts a query parameter's value is sent as:
+// one for a scalar, one per element that is not nil for an array of a
+// parameter of type declaredType "array".
+func queryParamValues(name, declaredType string, val any) ([]string, error) {
+	if !isListValue(val) {
+		return []string{formatScalarParam(val)}, nil
+	}
+	if !strings.EqualFold(declaredType, schemaTypeArray) {
+		return nil, fmt.Errorf("query parameter %q is declared %s, but its value is an array; only a parameter declared array goes out as one pair per element", name, declaredType)
+	}
+	if problem := dadl.QueryListProblem(val); problem != "" {
+		return nil, fmt.Errorf("query parameter %q: %s", name, problem)
+	}
+	list := reflect.ValueOf(val)
+	values := make([]string, 0, list.Len())
+	for i := range list.Len() {
+		if elem := list.Index(i).Interface(); elem != nil {
+			values = append(values, formatScalarParam(elem))
+		}
+	}
+	return values, nil
+}
+
+// isListValue reports whether val is a slice or array, the Go forms of a
+// JSON array.
+func isListValue(val any) bool {
+	k := reflect.ValueOf(val).Kind()
+	return k == reflect.Slice || k == reflect.Array
 }
 
 // buildBody collects all `in: body` parameters into a map for JSON marshaling.
@@ -2112,6 +2157,81 @@ func (a *RESTAdapter) effectiveResponseConfig(tool *dadl.ToolDef) *dadl.Response
 	return a.spec.Backend.Defaults.Response
 }
 
+// xmlOptions returns the XML settings of the tool's answers and whether
+// they are XML (response.format: xml, see dadl.EffectiveXMLOptions).
+func (a *RESTAdapter) xmlOptions(tool *dadl.ToolDef) (dadl.XMLOptions, bool) {
+	return dadl.EffectiveXMLOptions(tool.Response, a.spec.Backend.Defaults.Response)
+}
+
+// redactEchoed replaces, in an answer to a request of tool, the credentials
+// of the request that the answer quotes (see
+// dadl.RestAuth.RedactEchoedCredentials). When the tool's answers or error
+// answers are read as XML, the converted answer is searched too (see
+// dadl.RestAuth.RedactEchoedCredentialsXML), since the conversion decodes
+// forms of a credential the search of the answer as sent cannot see. An
+// answer the search replaces by its converted form gets the tool's
+// response.redact at once (see redactConverted).
+func (a *RESTAdapter) redactEchoed(tool *dadl.ToolDef, resp *http.Response, body []byte) []byte {
+	body, _ = a.redactEchoedXML(tool, resp, body)
+	return body
+}
+
+// redactEchoedXML is redactEchoed that also returns the error of the
+// conversion when an answer read as XML was searched for a credential and
+// could not be converted (see readStreamErrorBody).
+func (a *RESTAdapter) redactEchoedXML(tool *dadl.ToolDef, resp *http.Response, body []byte) ([]byte, error) {
+	opts, isXML := a.xmlOptions(tool)
+	if !isXML {
+		if cfg := a.effectiveErrorConfig(tool); cfg != nil {
+			opts, isXML = dadl.ErrorXMLOptions(cfg, tool.Response, a.spec.Backend.Defaults.Response)
+		}
+	}
+	if !isXML {
+		return a.auth.RedactEchoedCredentials(resp, body), nil
+	}
+	body, replaced, err := a.auth.RedactEchoedCredentialsXML(resp, body, opts)
+	if replaced {
+		body = a.redactConverted(tool, body)
+	}
+	return body, err
+}
+
+// redactConverted applies the response.redact of tool to body, an error
+// answer that dadl.RestAuth.RedactEchoedCredentialsXML replaced by its
+// converted form. The error text of the call or the errors paths may quote
+// such an answer, and what the tool redacts in its results must not show
+// there either. The paths apply by the rules of an XML tool, as finishResult
+// applies them (dadl.RedactXMLResult), so that they match however often an
+// element occurs. On a tool with result_path or transform the paths name
+// positions in the shaped result, not in the answer; such an answer, and
+// one the paths cannot be applied to, is replaced by the placeholder whole.
+func (a *RESTAdapter) redactConverted(tool *dadl.ToolDef, body []byte) []byte {
+	paths := a.effectiveRedactPaths(tool)
+	if len(paths) == 0 {
+		return body
+	}
+	if rc := a.effectiveResponseConfig(tool); rc != nil && (rc.ResultPath != "" || rc.Transform != "") {
+		return []byte(dadl.RedactedPlaceholder)
+	}
+	redacted, err := dadl.RedactXMLResult(body, paths)
+	if err != nil {
+		return []byte(dadl.RedactedPlaceholder)
+	}
+	return redacted
+}
+
+// toolErrorMapper returns the mapper for the error answers of tool under
+// its effective error config cfg. It reads them as XML where the DADL says
+// so (see dadl.ErrorXMLOptions), so that message_path and code_path apply
+// to an XML error answer.
+func (a *RESTAdapter) toolErrorMapper(tool *dadl.ToolDef, cfg *dadl.ErrorConfig) *dadl.ErrorMapper {
+	mapper := dadl.NewErrorMapper(*cfg)
+	if opts, ok := dadl.ErrorXMLOptions(cfg, tool.Response, a.spec.Backend.Defaults.Response); ok {
+		mapper.ReadXML(opts)
+	}
+	return mapper
+}
+
 // effectiveRedactPaths merges redact lists additively across defaults and
 // tool level (DADL spec §9.3): unlike the rest of the response config — where
 // a tool-level block replaces the defaults wholesale — a tool can extend the
@@ -2280,18 +2400,16 @@ func (a *RESTAdapter) executeStreamingBinary(ctx context.Context, tool *dadl.Too
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode >= 400 {
-		// Redact before cutting, so a quoted credential that crosses the
-		// cut is replaced whole and not returned in part.
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, streamErrorReadLimit))
-		body = a.auth.RedactEchoedCredentials(resp, body)
-		if len(body) > streamErrorBodyLimit {
-			body = body[:streamErrorBodyLimit]
-		}
-		return &ToolResult{
-			Content: []any{textContent(fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(body)))},
-			IsError: true,
-		}, nil
+	// Only a 2xx body is the file: a 3xx the client did not follow is no
+	// more the API's answer than a 4xx or 5xx.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Redact before statusErrorResult cuts the body, so a quoted
+		// credential that crosses the cut is replaced whole and not
+		// returned in part. readStreamErrorBody searches the answer the
+		// way doRequest does for a buffered call, the converted form of
+		// an XML error answer included.
+		body := a.readStreamErrorBody(tool, resp, errorBodyRedactLimit)
+		return a.statusErrorResult(tool, resp.StatusCode, body), nil
 	}
 
 	contentType := resp.Header.Get("Content-Type")
@@ -2364,13 +2482,112 @@ func (a *RESTAdapter) doRequestRaw(ctx context.Context, tool *dadl.ToolDef, para
 	return resp, nil
 }
 
-// A streamed call that fails returns at most streamErrorBodyLimit bytes of
-// the error answer. streamErrorReadLimit bytes are read so that credentials
-// the answer quotes are redacted before it is cut.
+// readStreamErrorBody reads at most limit bytes of resp, the error answer
+// to a streamed call of tool, and replaces the credentials of the request
+// it quotes, as doRequest does for a buffered call (see redactEchoed). When
+// the tool's error answers are read as XML, an answer longer than limit, or
+// one whose read breaks off, is not read whole and cannot be converted, so
+// a credential it quotes in a form only the conversion decodes cannot be
+// found in it; when one is searched for, streamErrorBodyCut takes the place
+// of such an answer.
+func (a *RESTAdapter) readStreamErrorBody(tool *dadl.ToolDef, resp *http.Response, limit int64) []byte {
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	cut := readErr != nil || int64(len(body)) > limit
+	if int64(len(body)) > limit {
+		body = body[:limit]
+	}
+	body, err := a.redactEchoedXML(tool, resp, body)
+	if cut && err != nil {
+		return []byte(streamErrorBodyCut)
+	}
+	return body
+}
+
+// The error text of a failed call quotes at most errorBodyLimit bytes of the
+// API's answer. The response.redact paths of a tool are applied to an answer
+// of at most errorBodyRedactLimit bytes: parsing JSON costs many times its
+// size in memory, the answer of a binary tool may be as large as
+// maxStreamingBytes, and the quote keeps only its first few KiB. A streamed
+// call reads errorBodyRedactLimit bytes of the answer, so that credentials
+// it quotes are redacted before it is cut.
 const (
-	streamErrorBodyLimit = 4096
-	streamErrorReadLimit = 64 << 10
+	errorBodyLimit       = 4096
+	errorBodyRedactLimit = 64 << 10
 )
+
+// errorBodyWithheld stands in the error text for an answer whose body is not
+// quoted (see errorBodyText).
+const errorBodyWithheld = "(body not shown: the response.redact of the tool cannot be applied to it)"
+
+// statusErrorResult builds the error result of a call answered with a status
+// outside 2xx when no errors block maps it (a tool without one, and a
+// streamed binary call, which does not read the body as an error message):
+// the §8.2 default semantic code and the status, in the text and in the
+// metadata, so that error-handling code can branch on them, and as much of
+// the body as errorBodyText quotes.
+func (a *RESTAdapter) statusErrorResult(tool *dadl.ToolDef, status int, body []byte) *ToolResult {
+	code := dadl.DefaultSemanticCode(status)
+	return &ToolResult{
+		Content: []any{textContent(fmt.Sprintf("[%s] HTTP %d: %s", code, status, a.errorBodyText(tool, body)))},
+		IsError: true,
+		Metadata: map[string]any{
+			metadataKeyErrorCode:  code,
+			metadataKeyStatusCode: status,
+		},
+	}
+}
+
+// errorBodyText returns what the error text of a failed call quotes of the
+// body of the API's answer. The body is no result, so the response pipeline
+// does not shape it, but response.redact still holds for it (DADL spec §9.3:
+// nothing unredacted becomes visible): on a tool that declares it, the redact
+// paths are applied to the body as it came, and the body is left out when
+// they cannot be. That is the case when it is not JSON, when the tool has a
+// result_path or transform, since the paths then name positions in the
+// shaped result and not in the body, and when the body is larger than
+// errorBodyRedactLimit, which it is not worth the memory to parse. The body
+// is cut to errorBodyLimit bytes after the redaction, so that a replaced
+// value is not split, and so that a large body, such as that of a binary
+// tool, does not fill the error text.
+func (a *RESTAdapter) errorBodyText(tool *dadl.ToolDef, body []byte) string {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return ""
+	}
+	if paths := a.effectiveRedactPaths(tool); len(paths) > 0 {
+		if rc := a.effectiveResponseConfig(tool); rc != nil && (rc.ResultPath != "" || rc.Transform != "") {
+			return errorBodyWithheld
+		}
+		if len(body) > errorBodyRedactLimit {
+			return errorBodyWithheld
+		}
+		redacted, err := dadl.RedactResult(body, paths)
+		if err != nil {
+			return errorBodyWithheld
+		}
+		body = redacted
+	}
+	if len(body) <= errorBodyLimit {
+		return string(body)
+	}
+	// Cut before the character that crosses the limit. Its first byte is
+	// at most utf8.UTFMax-1 bytes back; a body without one there is no
+	// UTF-8 text and is cut at the limit.
+	cut := errorBodyLimit
+	for cut > errorBodyLimit-(utf8.UTFMax-1) && !utf8.RuneStart(body[cut]) {
+		cut--
+	}
+	if !utf8.RuneStart(body[cut]) {
+		cut = errorBodyLimit
+	}
+	return string(body[:cut]) + "... (truncated)"
+}
+
+// streamErrorBodyCut stands for an error answer of a streamed call that was
+// not read whole, because it is longer than ToolMesh reads of it or its
+// read broke off, and that could not be converted when it was searched for
+// a credential (see readStreamErrorBody). That holds for any such answer of
+// a tool whose error answers are read as XML, whatever its format.
+const streamErrorBodyCut = "(body not shown: the error answer was not read whole, so it could not be searched for the credentials it may quote)"
 
 // byteCounter wraps an io.Reader and counts bytes read through it.
 type byteCounter struct {
@@ -2387,13 +2604,18 @@ func (c *byteCounter) Read(p []byte) (int, error) {
 func (a *RESTAdapter) paginateResults(ctx context.Context, tool *dadl.ToolDef, params map[string]any, firstResp *http.Response, firstBody []byte, config *dadl.PaginationConfig) ([]byte, error) {
 	paginator := dadl.NewPaginator(*config)
 
-	// Build current query params
+	// The paginator reads and advances the scalar query params (page,
+	// offset, limit, cursor), and its result replaces the call's values on
+	// the next page. An array or nil value stays out of it, so every page
+	// takes that value from params as the first page did: as text an array
+	// would go out as one wrong value, and nil as "<nil>".
 	currentParams := make(map[string]string)
 	for name, def := range tool.Params {
-		if def.In == paramInQuery {
-			if val, ok := params[name]; ok {
-				currentParams[name] = formatScalarParam(val)
-			}
+		if def.In != paramInQuery {
+			continue
+		}
+		if val, ok := params[name]; ok && val != nil && !isListValue(val) {
+			currentParams[name] = formatScalarParam(val)
 		}
 	}
 
@@ -2447,7 +2669,9 @@ func (a *RESTAdapter) paginateResults(ctx context.Context, tool *dadl.ToolDef, p
 			return marshallResults(allResults), fmt.Errorf("pagination page %d: %w", page+1, err)
 		}
 
-		if resp.StatusCode >= 400 {
+		// Only a 2xx page belongs to the result: the body of a 3xx the
+		// client did not follow is no more a page than that of a 4xx.
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			break
 		}
 
@@ -2480,9 +2704,11 @@ func marshallResults(results []json.RawMessage) []byte {
 	return data
 }
 
-// transformResponse runs the tool's response pipeline over body: result_path,
+// transformResponse runs the tool's response pipeline over body: the
+// conversion of an XML answer to JSON (response.format: xml), result_path,
 // then transform. It returns the shaped body, or the body as far as the
-// pipeline got together with the error that stopped it.
+// pipeline got together with the error that stopped it; an XML answer that
+// cannot be converted is returned as the API sent it.
 //
 // Two kinds of failure are told apart. An expression that cannot be parsed
 // or compiled is a *dadl.ExpressionError: a defect of the DADL that fails on
@@ -2507,9 +2733,23 @@ func (a *RESTAdapter) transformResponse(tool *dadl.ToolDef, body []byte) ([]byte
 		return body, nil
 	}
 
+	// An API that answers in XML: convert first, so that the rest of the
+	// pipeline, and redact after it, read JSON. result_path then reaches
+	// the same elements however often one occurs (see
+	// dadl.ExtractXMLResult).
+	extract := dadl.ExtractResult
+	if opts, isXML := a.xmlOptions(tool); isXML {
+		converted, err := dadl.XMLToJSON(body, opts)
+		if err != nil {
+			return body, fmt.Errorf("convert XML answer: %w", err)
+		}
+		body = converted
+		extract = dadl.ExtractXMLResult
+	}
+
 	// Extract via result_path
 	if respConfig.ResultPath != "" {
-		extracted, err := dadl.ExtractResult(body, respConfig.ResultPath)
+		extracted, err := extract(body, respConfig.ResultPath)
 		if err != nil {
 			return body, fmt.Errorf("extract result_path: %w", err)
 		}

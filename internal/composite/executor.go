@@ -16,13 +16,16 @@ package composite
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
-	"sync"
 	"time"
 
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
+	"github.com/DunkelCloud/ToolMesh/internal/scriptproc"
+	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
+	"github.com/DunkelCloud/ToolMesh/internal/urlredact"
 	"github.com/dop251/goja"
 )
 
@@ -42,9 +45,12 @@ var (
 	timeSince = time.Since
 )
 
-// Execute runs a composite tool in a sandboxed goja runtime.
-// A fresh runtime is created per call (no reuse for isolation).
-// The executor function is used for api.* calls to primitive tools.
+// Execute runs a composite tool in a sandboxed goja runtime, in a process of
+// its own (see scriptproc): a script that passes the memory limit of a run,
+// nests too deeply in a built-in function or does not stop at the end of its
+// time ends that process, not the server. The executor function runs the
+// api.* calls to primitive tools, here in the server; the process only gets
+// their results.
 func Execute(
 	ctx context.Context,
 	comp *dadl.CompositeDef,
@@ -57,72 +63,184 @@ func Execute(
 		return nil, fmt.Errorf("composite %s: definition is nil", compositeName)
 	}
 
-	// Apply timeout
-	timeout := comp.CompositeTimeout()
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	paramsJSON, err := json.Marshal(params)
+	if err != nil {
+		return nil, fmt.Errorf("composite %s: parameters have no JSON form: %w", compositeName, err)
+	}
+
+	job := compositeJob{Name: compositeName, Code: comp.Code, Tools: toolNames, Params: paramsJSON}
+	proc, err := scriptproc.Start(ctx, jobComposite, job)
+	if err != nil {
+		if ctx.Err() != nil {
+			return &Result{}, fmt.Errorf("composite %s: interrupted: %w", compositeName, fmt.Errorf("composite %s: %w", compositeName, ctx.Err()))
+		}
+		return &Result{}, fmt.Errorf("composite %s: %w", compositeName, err)
+	}
+	defer proc.Close()
+
+	// The composite's time begins once its process runs.
+	ctx, cancel := context.WithTimeout(ctx, comp.CompositeTimeout())
 	defer cancel()
 
-	var (
-		callCount     int
-		mu            sync.Mutex
-		auditEvents   []AuditEvent
-		consoleOutput []string
-	)
-
-	rt, err := newRuntime(
-		ctx, compositeName, toolNames, executor, params,
-		&callCount, MaxAPICalls, &mu, &auditEvents, &consoleOutput,
-	)
-	if err != nil {
-		return nil, err
+	host := &compositeHost{
+		ctx:      ctx,
+		name:     compositeName,
+		tools:    make(map[string]bool, len(toolNames)),
+		executor: executor,
 	}
-
-	// Set up context cancellation → interrupt the goja runtime
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-ctx.Done():
-			rt.Interrupt(fmt.Errorf("composite %s: %w", compositeName, ctx.Err()))
-		case <-done:
+	for _, tn := range toolNames {
+		host.tools[tn] = true
+	}
+	raw, err := proc.Serve(ctx, scriptproc.Host{
+		Call: host.answer,
+		Log:  host.log,
+	})
+	host.closeConsole()
+	partial := &Result{ConsoleOutput: host.console, AuditEvents: host.events}
+	if err != nil {
+		if errors.Is(err, scriptproc.ErrStopped) && ctx.Err() != nil {
+			// The script ran on in a built-in function past the end of its
+			// time: it ends as a composite interrupted at its deadline.
+			return partial, fmt.Errorf("composite %s: interrupted: %w", compositeName, fmt.Errorf("composite %s: %w", compositeName, ctx.Err()))
 		}
-	}()
+		return partial, fmt.Errorf("composite %s: %w", compositeName, err)
+	}
 
-	// Wrap code in a strict async IIFE so `await` works on api.* calls; this
-	// is the text ScanCode checks.
-	// goja processes the microtask queue (Promises) in leave() when RunString returns,
-	// so the Promise will be resolved by the time we inspect it.
-	wrappedCode := WrapScript(comp.Code)
-
-	val, err := RunString(rt, wrappedCode)
-	if err != nil {
-		if interrupt, ok := Interrupted(err); ok {
-			return &Result{
-				ConsoleOutput: consoleOutput,
-				AuditEvents:   auditEvents,
-			}, fmt.Errorf("composite %s: %w", compositeName, interrupted(interrupt))
+	var end compositeEnd
+	if err := json.Unmarshal(raw, &end); err != nil {
+		return partial, fmt.Errorf("composite %s: read how the script ended: %w", compositeName, err)
+	}
+	if end.Error != "" {
+		failure := errors.New(end.Error)
+		if end.Interrupted && ctx.Err() != nil {
+			// The run was interrupted at its deadline: the error keeps the
+			// deadline in its chain, so a caller tells the timeout from
+			// any other failure.
+			failure = &interruptError{text: end.Error, cause: ctx.Err()}
 		}
-		return &Result{
-			ConsoleOutput: consoleOutput,
-			AuditEvents:   auditEvents,
-		}, fmt.Errorf("composite %s: %w", compositeName, ThrownError(err))
+		return partial, fmt.Errorf("composite %s: %w", compositeName, failure)
 	}
 
-	// Resolve promise — goja's leave() already drained the microtask queue
-	result, err := ResolvePromise(val)
-	if err != nil {
-		return &Result{
-			ConsoleOutput: consoleOutput,
-			AuditEvents:   auditEvents,
-		}, fmt.Errorf("composite %s: %w", compositeName, err)
+	result := &Result{ConsoleOutput: host.console, AuditEvents: host.events}
+	switch {
+	case len(end.Value) > 0:
+		if result.Value, err = scriptproc.DecodeValueWithin(end.Value, scriptproc.MaxTrustedValues, scriptproc.MaxTrustedDepth); err != nil {
+			return partial, fmt.Errorf("composite %s: read the result: %w", compositeName, err)
+		}
+	case end.Text != "":
+		result.Value = end.Text
 	}
-
-	return &Result{
-		Value:         result,
-		ConsoleOutput: consoleOutput,
-		AuditEvents:   auditEvents,
-	}, nil
+	return result, nil
 }
+
+// compositeHost is the server's side of one composite run: it runs the
+// api.* calls of the script's process and keeps the audit events and the
+// console lines. The process could send anything, should the script have
+// found a flaw in the engine: every call is checked here.
+type compositeHost struct {
+	ctx      context.Context
+	name     string
+	tools    map[string]bool
+	executor ToolExecutor
+
+	calls   int
+	events  []AuditEvent
+	console []string
+	// consoleBytes counts the bytes of the console lines kept, dropped the
+	// lines past the limits.
+	consoleBytes int
+	dropped      int
+}
+
+// Limits of what a composite's console output keeps.
+const (
+	maxConsoleLines = 1000
+	maxConsoleBytes = 1 << 20
+)
+
+// log keeps a line the script logged, as long as the console output stays
+// within its limits; the lines after that are counted.
+func (h *compositeHost) log(line string) {
+	if h.dropped > 0 || len(h.console) >= maxConsoleLines || h.consoleBytes+len(line) > maxConsoleBytes {
+		h.dropped++
+		return
+	}
+	h.console = append(h.console, line)
+	h.consoleBytes += len(line)
+}
+
+// closeConsole notes the lines that were not kept.
+func (h *compositeHost) closeConsole() {
+	if h.dropped > 0 {
+		h.console = append(h.console, fmt.Sprintf("... %d more lines not kept: the console output of a composite is limited to %d lines and %d KB", h.dropped, maxConsoleLines, maxConsoleBytes>>10))
+	}
+}
+
+// answer answers the call name of the script's process.
+func (h *compositeHost) answer(name string, args json.RawMessage) any {
+	if name != compositeCallAPI {
+		return compositeReply{Message: fmt.Sprintf("composite %s: no such call: %s", h.name, name)}
+	}
+	var call compositeAPICall
+	if err := json.Unmarshal(args, &call); err != nil || !h.tools[call.Tool] {
+		return compositeReply{Message: fmt.Sprintf("composite %s: no such api call", h.name)}
+	}
+
+	h.calls++
+	if h.calls > MaxAPICalls {
+		return compositeReply{Message: fmt.Sprintf("composite %s: exceeded maximum %d api calls", h.name, MaxAPICalls)}
+	}
+	if err := h.ctx.Err(); err != nil {
+		return compositeReply{Message: fmt.Sprintf("composite %s: %v", h.name, err)}
+	}
+	toolParams := map[string]any{}
+	if len(call.Params) > 0 {
+		v, err := scriptproc.DecodeValueWithin(call.Params, scriptproc.MaxTrustedValues, scriptproc.MaxTrustedDepth)
+		m, ok := v.(map[string]any)
+		if err != nil || !ok {
+			return compositeReply{Message: fmt.Sprintf("composite %s: api.%s: the arguments could not be read", h.name, call.Tool)}
+		}
+		toolParams = m
+	}
+
+	start := timeNow()
+	result, err := h.executor(h.ctx, call.Tool, toolParams)
+	event := AuditEvent{
+		ParentTool: h.name,
+		ChildTool:  call.Tool,
+		LatencyMs:  timeSince(start).Milliseconds(),
+	}
+	if err != nil {
+		// The events travel in the metadata of the composite's result. A
+		// URL in the error text loses its query there, as it does in the
+		// result's text.
+		event.Error = urlredact.Text(err.Error())
+	}
+	h.events = append(h.events, event)
+
+	if err != nil {
+		te := toolerr.From(err)
+		te.Message = fmt.Sprintf("composite %s: api.%s failed: %s", h.name, call.Tool, err)
+		if te.Tool == "" {
+			te.Tool = call.Tool
+		}
+		return compositeReply{Failure: te.Fields()}
+	}
+	return compositeReply{Value: result}
+}
+
+// interruptError is the error of a composite interrupted at its deadline: the
+// text the script's process reported, with the deadline as its cause.
+type interruptError struct {
+	text  string
+	cause error
+}
+
+// Error returns the text.
+func (e *interruptError) Error() string { return e.text }
+
+// Unwrap returns the deadline.
+func (e *interruptError) Unwrap() error { return e.cause }
 
 // ResolvePromise extracts the resolved value from a goja Promise.
 // goja processes its microtask queue before returning from RunString,

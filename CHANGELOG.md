@@ -541,6 +541,26 @@ for the full narrative and details.
 
 ### Changed
 
+- **Scripts run in a process of their own.** An `execute_code` run, and
+  each call of a composite or unit tool, runs its JavaScript in a process
+  that ToolMesh starts from its own binary, without the server's
+  environment. The process has a memory limit, set with the new
+  `TOOLMESH_CODE_MEMORY_LIMIT` (MB, default `512`), and a small stack, and
+  it is ended one second after the end of the run's time when the script
+  does not stop by then. A script that passes one of these limits ends with
+  an error of its run (`the script used more than 512 MB of memory, the
+  limit of one run on this server, and was stopped`), the calls it made are
+  listed, and the server goes on. `toolmesh.*` and `api.*` calls are
+  answered by the server through the same pipeline as before. The time of a
+  run now begins once its process runs; starting it takes about 30 ms on
+  Linux. ToolMesh needs to be able to start its own binary
+  (`/proc/self/exe` on Linux); it checks that once at startup and logs
+  `script processes cannot be started` when it cannot. In a container with a memory limit the
+  script processes count against it, and the kernel ends one of them before
+  the server when it runs out. The arguments of all `toolmesh.*` calls of
+  one run may take 64 MB together; the listing of a failed call cuts a text
+  argument longer than 4 KB short. A composite keeps at most 1,000 lines or
+  1 MB of console output and counts the rest.
 - Two entries in `backends.yaml` with the same `name`, whatever their
   transports, stop ToolMesh at startup with an error that names the lines
   of both, such as `entries share a name: "wiki" in lines 12 and 48`. A

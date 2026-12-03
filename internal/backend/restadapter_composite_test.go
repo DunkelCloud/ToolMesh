@@ -504,8 +504,8 @@ func TestRESTAdapter_CompositeChildStringParamsAsText(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !result.IsError || !strings.Contains(redactResultText(t, result), `parameter "project_id" must be string`) {
-			t.Fatalf("expected a type error from the child call, got %v", result.Content)
+		if !result.IsError || !strings.Contains(redactResultText(t, result), `argument "project_id" is a BigInt`) {
+			t.Fatalf("expected the BigInt to be refused, got %v", result.Content)
 		}
 		mu.Lock()
 		defer mu.Unlock()

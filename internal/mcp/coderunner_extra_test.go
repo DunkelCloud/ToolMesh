@@ -18,19 +18,16 @@ import (
 	"testing"
 
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
-	"github.com/dop251/goja"
 )
 
-func TestExtractJSValue(t *testing.T) {
-	rt := goja.New()
-
+func TestResultValue(t *testing.T) {
 	// Nil result → undefined.
-	if v := extractJSValue(rt, nil); v != goja.Undefined() {
+	if v := resultValue(nil); v != nil {
 		t.Errorf("nil: got %v", v)
 	}
 
 	// Empty content → undefined.
-	if v := extractJSValue(rt, &backend.ToolResult{}); v != goja.Undefined() {
+	if v := resultValue(&backend.ToolResult{}); v != nil {
 		t.Errorf("empty: got %v", v)
 	}
 
@@ -38,31 +35,30 @@ func TestExtractJSValue(t *testing.T) {
 	r := &backend.ToolResult{
 		Content: []any{map[string]any{contentKeyType: contentKeyText, contentKeyText: `{"x": 1}`}},
 	}
-	v := extractJSValue(rt, r)
-	exp := v.Export()
-	m, ok := exp.(map[string]any)
-	if !ok || m["x"] != int64(1) {
-		t.Errorf("parsed: got %T %v", exp, exp)
+	m, ok := resultValue(r).(map[string]any)
+	if !ok || m["x"] != float64(1) {
+		t.Errorf("parsed: got %T %v", resultValue(r), resultValue(r))
 	}
 
 	// Non-JSON text → raw string.
 	r2 := &backend.ToolResult{
 		Content: []any{map[string]any{contentKeyType: contentKeyText, contentKeyText: "plain text"}},
 	}
-	if v := extractJSValue(rt, r2); v.Export() != "plain text" {
+	if v := resultValue(r2); v != "plain text" {
 		t.Errorf("non-json: got %v", v)
 	}
 
-	// Non-text content type → fall through.
+	// Non-text content type → the raw result, under the names of its
+	// fields.
 	r3 := &backend.ToolResult{
 		Content: []any{map[string]any{contentKeyType: "image", "data": "abc"}},
 	}
-	v3 := extractJSValue(rt, r3)
-	if v3 == goja.Undefined() {
-		t.Error("expected non-undefined for image-only content")
+	raw, ok := resultValue(r3).(map[string]any)
+	if !ok {
+		t.Fatalf("image-only content: got %T", resultValue(r3))
 	}
-	// The raw result keeps the names of its fields.
-	if data := v3.ToObject(rt).Get("Content").ToObject(rt).Get("0").ToObject(rt).Get("data"); data.String() != "abc" {
-		t.Errorf("image-only content: Content[0].data = %v, want abc", data)
+	content, _ := raw["Content"].([]any)
+	if len(content) != 1 || content[0].(map[string]any)["data"] != "abc" {
+		t.Errorf("image-only content: Content = %v, want [{data: abc ...}]", raw["Content"])
 	}
 }

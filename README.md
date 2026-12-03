@@ -77,7 +77,7 @@ const issues = await toolmesh.github_list_issues({
 });
 ```
 
-The script runs in a sandbox (goja) inside ToolMesh, and each `toolmesh.*` call goes through the steps above. A call that fails throws a `ToolError` with a code such as `not_found`, `rate_limited` or `denied`, so the script decides with `try`/`catch` whether it goes on ([Errors in execute_code](docs/configuration.md#errors-in-execute_code)). More in [docs/architecture.md](docs/architecture.md).
+The script runs in a sandbox (goja), in a process of its own with a memory and a time limit, and each `toolmesh.*` call goes through the steps above in the ToolMesh server. A call that fails throws a `ToolError` with a code such as `not_found`, `rate_limited` or `denied`, so the script decides with `try`/`catch` whether it goes on ([Errors in execute_code](docs/configuration.md#errors-in-execute_code)). More in [docs/architecture.md](docs/architecture.md).
 
 ## Status
 

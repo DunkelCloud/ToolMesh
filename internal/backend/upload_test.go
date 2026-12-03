@@ -575,6 +575,9 @@ func TestUpload_DeadlineThenResumeThenRepeat(t *testing.T) {
 
 	first := fx.call(t, handle, 600*time.Millisecond)
 	wantErrorCode(t, first, dadl.ErrCodeUploadIncomplete)
+	if te := ToolErrorOf(first); te == nil || !te.Retryable {
+		t.Errorf("incomplete result is not marked retryable: %+v", te)
+	}
 	if !strings.Contains(resultText(t, first), "same arguments") {
 		t.Errorf("incomplete result does not say how to continue: %s", resultText(t, first))
 	}

@@ -31,6 +31,7 @@ const (
 	schemaKeyProperties  = "properties"
 	schemaKeyRequired    = "required"
 	schemaKeyDescription = "description"
+	schemaKeyEnum        = "enum"
 
 	// Common JSON object key shared by tool listings, serverInfo, and the
 	// in-sandbox discovery helpers.
@@ -47,6 +48,7 @@ const (
 	argNameCode           = "code"
 	argNameIncludeResults = "include_results"
 	argNameProofs         = "proofs"
+	argNameOnError        = "on_error"
 	argNamePayload        = "payload"
 	argNameTools          = "tools"
 	argNameBackend        = "backend"

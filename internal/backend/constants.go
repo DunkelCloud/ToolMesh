@@ -69,6 +69,10 @@ const (
 	metadataKeyErrorCode    = "error_code"
 	metadataKeyErrorMessage = "error_message"
 	metadataKeyProviderCode = "provider_code"
+	// metadataKeyRetryable is set, to true, on the result of a call that
+	// failed for a reason the API's description marks as temporary and that
+	// can be made again without doing anything twice.
+	metadataKeyRetryable = "retryable"
 
 	// MetadataKeyAccount is the result metadata key that names the account
 	// of the calling user a call was made with, for backends with user

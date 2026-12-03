@@ -77,16 +77,19 @@ func newProdAccessCodeRunner(t *testing.T, mb *accessCodeRunnerBackend) *CodeRun
 
 // TestCodeRunner_ProdAccessPolicy_DenialReachesScript runs execute_code for
 // a standard caller against a dangerous tool and a read tool. The denied
-// call never reaches the backend; the script receives the gate's error text
-// as the call's value (naming tool, caller class and reason) and keeps
-// running, the allowed call goes through, and the wire result keeps the
-// denied call as an error entry.
+// call never reaches the backend; with on_error "return" the script receives
+// the gate's error text as the call's value (naming tool, caller class and
+// reason) and keeps running, the allowed call goes through, and the wire
+// result keeps the denied call as an error entry.
 func TestCodeRunner_ProdAccessPolicy_DenialReachesScript(t *testing.T) {
 	mb := &accessCodeRunnerBackend{access: map[string]string{
 		testToolFoo: "dangerous",
 		testToolBar: testAccessRead,
 	}}
 	runner := newProdAccessCodeRunner(t, mb)
+	if err := runner.SetOnError(OnErrorReturn); err != nil {
+		t.Fatalf("SetOnError: %v", err)
+	}
 
 	ctx := userctx.WithUserContext(context.Background(), &userctx.UserContext{
 		UserID:        "test-user",

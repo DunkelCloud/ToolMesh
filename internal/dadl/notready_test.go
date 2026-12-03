@@ -145,6 +145,9 @@ func TestToolDef_NotReadyError(t *testing.T) {
 	if apiErr.Code != ErrCodeNotReady || apiErr.HTTPStatus != http.StatusAccepted {
 		t.Errorf("got code %q status %d, want %q 202", apiErr.Code, apiErr.HTTPStatus, ErrCodeNotReady)
 	}
+	if !apiErr.Retryable {
+		t.Error("a result that is not ready yet is a temporary failure")
+	}
 	if !strings.HasPrefix(apiErr.Error(), "[not_ready] HTTP 202: ") {
 		t.Errorf("text form = %q", apiErr.Error())
 	}

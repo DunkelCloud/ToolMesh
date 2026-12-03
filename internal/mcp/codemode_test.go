@@ -42,7 +42,7 @@ func TestGenerateToolDefinitions(t *testing.T) {
 		},
 	}
 
-	result := GenerateToolDefinitions(tools, nil)
+	result := GenerateToolDefinitions(tools, nil, OnErrorThrow)
 
 	if !strings.Contains(result, "declare namespace toolmesh") {
 		t.Error("expected namespace declaration")

@@ -15,6 +15,7 @@
 package dadl
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -128,6 +129,12 @@ func TestErrorMapper_CheckResponse_OnlyRetryOnRetries(t *testing.T) {
 			}
 			if retryable != tt.wantRetry {
 				t.Errorf("HTTP %d: retryable = %v, want %v", tt.status, retryable, tt.wantRetry)
+			}
+			// The error itself says so too, for whoever gets it without
+			// the second return value.
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.Retryable != tt.wantRetry {
+				t.Errorf("HTTP %d: APIError.Retryable = %v, want %v", tt.status, apiErr != nil && apiErr.Retryable, tt.wantRetry)
 			}
 		})
 	}

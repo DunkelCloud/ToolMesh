@@ -74,6 +74,19 @@ func newTestCodeRunner(t *testing.T, mb *codeRunnerTestBackend) *CodeRunner {
 	return NewCodeRunner(tools, nil, exec, nil, logger)
 }
 
+// newReturnModeCodeRunner is newTestCodeRunner with on_error "return": a
+// failed call resolves to a value, as it did before the ToolError existed.
+// The tests that use it pin those values and the entries of the response;
+// what a failed call throws by default is pinned in coderunner_onerror_test.go.
+func newReturnModeCodeRunner(t *testing.T, mb *codeRunnerTestBackend) *CodeRunner {
+	t.Helper()
+	runner := newTestCodeRunner(t, mb)
+	if err := runner.SetOnError(OnErrorReturn); err != nil {
+		t.Fatalf("SetOnError: %v", err)
+	}
+	return runner
+}
+
 func testCtx() context.Context {
 	return userctx.WithUserContext(context.Background(), &userctx.UserContext{
 		UserID:        "test-user",
@@ -382,10 +395,11 @@ func TestCodeRunner_ToolError(t *testing.T) {
 			return nil, &testError{msg: "backend failure"}
 		},
 	}
-	runner := newTestCodeRunner(t, mb)
+	runner := newReturnModeCodeRunner(t, mb)
 
-	// Tool errors are returned to JS as error objects instead of panicking.
-	// The execute_code call itself succeeds; the error is in the results.
+	// With on_error "return" a call without a result reaches JS as an error
+	// object. The execute_code call itself succeeds; the error is in the
+	// results.
 	result, err := runner.Execute(testCtx(), `await toolmesh.test_foo({ key: "val" })`)
 	if err != nil {
 		t.Fatalf("unexpected Go error: %v", err)
@@ -539,9 +553,9 @@ func TestCodeRunner_ToolIsError_Catchable(t *testing.T) {
 			}, nil
 		},
 	}
-	runner := newTestCodeRunner(t, mb)
+	runner := newReturnModeCodeRunner(t, mb)
 
-	// JS code should be able to inspect the error result without panic
+	// With on_error "return" JS code inspects the error result as a value
 	code := `
 		const r = await toolmesh.test_foo({ page: "nonexistent" });
 		return { caught: false, errorMsg: r.error };
@@ -636,10 +650,11 @@ func TestCodeRunner_LoopWithFailingCalls(t *testing.T) {
 			}, nil
 		},
 	}
-	runner := newTestCodeRunner(t, mb)
+	runner := newReturnModeCodeRunner(t, mb)
 
 	// 3 iterations: call 1 succeeds, call 2 fails, call 3 succeeds.
-	// All 3 should execute — the failing call must not stop the loop.
+	// With on_error "return" all 3 execute: the failing call does not stop
+	// the loop.
 	code := `
 		for (let i = 0; i < 3; i++) {
 			await toolmesh.test_foo({ i: i });
@@ -676,9 +691,10 @@ func TestCodeRunner_ErrorReturnedToJS(t *testing.T) {
 			return nil, &testError{msg: "something broke"}
 		},
 	}
-	runner := newTestCodeRunner(t, mb)
+	runner := newReturnModeCodeRunner(t, mb)
 
-	// JS code can inspect the error object returned by a failed call.
+	// With on_error "return" JS code can inspect the error object a failed
+	// call resolves to.
 	code := `
 		const r = await toolmesh.test_foo({});
 		if (r.error) return { wasError: true, msg: r.error };
@@ -924,7 +940,7 @@ func TestCodeRunner_Compact_KeepsToolLevelErrors(t *testing.T) {
 			}, nil
 		},
 	}
-	runner := newTestCodeRunner(t, mb)
+	runner := newReturnModeCodeRunner(t, mb)
 
 	code := `
 		const r = await toolmesh.test_foo({});
@@ -949,7 +965,7 @@ func TestCodeRunner_Compact_KeepsDispatchErrors(t *testing.T) {
 			return nil, &testError{msg: "backend unreachable"}
 		},
 	}
-	runner := newTestCodeRunner(t, mb)
+	runner := newReturnModeCodeRunner(t, mb)
 
 	code := `
 		const r = await toolmesh.test_foo({});

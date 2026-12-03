@@ -38,6 +38,11 @@ type APIError struct {
 	// ProviderCode is the API's own error code extracted via errors.code_path
 	// (e.g. Stripe's "resource_missing"). Empty when undeclared or absent.
 	ProviderCode string
+	// Retryable says that the API answered with a status its description
+	// marks as temporary (listed in retry_on or not_ready_on): the same
+	// request may succeed later. Whether sending it again is safe depends
+	// on the tool; a backend clears the flag for a write it must not repeat.
+	Retryable bool
 }
 
 // Error renders the stable text form: "[<code>] HTTP <status>: <message>",
@@ -115,6 +120,7 @@ func (t *ToolDef) NotReadyError(status int) *APIError {
 				Code:       ErrCodeNotReady,
 				HTTPStatus: status,
 				Message:    "the API is still preparing the result; call the tool again later",
+				Retryable:  true,
 			}
 		}
 	}
@@ -195,6 +201,7 @@ func (m *ErrorMapper) CheckResponse(statusCode int, body []byte) (err error, ret
 	// Only statuses the DADL lists in retry_on are retried.
 	for _, code := range m.config.RetryOn {
 		if statusCode == code {
+			apiErr.Retryable = true
 			return apiErr, true
 		}
 	}

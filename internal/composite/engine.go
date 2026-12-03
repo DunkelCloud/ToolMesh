@@ -19,13 +19,13 @@ package composite
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 
 	"github.com/dop251/goja"
 
-	"github.com/DunkelCloud/ToolMesh/internal/dadl"
+	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
+	"github.com/DunkelCloud/ToolMesh/internal/urlredact"
 )
 
 // ToolExecutor is the function signature for executing a primitive tool.
@@ -89,6 +89,7 @@ func newRuntime(
 	}
 
 	// Set up api object with one method per primitive tool
+	newToolError := ToolErrors(rt)
 	apiObj := rt.NewObject()
 	for _, toolName := range toolNames {
 		tn := toolName // capture for closure
@@ -131,27 +132,25 @@ func newRuntime(
 				LatencyMs:  elapsed.Milliseconds(),
 			}
 			if err != nil {
-				event.Error = err.Error()
+				// The events travel in the metadata of the composite's
+				// result. A URL in the error text loses its query there,
+				// as it does in the result's text.
+				event.Error = urlredact.Text(err.Error())
 			}
 			mu.Lock()
 			*auditEvents = append(*auditEvents, event)
 			mu.Unlock()
 
 			if err != nil {
-				goErr := rt.NewGoError(fmt.Errorf("composite %s: api.%s failed: %w", compositeName, tn, err))
-				// DADL spec §8.2: a failed call rejects with an error the
-				// code can branch on — expose the semantic fields as
-				// properties next to the (fuller) message text.
-				var apiErr *dadl.APIError
-				if errors.As(err, &apiErr) {
-					_ = goErr.Set("code", apiErr.Code)
-					_ = goErr.Set("http_status", apiErr.HTTPStatus)
-					_ = goErr.Set("api_message", apiErr.Message)
-					if apiErr.ProviderCode != "" {
-						_ = goErr.Set("provider_code", apiErr.ProviderCode)
-					}
+				// A failed call rejects with a ToolError the code can branch
+				// on (DADL spec 8.2): the semantic fields are properties next
+				// to the (fuller) message text. execute_code throws the same.
+				te := toolerr.From(err)
+				te.Message = fmt.Sprintf("composite %s: api.%s failed: %s", compositeName, tn, err)
+				if te.Tool == "" {
+					te.Tool = tn
 				}
-				panic(goErr)
+				panic(newToolError(te))
 			}
 
 			return rt.ToValue(result)

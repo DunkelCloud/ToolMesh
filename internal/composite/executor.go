@@ -96,6 +96,15 @@ func Execute(
 	if err != nil {
 		var interrupt *goja.InterruptedError
 		if errors.As(err, &interrupt) {
+			// The run is interrupted with the error of its context. Keep
+			// it in the chain: a caller tells a deadline that passed from
+			// any other failure by it.
+			if cause, ok := interrupt.Value().(error); ok {
+				return &Result{
+					ConsoleOutput: consoleOutput,
+					AuditEvents:   auditEvents,
+				}, fmt.Errorf("composite %s: interrupted: %w", compositeName, cause)
+			}
 			return &Result{
 				ConsoleOutput: consoleOutput,
 				AuditEvents:   auditEvents,

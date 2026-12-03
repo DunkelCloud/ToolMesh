@@ -227,7 +227,7 @@ func debugToolDefinitions() []ToolDefinition {
 					},
 					argNamePattern: map[string]any{
 						contentKeyType:       jsonTypeString,
-						"enum":               []string{debugPatternASCII, "random"},
+						schemaKeyEnum:        []string{debugPatternASCII, "random"},
 						schemaKeyDescription: "ascii (default) = deterministic alphanumeric cycle; random = printable random.",
 					},
 				},

@@ -50,7 +50,7 @@ func TestCodeRunner_FailedCallEntryCarriesParams(t *testing.T) {
 			}, nil
 		},
 	}
-	runner := newTestCodeRunner(t, mb)
+	runner := newReturnModeCodeRunner(t, mb)
 
 	entries := runEntries(t, runner, `
 		await toolmesh.test_foo({id: 1});
@@ -86,7 +86,7 @@ func TestCodeRunner_ToolErrorEntryCarriesParams(t *testing.T) {
 			}, nil
 		},
 	}
-	runner := newTestCodeRunner(t, mb)
+	runner := newReturnModeCodeRunner(t, mb)
 
 	entries := runEntries(t, runner, `await toolmesh.test_foo({id: 7});`)
 	if len(entries) != 1 {
@@ -109,7 +109,7 @@ func TestCodeRunner_FailedCallParamsRedactSecrets(t *testing.T) {
 			return nil, &testError{msg: "login failed"}
 		},
 	}
-	runner := newTestCodeRunner(t, mb)
+	runner := newReturnModeCodeRunner(t, mb)
 
 	entries := runEntries(t, runner, `await toolmesh.test_foo({user: "ad", password: "hunter2", api_key: "k"});`)
 	params, ok := entries[0][resultKeyParams].(map[string]any)

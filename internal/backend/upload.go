@@ -1057,6 +1057,7 @@ func (u *uploadRun) incomplete(reason string) *ToolResult {
 		HTTPStatus: statusResumeIncomplete,
 		Message: fmt.Sprintf("the upload stopped with %d of %d bytes confirmed by the API: %s. "+
 			"Call the tool again with the same arguments to continue the upload; it does not start over.", sess.stored, sess.size, reason),
+		Retryable: true,
 	}, "")
 	return u.withUploadMetadata(result, map[string]any{metadataKeyUploadStored: sess.stored, metadataKeyUploadResumed: u.resumed})
 }

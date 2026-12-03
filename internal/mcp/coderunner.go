@@ -29,8 +29,11 @@ import (
 
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
 	"github.com/DunkelCloud/ToolMesh/internal/composite"
+	"github.com/DunkelCloud/ToolMesh/internal/config"
+	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 	"github.com/DunkelCloud/ToolMesh/internal/executor"
 	"github.com/DunkelCloud/ToolMesh/internal/metrics"
+	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 	"github.com/DunkelCloud/ToolMesh/internal/toolindex"
 	"github.com/DunkelCloud/ToolMesh/internal/tsdef"
 	"github.com/DunkelCloud/ToolMesh/internal/userctx"
@@ -85,7 +88,34 @@ const (
 	// inside it — the script consumes the result as data, so a note folded
 	// into it would corrupt the value the script sees.
 	resultKeyNotice = "notice"
+	// resultKeyToolError carries the structured form of a failed call: the
+	// fields of the ToolError the script caught, or would have caught with
+	// on_error "throw". It stands beside what a failed entry has always
+	// carried (the error text or the result), so nothing a reader of the
+	// response relies on changes shape.
+	resultKeyToolError = "toolError"
 )
+
+// How a failed tool call reaches the script (on_error). The server has a
+// default (TOOLMESH_CODE_ON_ERROR), and one run can choose the other with the
+// on_error argument of execute_code.
+const (
+	// OnErrorThrow rejects the call with a ToolError, as a composite's
+	// api.* call does. The script decides with try/catch whether it goes on.
+	OnErrorThrow = config.CodeOnErrorThrow
+	// OnErrorReturn resolves the call to a value, as execute_code did before
+	// the ToolError existed: undefined for arguments that could not be
+	// coerced, an {error, tool} object for a call without a result, and the
+	// first text block of an error result (parsed when it is JSON). A script
+	// that does not check carries on without the data.
+	OnErrorReturn = config.CodeOnErrorReturn
+)
+
+// ValidOnError reports whether mode names a way a failed call reaches the
+// script.
+func ValidOnError(mode string) bool {
+	return mode == OnErrorThrow || mode == OnErrorReturn
+}
 
 // CodeRunner executes JavaScript code in a sandboxed goja runtime,
 // resolving toolmesh.* calls to real tool executions via the executor.
@@ -134,10 +164,13 @@ type CodeRunner struct {
 	// configuration would stay out of its reach. A backend tool with the same
 	// sanitized name takes precedence. Set by NewHandler.
 	metaTools map[string]metaTool
+	// onError is how a failed tool call reaches a script that does not say
+	// so itself: OnErrorThrow or OnErrorReturn; "" is OnErrorThrow.
+	onError string
 	// metrics counts how scripts end and, for a script that runs to
-	// completion, which of its tool calls failed: the script got an error
-	// value instead of an exception and may have carried on without the
-	// data. Set by NewHandler; nil records nothing.
+	// completion with on_error "return", which of its tool calls failed:
+	// the script got an error value instead of an exception and may have
+	// carried on without the data. Set by NewHandler; nil records nothing.
 	metrics *metrics.Registry
 	// backends names the backend that owns a tool: for the metrics' backend
 	// label and to decide which of two tools keeps a shared sandbox name
@@ -204,6 +237,26 @@ func (r *CodeRunner) SetTimeout(d time.Duration) {
 		return
 	}
 	r.timeout = d
+}
+
+// SetOnError sets how a failed tool call reaches a script that does not
+// choose with on_error: OnErrorThrow (the default) or OnErrorReturn. Call it
+// before the runner handles requests.
+func (r *CodeRunner) SetOnError(mode string) error {
+	if !ValidOnError(mode) {
+		return fmt.Errorf("invalid on_error mode %q: must be %q or %q", mode, OnErrorThrow, OnErrorReturn)
+	}
+	r.onError = mode
+	return nil
+}
+
+// OnError returns how a failed tool call reaches a script that does not
+// choose with on_error.
+func (r *CodeRunner) OnError() string {
+	if r.onError == "" {
+		return OnErrorThrow
+	}
+	return r.onError
 }
 
 // SetMaxConcurrent bounds the execute_code runs in progress at once. One
@@ -393,6 +446,9 @@ type ExecuteOptions struct {
 	// only and are no part of the script, which therefore cannot present a
 	// proof on its own.
 	Proofs []string
+	// OnError chooses how a failed tool call reaches the script in this run:
+	// OnErrorThrow or OnErrorReturn. Empty takes the runner's default.
+	OnError string
 }
 
 // Execute runs code with default options — see ExecuteWithOptions.
@@ -412,6 +468,23 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 	// the script has run to completion counts as an error.
 	outcome := metrics.ScriptOutcomeError
 	defer func() { r.metrics.RecordCodeScript(outcome) }()
+
+	// How a failed call reaches this script: the run's own choice, else the
+	// server's default.
+	onError := opts.OnError
+	if onError == "" {
+		onError = r.OnError()
+	}
+	if !ValidOnError(onError) {
+		return &backend.ToolResult{
+			IsError: true,
+			Content: []any{map[string]any{
+				contentKeyType: contentKeyText,
+				contentKeyText: fmt.Sprintf("execute_code: on_error must be %q or %q, not %q", OnErrorThrow, OnErrorReturn, onError),
+			}},
+		}, nil
+	}
+	throws := onError == OnErrorThrow
 
 	// Static analysis: scan code-mode submissions for forbidden patterns
 	violations, err := composite.ScanCode(code, "execute_code")
@@ -500,8 +573,59 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 		return nil, fmt.Errorf("execute_code: set console: %w", err)
 	}
 
+	// fail hands a failed call to the script and lists it in the response.
+	// The entry carries what such an entry has always carried, plus the
+	// failure in structured form. With on_error "throw" the call rejects
+	// with that failure as a ToolError; with "return" it resolves to
+	// returned(), the value it resolved to before the ToolError existed,
+	// and the failure counts as swallowed should the script run to its end.
+	newToolError := composite.ToolErrors(rt)
+	// thrown are the ToolErrors this run threw, each with its text as the
+	// gateway wrote it: once a script has caught the error object, what
+	// that object says is in the script's hands.
+	var thrown []thrownError
+	// unhandled are the promises that are rejected while nothing handles
+	// the rejection. A failed call inside a promise the script never awaits
+	// (items.forEach(async ...)) ends up here and stays: the script runs to
+	// its end without the failure and without the data.
+	unhandled := map[*goja.Promise]struct{}{}
+	rt.SetPromiseRejectionTracker(func(p *goja.Promise, op goja.PromiseRejectionOperation) {
+		if op == goja.PromiseRejectionReject {
+			unhandled[p] = struct{}{}
+			return
+		}
+		delete(unhandled, p)
+	})
+	fail := func(entry map[string]any, te *toolerr.Error, swallowed failedCall, returned func() goja.Value) goja.Value {
+		fields := te.Fields()
+		entry[resultKeyToolError] = fields
+		mu.Lock()
+		results = append(results, entry)
+		if !throws {
+			failed[swallowed] = struct{}{}
+		}
+		mu.Unlock()
+		if !throws {
+			return returned()
+		}
+		jsErr := newToolError(te)
+		text, _ := fields[toolerr.FieldMessage].(string)
+		mu.Lock()
+		thrown = append(thrown, thrownError{obj: jsErr, text: toolerr.Name + ": " + text})
+		mu.Unlock()
+		panic(jsErr)
+	}
+
 	// Register toolmesh object with one method per tool
 	tmObj := rt.NewObject()
+	// The class of the errors, also under the name the TypeScript
+	// declarations give it, for a script that tests
+	// e instanceof toolmesh.ToolError.
+	if _, taken := view.nameMap[toolerr.Name]; !taken {
+		if class := rt.Get(toolerr.Name); class != nil {
+			_ = tmObj.Set(toolerr.Name, class)
+		}
+	}
 	for sanitized, canonical := range view.nameMap {
 		sn := sanitized // capture for closure
 		cn := canonical // capture for closure
@@ -513,7 +637,11 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 			mu.Unlock()
 
 			if count > maxCodeCalls {
-				panic(rt.NewGoError(fmt.Errorf("execute_code: exceeded maximum %d tool calls", maxCodeCalls)))
+				// An interrupt, not an exception: a script that catches the
+				// failure of every call would catch this one too, and run on
+				// reporting calls that were never made as failed ones.
+				rt.Interrupt(errCallLimit)
+				return goja.Undefined()
 			}
 
 			// Check context cancellation
@@ -547,16 +675,17 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 						logKeyTool, cn,
 						outcomeError, err,
 					)
-					mu.Lock()
-					results = append(results, map[string]any{
-						logKeyTool:      cn,
-						outcomeError:    fmt.Sprintf("coercion failed: %s", err),
-						resultKeyParams: executor.SanitizeParams(toolParams),
-					})
-					failed[failedCall{r.backendLabel(cn), metrics.SwallowedCoercion}] = struct{}{}
-					mu.Unlock()
-					// Return undefined — coercion failure is non-fatal
-					return goja.Undefined()
+					text := fmt.Sprintf("coercion failed: %s", err)
+					return fail(
+						map[string]any{
+							logKeyTool:      cn,
+							outcomeError:    text,
+							resultKeyParams: executor.SanitizeParams(toolParams),
+						},
+						r.toolError(sn, cn, toolerr.New(dadl.ErrCodeInvalidInput, text)),
+						failedCall{r.backendLabel(cn), metrics.SwallowedCoercion},
+						goja.Undefined,
+					)
 				}
 				toolParams = coerced
 			}
@@ -572,20 +701,21 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 					logKeyTool, cn,
 					outcomeError, err.Error(),
 				)
-				mu.Lock()
-				results = append(results, map[string]any{
-					logKeyTool:      cn,
-					outcomeError:    err.Error(),
-					resultKeyParams: executor.SanitizeParams(toolParams),
-				})
-				failed[failedCall{r.backendLabel(cn), metrics.SwallowedDispatch}] = struct{}{}
-				mu.Unlock()
-				// Return error object to JS instead of panicking.
-				// This lets loops continue and subsequent calls execute.
-				errObj := rt.NewObject()
-				_ = errObj.Set(outcomeError, err.Error())
-				_ = errObj.Set(logKeyTool, cn)
-				return rt.ToValue(errObj)
+				return fail(
+					map[string]any{
+						logKeyTool:      cn,
+						outcomeError:    err.Error(),
+						resultKeyParams: executor.SanitizeParams(toolParams),
+					},
+					r.toolError(sn, cn, toolerr.From(err)),
+					failedCall{r.backendLabel(cn), metrics.SwallowedDispatch},
+					func() goja.Value {
+						errObj := rt.NewObject()
+						_ = errObj.Set(outcomeError, err.Error())
+						_ = errObj.Set(logKeyTool, cn)
+						return rt.ToValue(errObj)
+					},
+				)
 			}
 
 			// A call refused for want of a hint proof ends the script. The
@@ -644,12 +774,17 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 			}
 			if result.IsError {
 				entry[resultKeyParams] = executor.SanitizeParams(toolParams)
+				te := r.toolError(sn, cn, backend.ToolErrorOf(result))
+				te.Result = errorResultObject(result)
+				return fail(
+					entry,
+					te,
+					failedCall{r.backendLabel(cn), metrics.SwallowedToolError},
+					func() goja.Value { return extractJSValue(rt, result) },
+				)
 			}
 			mu.Lock()
 			results = append(results, entry)
-			if result.IsError {
-				failed[failedCall{r.backendLabel(cn), metrics.SwallowedToolError}] = struct{}{}
-			}
 			mu.Unlock()
 
 			// Return the actual API response content for JS consumption,
@@ -672,7 +807,8 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 			count := callCount
 			mu.Unlock()
 			if count > maxCodeCalls {
-				panic(rt.NewGoError(fmt.Errorf("execute_code: exceeded maximum %d tool calls", maxCodeCalls)))
+				rt.Interrupt(errCallLimit)
+				return goja.Undefined()
 			}
 			if ctx.Err() != nil {
 				panic(rt.NewGoError(fmt.Errorf("execute_code: %w", ctx.Err())))
@@ -687,12 +823,23 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 			entry := map[string]any{logKeyTool: mn, resultKeyResult: result}
 			if result == nil || result.IsError {
 				entry[resultKeyParams] = executor.SanitizeParams(params)
+				te := backend.ToolErrorOf(result)
+				if te == nil {
+					te = toolerr.New(toolerr.CodeToolError, "the tool gave no result")
+				}
+				// A built-in tool belongs to no backend.
+				te.Tool, te.Backend = mn, ""
+				te.Message = sandboxCallFailed(mn, te.Message)
+				te.Result = errorResultObject(result)
+				return fail(
+					entry,
+					te,
+					failedCall{metricsBackendBuiltin, metrics.SwallowedToolError},
+					func() goja.Value { return extractJSValue(rt, result) },
+				)
 			}
 			mu.Lock()
 			results = append(results, entry)
-			if result == nil || result.IsError {
-				failed[failedCall{metricsBackendBuiltin, metrics.SwallowedToolError}] = struct{}{}
-			}
 			mu.Unlock()
 			return extractJSValue(rt, result)
 		})
@@ -760,6 +907,16 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 			fmt.Errorf("execute_code: %w", err)
 	}
 
+	// The script let a failed call's ToolError pass. Say what that means
+	// for the run, since a script written for failures as values stops here
+	// for the first time. The error is known by its identity and reported
+	// with the gateway's own text: the object is in the script's hands and
+	// is not read again.
+	if failure, ok := rejectionOf(val, thrown); ok {
+		outcome = failedOutcome(ctx)
+		return r.toolErrorEnd(results, console, view, opts, uncaughtToolErrorNote, failure, nil)
+	}
+
 	// Resolve promise
 	retVal, err := composite.ResolvePromise(val)
 	if err != nil {
@@ -768,9 +925,19 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 			fmt.Errorf("execute_code: %w", err)
 	}
 
-	// The script ran to completion. Each failed tool call it saw was handed
-	// to it as a value, not thrown, so the script may have carried on
-	// without the data; count them, once per backend and reason.
+	// The script ran to its end, but a failed call ended in a promise whose
+	// rejection nothing handles: the script neither saw the failure nor got
+	// the data. Its result is not what it looks like, so the run counts as
+	// failed. What the script returned is listed all the same.
+	if failure, ok := unawaitedOf(unhandled, thrown); ok {
+		return r.toolErrorEnd(results, console, view, opts, unawaitedToolErrorNote, failure, retVal)
+	}
+
+	// The script ran to completion. With on_error "return" each failed tool
+	// call it saw was handed to it as a value, not thrown, so the script may
+	// have carried on without the data; count them, once per backend and
+	// reason. A failure that was thrown is not among them: the script had
+	// to catch it to get here.
 	outcome = metrics.ScriptOutcomeOK
 	for f := range failed {
 		r.metrics.RecordSwallowedError(f.backend, f.reason)
@@ -895,6 +1062,157 @@ func (r *CodeRunner) installDiscovery(ctx context.Context, rt *goja.Runtime, tmO
 			return rt.ToValue(desc)
 		})
 	}
+}
+
+// errCallLimit interrupts a script that makes more tool calls than a run
+// may make.
+var errCallLimit = fmt.Errorf("exceeded maximum %d tool calls", maxCodeCalls)
+
+// thrownError is a ToolError a run threw: the error object the script got
+// and the failure as text.
+type thrownError struct {
+	obj  *goja.Object
+	text string
+}
+
+// What a caller is told when a run ends on a ToolError. Each note takes the
+// sentence about the listing (see toolErrorEnd) and is followed by the
+// failure itself.
+const (
+	// uncaughtToolErrorNote: the script let the failure pass.
+	uncaughtToolErrorNote = "uncaught ToolError. A failed tool call throws, and the script did not catch this failure, so the script ended on it. %s. " +
+		"To go on after a failure, catch it per call: try { ... } catch (e) { ... }, where e.code and e.message tell what failed."
+	// unawaitedToolErrorNote: the failure was thrown where the script never
+	// looked.
+	unawaitedToolErrorNote = "unawaited ToolError. A failed tool call ended in a promise whose rejection nothing handled when the script ended " +
+		"(a call that was not awaited, or a promise the script made from it and dropped), " +
+		"so the script ended without that failure and without the data of the call. %s. " +
+		"Await every call (for...of with await, or await Promise.all(...)), and catch the failure of a call the script should survive."
+)
+
+// toolErrorEnd is the outcome of a run that ends on a ToolError: the calls
+// that were made, and the error for the caller. The caller will run the
+// script again, changed, so the results of read calls shrink to their size
+// unless it asked for all results: what was read is read again, while the
+// answer of a call that may have changed something cannot be had twice.
+// The error says what happened, what the listing holds and how to write
+// the script; the failure comes last, because a backend chose its text.
+// returned is what the script returned when it ran to its end, nil
+// otherwise; it is listed after the calls.
+func (r *CodeRunner) toolErrorEnd(results []any, console []string, view *toolView, opts ExecuteOptions, note, failure string, returned any) (*backend.ToolResult, error) {
+	listed := "Every call listed in this result was made, the failed one included"
+	if !opts.IncludeResults {
+		results = compactReadResults(results, view.isReadTool)
+		listed += "; read calls are listed by the size of their result only"
+	}
+	if returned != nil {
+		results = append(results, map[string]any{resultKeyReturn: returned})
+	}
+	return r.errorResult(results, console),
+		fmt.Errorf("execute_code: "+note+" The failure: %s", listed, failure)
+}
+
+// rejectionOf reports whether val is a promise rejected with one of the
+// thrown errors, that is, whether the script ended on a ToolError it did
+// not catch or threw on, and returns that failure as text.
+func rejectionOf(val goja.Value, thrown []thrownError) (string, bool) {
+	if val == nil {
+		return "", false
+	}
+	promise, ok := val.Export().(*goja.Promise)
+	if !ok || promise.State() != goja.PromiseStateRejected {
+		return "", false
+	}
+	return thrownText(promise, thrown)
+}
+
+// unawaitedOf reports whether one of the promises nothing handles is
+// rejected with one of the thrown errors, and returns that failure as
+// text: the one that was thrown first.
+func unawaitedOf(unhandled map[*goja.Promise]struct{}, thrown []thrownError) (string, bool) {
+	at := len(thrown)
+	for promise := range unhandled {
+		reason, ok := promise.Result().(*goja.Object)
+		if !ok {
+			continue
+		}
+		for i := range thrown[:at] {
+			if thrown[i].obj == reason {
+				at = i
+				break
+			}
+		}
+	}
+	if at == len(thrown) {
+		return "", false
+	}
+	return thrown[at].text, true
+}
+
+// thrownText returns the text of the thrown error a promise is rejected
+// with.
+func thrownText(promise *goja.Promise, thrown []thrownError) (string, bool) {
+	reason, ok := promise.Result().(*goja.Object)
+	if !ok {
+		return "", false
+	}
+	for _, t := range thrown {
+		if t.obj == reason {
+			return t.text, true
+		}
+	}
+	return "", false
+}
+
+// errorResultObject returns the content of an error result when its first
+// text block is a JSON object or array, such as the exit code and the
+// output of a command that failed, and nil otherwise. A failed call throws
+// it as the property result of the ToolError: what the call resolves to
+// with on_error "return", for the results a script reads fields of.
+func errorResultObject(result *backend.ToolResult) any {
+	if result == nil {
+		return nil
+	}
+	for _, item := range result.Content {
+		m, ok := item.(map[string]any)
+		if !ok || m[contentKeyType] != contentKeyText {
+			continue
+		}
+		text, ok := m[contentKeyText].(string)
+		if !ok {
+			continue
+		}
+		var parsed any
+		if err := json.Unmarshal([]byte(text), &parsed); err != nil {
+			return nil
+		}
+		switch parsed.(type) {
+		case map[string]any, []any:
+			return parsed
+		}
+		return nil
+	}
+	return nil
+}
+
+// toolError completes the failure of a call to the tool cn that a script
+// made as toolmesh.<sn>: it names the tool and its backend, and the message
+// says which call failed.
+func (r *CodeRunner) toolError(sn, cn string, te *toolerr.Error) *toolerr.Error {
+	te.Tool = cn
+	if r.backends != nil {
+		if name, ok := r.backends.ResolveBackendName(cn); ok {
+			te.Backend = name
+		}
+	}
+	te.Message = sandboxCallFailed(sn, te.Message)
+	return te
+}
+
+// sandboxCallFailed is the message of a failed call a script made as
+// toolmesh.<name>.
+func sandboxCallFailed(name, text string) string {
+	return "toolmesh." + name + " failed: " + text
 }
 
 // namedTools returns the backend tools of the view a script names as

@@ -415,11 +415,15 @@ for the full narrative and details.
   list ToolMesh asks the session with a `ping`. A session that answers
   neither the ping nor the reading that follows, 10 seconds each, nor a
   call running on it, is closed, after the calls running on it have
-  returned, and the backend is connected anew. While calls run on the
-  session it is given `TOOLMESH_MCP_TIMEOUT` (by default 120 seconds)
-  first: a server that handles one request at a time says nothing while it
-  works on a call. A server that leaves pings unanswered and answers the
-  reading keeps its session. A reload of `backends.yaml` asks at once,
+  returned, and the backend is connected anew. A call that ran on the
+  session when it fell silent keeps it until the call has returned, at
+  most until the call's deadline (`TOOLMESH_EXEC_TIMEOUT`), and the session
+  is asked again then: a server that handles one request at a time says
+  nothing while it works on a call. Calls that come later do not keep it.
+  Only what the backend sends counts as an answer; a ping or a call that
+  runs into `TOOLMESH_MCP_TIMEOUT` does not. A server that leaves pings
+  unanswered and answers the reading keeps its session, and its readings
+  get 60 seconds from then on. A reload of `backends.yaml` asks at once,
   after it has closed sessions: those it replaced, or, when it is refused,
   those it opened. Until now such a backend stayed silent until it was
   restarted: every call ran into `TOOLMESH_MCP_TIMEOUT` while the server

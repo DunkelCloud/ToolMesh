@@ -258,10 +258,11 @@ type backendConn struct {
 	session *mcp.ClientSession
 	ended   bool
 	tools   []ToolDescriptor
-	// calls counts the calls on the session in place; it is replaced with
-	// the session (see sessionCalls). closing says that a session that said
-	// nothing is being closed, and no session is opened until it is (see
-	// dropSilentSession). Both are guarded by the adapter lock.
+	// calls keeps track of the calls on the session in place; it is
+	// replaced with the session (see sessionCalls). closing says that a
+	// session that said nothing is being closed, and no session is opened
+	// until it is (see dropSilentSession). Both are guarded by the adapter
+	// lock.
 	calls   *sessionCalls
 	closing bool
 	// include is the include_tools allow-set, or nil when the backend places

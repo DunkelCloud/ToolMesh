@@ -18,11 +18,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"reflect"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -47,7 +49,7 @@ import (
 //   - asks the session of an HTTP backend of the older revision, before each
 //     reading, whether it still answers (ping), and connects the backend
 //     again when it answers neither the ping nor the reading that follows,
-//     nor any call running on it. A session can stop answering without
+//     nor any call that ran on it then. A session can stop answering without
 //     ending: a server that serves all of its sessions over one connection
 //     sends every answer to the session opened last, and none at all once
 //     any one of them has ended. A reload of backends.yaml, which opens a
@@ -76,7 +78,8 @@ const (
 	// mcpPingTimeout is how long a session has to answer a ping, and, when it
 	// did not, the reading of its tool list that follows, before it is taken
 	// for one that no longer answers. A server answers both at once; this
-	// leaves room for a slow link.
+	// leaves room for a slow link. A backend that may leave pings unanswered
+	// gets the full mcpListTimeout for the reading (see watchBackend).
 	mcpPingTimeout = 10 * time.Second
 	// mcpFlagPingUnanswered names, for flagOnce, a backend that left a ping
 	// unanswered and answered the reading of its tool list.
@@ -125,7 +128,7 @@ type mcpPace struct {
 	minGap         time.Duration
 	list           time.Duration
 	ping           time.Duration // how long a session has to answer a ping; 0 sends none
-	callWait       time.Duration // how long a session with calls running on it may say nothing
+	callWait       time.Duration // how long a call without a deadline holds a session that says nothing
 	drain          time.Duration // bound of the wait for a silent session to be closed
 	handshake      time.Duration // bound of one attempt to connect
 	retryMin       time.Duration
@@ -382,13 +385,39 @@ func (a *MCPAdapter) watchBackend(ctx context.Context, name string, conn *backen
 		// answer, in a row of rounds it answered nothing in; zero while it
 		// answers.
 		quiet time.Time
+		// held, when not nil, holds the next round back until the calls
+		// that ran on the quiet session when it fell quiet have returned
+		// (see silentForGood). That round comes then, whatever the interval
+		// of the periodic reading.
+		held *callHold
+		// pingAnswered says that the session in place has answered a ping.
+		// pingsDoubted says that a session of the backend that had answered
+		// no ping was replaced as silent: the backend may leave pings
+		// unanswered, and a reading after a ping without an answer gets the
+		// full time of a reading until one of its sessions answers a ping.
+		pingAnswered, pingsDoubted bool
 	)
+	// notice takes up the session in place: what the watcher knows of a
+	// session starts anew with the next one.
+	notice := func(session *mcp.ClientSession) {
+		if session != nil && session != seen {
+			seen, seenSince, failing = session, time.Now(), false
+			quiet, held, pingAnswered = time.Time{}, nil, false
+		}
+	}
+	// pinged takes up what a ping found out. The session it asked may have
+	// come in since the watcher last looked, from a call that found the one
+	// before closed.
+	pinged := func(probe sessionProbe) {
+		notice(probe.session)
+		if probe.answered {
+			pingAnswered, pingsDoubted = true, false
+		}
+	}
 
 	for ctx.Err() == nil {
 		session, ended := a.sessionState(conn)
-		if session != nil && session != seen {
-			seen, seenSince, failing, quiet = session, time.Now(), false, time.Time{}
-		}
+		notice(session)
 		if session != nil && ended {
 			a.logger.Warn("backend connection lost", "name", name)
 			a.dropSession(conn, session)
@@ -418,7 +447,13 @@ func (a *MCPAdapter) watchBackend(ctx context.Context, name string, conn *backen
 			continue
 		}
 
-		asked, ok := awaitWake(ctx, conn.wake, pace.refresh)
+		var asked, ok bool
+		if held != nil {
+			asked, ok = held.await(ctx, conn.wake)
+			held = nil
+		} else {
+			asked, ok = awaitWake(ctx, conn.wake, pace.refresh)
+		}
 		if !ok {
 			return
 		}
@@ -440,8 +475,13 @@ func (a *MCPAdapter) watchBackend(ctx context.Context, name string, conn *backen
 		}
 
 		probe := a.pingSession(ctx, conn, pace)
+		pinged(probe)
 		readFrom := time.Now()
-		err := a.readAfterPing(ctx, name, conn, probe, pace)
+		readFor := pace.ping
+		if pingsDoubted && !pingAnswered {
+			readFor = pace.list
+		}
+		err := a.readAfterPing(ctx, name, conn, probe, readFor)
 		if ctx.Err() != nil {
 			return
 		}
@@ -450,16 +490,27 @@ func (a *MCPAdapter) watchBackend(ctx context.Context, name string, conn *backen
 				// The session may have stopped answering since the ping;
 				// it is asked again now rather than at the next round.
 				probe = a.pingSession(ctx, conn, pace)
+				pinged(probe)
 				probe.since = readFrom
 			}
 			switch {
 			case probe.silent && unanswered(err):
-				if a.silentForGood(name, conn, probe, pace, &quiet) {
+				replace, hold := a.silentForGood(name, conn, probe, pace, &quiet)
+				if replace {
+					if !pingAnswered {
+						pingsDoubted = true
+					}
 					a.dropSilentSession(ctx, name, conn, probe.session, time.Since(quiet), pace)
 					continue
 				}
+				held = hold
 			case probe.silent && err == nil:
 				quiet = time.Time{}
+				if !pingAnswered {
+					// Its silence to a ping tells nothing from now on:
+					// the reading is the witness, and gets its full time.
+					pingsDoubted = true
+				}
 				if a.flagOnce(name, mcpFlagPingUnanswered) {
 					a.logger.Info("backend did not answer a ping but answered the reading of its tool list, keeping its session",
 						"name", name, "waited", pace.ping.String())
@@ -552,8 +603,13 @@ type sessionProbe struct {
 	// since is when the first request went out that the session left
 	// unanswered: the ping, or the reading before it.
 	since time.Time
-	// silent says that the ping got no answer in the time the pace gives it.
+	// silent says that the ping got no answer in the time the pace gives it,
+	// nor in the time of a request (TOOLMESH_MCP_TIMEOUT) when that is
+	// shorter.
 	silent bool
+	// answered says that the backend answered the ping: with a result, or
+	// with an error it sent (see answeredByBackend).
+	answered bool
 }
 
 // pingsSession reports whether the watcher asks a session of a backend
@@ -567,8 +623,11 @@ func pingsSession(conn *backendConn, session *mcp.ClientSession) bool {
 
 // pingSession asks the session of a backend whether it still answers, with
 // a ping (see pingsSession for which sessions are asked). Any answer counts,
-// an error included, and so does a ping that fails before its time is up:
-// only silence makes the probe silent.
+// an error included, and so does a ping that fails before its time is up
+// for another reason than a timeout, such as a refused connection: only
+// silence makes the probe silent. The timeout of the request in the
+// transport (TOOLMESH_MCP_TIMEOUT) is silence as well, when it is the
+// shorter one.
 func (a *MCPAdapter) pingSession(ctx context.Context, conn *backendConn, pace mcpPace) sessionProbe {
 	session, ended := a.sessionState(conn)
 	if pace.ping <= 0 || session == nil || ended || !pingsSession(conn, session) {
@@ -578,90 +637,169 @@ func (a *MCPAdapter) pingSession(ctx context.Context, conn *backendConn, pace mc
 	pingCtx, cancel := context.WithTimeout(ctx, pace.ping)
 	defer cancel()
 	err := session.Ping(pingCtx, nil)
-	probe.silent = err != nil && pingCtx.Err() != nil && ctx.Err() == nil
+	if ctx.Err() != nil {
+		return probe
+	}
+	probe.silent = err != nil && (pingCtx.Err() != nil || unanswered(err))
+	probe.answered = answeredByBackend(err)
 	return probe
 }
 
 // readAfterPing reads the tool list of a backend. After a ping that got no
 // answer the reading is the second witness: a server may leave a ping
 // unanswered and still answer everything else, and is then kept. It is given
-// no more time than the ping, so that a session that answers nothing is
-// found soon.
-func (a *MCPAdapter) readAfterPing(ctx context.Context, name string, conn *backendConn, probe sessionProbe, pace mcpPace) error {
+// the time within, which the watcher keeps as short as the ping's, so that a
+// session that answers nothing is found soon, unless the backend may leave
+// pings unanswered.
+func (a *MCPAdapter) readAfterPing(ctx context.Context, name string, conn *backendConn, probe sessionProbe, within time.Duration) error {
 	if !probe.silent {
 		return a.discoverTools(ctx, name, conn)
 	}
-	readCtx, cancel := context.WithTimeout(ctx, pace.ping)
+	readCtx, cancel := context.WithTimeout(ctx, within)
 	defer cancel()
 	return a.discoverTools(readCtx, name, conn)
 }
 
 // unanswered reports whether a request failed because no answer came in its
-// time. The caller has checked that its own context is alive. A backend
-// cannot make an error look so: it chooses the text of its errors, not their
-// kind.
+// time, its own or that of the request in the transport. The caller has
+// checked that its own context is alive. A backend cannot make an error look
+// so: it chooses the text of its errors, not their kind.
 func unanswered(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded)
 }
 
+// The codes of the errors the SDK raises on this side of a connection: a
+// request the transport did not deliver or got no answer to (a refused or
+// reset connection, the timeout of the request), and a connection that is
+// closing. The SDK gives them the type of an error a backend sends,
+// jsonrpc.Error.
+const (
+	sdkCodeClientClosing = -32003
+	sdkCodeServerClosing = -32004
+	sdkCodeRejected      = -32005
+)
+
+// answeredByBackend reports whether a request got an answer from the
+// backend: a result, or an error the backend sent. An error that arose on
+// this side is no answer, however it is wrapped: a request that ran out of
+// time, its own or that of the transport (TOOLMESH_MCP_TIMEOUT), one the
+// transport could not deliver, and one on a connection that is closing. A
+// backend that sends an error under one of the codes of the SDK is taken at
+// its word, which can cost only its own session.
+func answeredByBackend(err error) bool {
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var transport *url.Error
+	if errors.As(err, &transport) {
+		return false
+	}
+	var sent *jsonrpc.Error
+	if !errors.As(err, &sent) {
+		return false
+	}
+	switch sent.Code {
+	case sdkCodeClientClosing, sdkCodeServerClosing, sdkCodeRejected:
+		return false
+	}
+	return true
+}
+
 // silentForGood decides about a session that answered neither a ping nor
-// the reading of its tool list: whether it is to be replaced. quiet is when
-// the session was first asked without an answer in the rounds it answered
-// nothing in; it is set here and cleared when the session turns out to
-// answer after all.
+// the reading of its tool list: whether it is to be replaced, and when it
+// is not, the calls that hold it, if any. quiet is when the session was
+// first asked without an answer in the rounds it answered nothing in; it is
+// set here and cleared when the session turns out to answer after all.
 //
 // A call on the session that got an answer since then keeps it. A server
 // that handles one request at a time says nothing to the watcher while it
-// works on a long call, so a session with calls running on it is given the
-// time a request may take (pace.callWait) before it is replaced: a call that
-// was running when it fell quiet has returned by then, and none of them got
-// an answer. A session with no call running is replaced at once.
-func (a *MCPAdapter) silentForGood(name string, conn *backendConn, probe sessionProbe, pace mcpPace, quiet *time.Time) bool {
+// works on a long call, so a call that ran on the session when it fell
+// quiet holds it until the call has returned, at the latest until its
+// deadline (for a call without one, until pace.callWait after it began);
+// the watcher asks the session again then (see callHold). Calls that began
+// later do not hold it: a caller cannot keep a session that says nothing in
+// place by calling it. A session that no call holds is replaced at once.
+func (a *MCPAdapter) silentForGood(name string, conn *backendConn, probe sessionProbe, pace mcpPace, quiet *time.Time) (bool, *callHold) {
 	if quiet.IsZero() {
 		*quiet = probe.since
 	}
 	calls := a.callsOn(conn, probe.session)
 	if calls == nil {
 		// The session is no longer the backend's.
-		return false
+		return false, nil
 	}
 	if calls.answeredSince(*quiet) {
 		*quiet = time.Time{}
-		return false
+		return false, nil
 	}
-	if running := calls.running.Load(); running > 0 && time.Since(*quiet) < pace.callWait {
-		a.logger.Debug("backend gave no answer while calls run on its session, asking it again",
-			"name", name, "calls", running, "quiet", time.Since(*quiet).Round(time.Millisecond).String())
-		return false
+	hold := calls.holdSince(*quiet, pace.callWait)
+	if hold == nil {
+		return true, nil
 	}
-	return true
+	a.logger.Debug("backend gave no answer while calls run on its session, asking it again once they have returned",
+		"name", name, "calls", len(hold.done), "quiet", time.Since(*quiet).Round(time.Millisecond).String(),
+		"until", time.Until(hold.due).Round(time.Millisecond).String())
+	return false, hold
 }
 
-// sessionCalls keeps count of the tool calls on one session of a backend:
-// how many are running, and when one of them last got an answer. The
-// watcher reads it to tell a session that says nothing apart from one whose
-// server works on a call (see silentForGood).
+// sessionCalls keeps track of the tool calls on one session of a backend:
+// those that run, and when one of them last got an answer. The watcher
+// reads it to tell a session that says nothing apart from one whose server
+// works on a call (see silentForGood).
 type sessionCalls struct {
-	running atomic.Int64
-	// answered is when a call last got an answer, in Unix nanoseconds; 0
-	// while none has.
+	mu      sync.Mutex
+	running map[*runningCall]struct{}
+	// answered is when a call last got an answer from the backend, in Unix
+	// nanoseconds; 0 while none has.
 	answered atomic.Int64
 }
 
-// call sends a tool call over session and counts it. A nil c sends it
-// uncounted.
+// runningCall is a call that runs on a session.
+type runningCall struct {
+	began time.Time
+	// deadline is the deadline of the call, zero when it has none.
+	deadline time.Time
+	// done is closed when the call has returned.
+	done chan struct{}
+}
+
+// call sends a tool call over session and keeps track of it. A nil c sends
+// it untracked.
 func (c *sessionCalls) call(ctx context.Context, session *mcp.ClientSession, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
 	if c == nil {
 		return session.CallTool(ctx, params)
 	}
-	c.running.Add(1)
-	defer c.running.Add(-1)
+	running := c.begin(ctx)
+	defer c.end(running)
 	result, err := session.CallTool(ctx, params)
-	var answer *jsonrpc.Error
-	if err == nil || errors.As(err, &answer) {
+	if answeredByBackend(err) {
 		c.answered.Store(time.Now().UnixNano())
 	}
 	return result, err
+}
+
+// begin records a call that starts now under ctx.
+func (c *sessionCalls) begin(ctx context.Context) *runningCall {
+	running := &runningCall{began: time.Now(), done: make(chan struct{})}
+	running.deadline, _ = ctx.Deadline()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.running == nil {
+		c.running = make(map[*runningCall]struct{})
+	}
+	c.running[running] = struct{}{}
+	return running
+}
+
+// end records that a call has returned.
+func (c *sessionCalls) end(running *runningCall) {
+	c.mu.Lock()
+	delete(c.running, running)
+	c.mu.Unlock()
+	close(running.done)
 }
 
 // answeredSince reports whether a call got an answer after t.
@@ -669,8 +807,74 @@ func (c *sessionCalls) answeredSince(t time.Time) bool {
 	return c.answered.Load() > t.UnixNano()
 }
 
-// callsOn returns the count of the calls on session, nil when session is no
-// longer the session of the backend.
+// holdSince returns the calls that hold a session that fell quiet at t (see
+// silentForGood): those that began no later than t and are not yet due.
+// A call is due at its deadline, and one without a deadline wait after it
+// began. It returns nil when no call holds the session.
+func (c *sessionCalls) holdSince(t time.Time, wait time.Duration) *callHold {
+	now := time.Now()
+	hold := &callHold{calls: c, since: t}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for running := range c.running {
+		if running.began.After(t) {
+			continue
+		}
+		due := running.deadline
+		if due.IsZero() {
+			due = running.began.Add(wait)
+		}
+		if !due.After(now) {
+			continue
+		}
+		hold.done = append(hold.done, running.done)
+		if due.After(hold.due) {
+			hold.due = due
+		}
+	}
+	if len(hold.done) == 0 {
+		return nil
+	}
+	return hold
+}
+
+// callHold is what holds back the replacement of a session that says
+// nothing: the calls that ran on it when it fell quiet (see silentForGood).
+type callHold struct {
+	calls *sessionCalls
+	// since is when the session fell quiet.
+	since time.Time
+	// done are closed as the calls return, and due is when the last of them
+	// is due.
+	done []<-chan struct{}
+	due  time.Time
+}
+
+// await waits until the calls of the hold have returned, one of them got an
+// answer or the last of them is due. A wake ends the wait as well, reported
+// as woken, and so does ctx, reported as not ok.
+func (h *callHold) await(ctx context.Context, wake <-chan struct{}) (woken, ok bool) {
+	timer := time.NewTimer(time.Until(h.due))
+	defer timer.Stop()
+	for _, done := range h.done {
+		select {
+		case <-ctx.Done():
+			return false, false
+		case <-wake:
+			return true, true
+		case <-timer.C:
+			return false, true
+		case <-done:
+			if h.calls.answeredSince(h.since) {
+				return false, true
+			}
+		}
+	}
+	return false, true
+}
+
+// callsOn returns the record of the calls on session, nil when session is
+// no longer the session of the backend.
 func (a *MCPAdapter) callsOn(conn *backendConn, session *mcp.ClientSession) *sessionCalls {
 	a.mu.RLock()
 	defer a.mu.RUnlock()

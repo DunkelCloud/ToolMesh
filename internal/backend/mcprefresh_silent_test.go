@@ -157,9 +157,24 @@ type scOutcome struct {
 // scCallAsync calls the tool of the backend in the background and gives up
 // after within.
 func scCallAsync(tr *rfTracked, within time.Duration) <-chan scOutcome {
+	ctx, cancel := context.WithTimeout(context.Background(), within)
+	return scCallUnder(ctx, cancel, tr)
+}
+
+// scCallWithoutDeadline calls the tool of the backend in the background
+// under a context without a deadline, which the returned function cancels.
+// The test cancels it at the latest when it ends.
+func scCallWithoutDeadline(t *testing.T, tr *rfTracked) (<-chan scOutcome, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	return scCallUnder(ctx, cancel, tr), cancel
+}
+
+// scCallUnder calls the tool of the backend in the background under ctx,
+// and calls cancel when the call has returned.
+func scCallUnder(ctx context.Context, cancel context.CancelFunc, tr *rfTracked) <-chan scOutcome {
 	called := make(chan scOutcome, 1)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), within)
 		defer cancel()
 		result, err := tr.Execute(ctx, rfLiveFirst, map[string]any{})
 		called <- scOutcome{result, err}
@@ -285,8 +300,10 @@ func scCall(t *testing.T, tr *rfTracked) {
 // finds that the session says nothing to a ping nor to the reading of its
 // tool list, closes it, and only then connects the backend again, which the
 // server answers. A call that waits on the silent session for an answer is
-// waited for, since closing the session waits for it. The server takes its time to close a session as well: a
-// session opened before the old one is closed would be left without answers.
+// waited for: it holds the session when it ran on it before the session fell
+// silent, and closing the session waits for it. The server takes its time to
+// close a session as well: a session opened before the old one is closed
+// would be left without answers.
 func TestMCPAdapter_SessionLeftWithoutAnswersIsReplaced(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -424,9 +441,10 @@ func TestMCPAdapter_CheckSessionsAsksAtOnce(t *testing.T) {
 
 // A server that handles one request at a time says nothing to a ping, nor
 // to the reading of its tool list, while it works on a long call. The
-// session is kept while the call runs, for as long as a request may take:
-// the calls that come meanwhile wait behind the long one, as they would
-// without the watcher, and all of them return with their results.
+// session is kept while the call runs, up to the call's deadline: the calls
+// that come meanwhile wait behind the long one, as they would without the
+// watcher, and all of them return with their results. A round the watcher
+// is asked for meanwhile finds the session held as well.
 func TestMCPAdapter_BusySessionIsKeptWhileACallRuns(t *testing.T) {
 	server := newSCBusyServer()
 	defer server.free()
@@ -437,7 +455,11 @@ func TestMCPAdapter_BusySessionIsKeptWhileACallRuns(t *testing.T) {
 
 	long := scCallAsync(tr, 10*time.Second)
 	<-server.started
-	rfEventually(t, "the watcher has found the session quiet in several rounds", func() bool {
+	rfEventually(t, "the watcher has found the session quiet", func() bool {
+		return strings.Count(tr.logs.String(), scWaitingLine) >= 1
+	})
+	tr.CheckSessions()
+	rfEventually(t, "the watcher has found the session quiet once more", func() bool {
 		return strings.Count(tr.logs.String(), scWaitingLine) >= 2
 	})
 	queued := scCallAsync(tr, 10*time.Second)
@@ -462,12 +484,13 @@ func TestMCPAdapter_BusySessionIsKeptWhileACallRuns(t *testing.T) {
 	}
 }
 
-// A session with a call running on it that says nothing for longer than a
-// request may take is replaced all the same. The call is not cut off: it
-// returns with its result, and the backend is connected again once it has.
-// Meanwhile a call fails at once as not connected, and so does a call that
-// finds its session closing and would connect the backend itself: it does
-// not wait for the close, whatever its deadline.
+// A session with a call running on it that says nothing for longer than the
+// call may take is replaced all the same: here a call without a deadline,
+// for which that is pace.callWait. The call is not cut off: it returns with
+// its result, and the backend is connected again once it has. Meanwhile a
+// call fails at once as not connected, and so does a call that finds its
+// session closing and would connect the backend itself: it does not wait for
+// the close, whatever its deadline.
 func TestMCPAdapter_CallOnASilentSessionIsLeftToFinish(t *testing.T) {
 	server := newSCBusyServer()
 	defer server.free()
@@ -478,7 +501,7 @@ func TestMCPAdapter_CallOnASilentSessionIsLeftToFinish(t *testing.T) {
 	conn := tr.backends[rfLive]
 	session := tr.currentSession(conn)
 
-	long := scCallAsync(tr, 10*time.Second)
+	long, _ := scCallWithoutDeadline(t, tr)
 	<-server.started
 	rfEventually(t, "the watcher has found the session silent", func() bool {
 		return strings.Contains(tr.logs.String(), scReplacedLine)
@@ -556,7 +579,9 @@ func TestMCPAdapter_SessionThatLeavesPingsUnansweredIsKept(t *testing.T) {
 // The watcher waits for a silent session to be closed before it connects
 // the backend again, and stops waiting after the time pace.drain gives it: a
 // call that is left unanswered on the session keeps it open until the call
-// gives up. The backend is connected again while that call still waits.
+// gives up. The backend is connected again while that call still waits. The
+// call has no deadline, and pace.callWait is zero, so it does not hold the
+// session.
 func TestMCPAdapter_SilentSessionNotClosedInTimeIsReplacedAllTheSame(t *testing.T) {
 	server := rfServer(scHandshakeOnly(), rfFirst)
 	deafener := newSCDeafener(server)
@@ -570,7 +595,7 @@ func TestMCPAdapter_SilentSessionNotClosedInTimeIsReplacedAllTheSame(t *testing.
 	session := tr.currentSession(conn)
 
 	deafener.deaf.Store(true)
-	stuck := scCallAsync(tr, 2*time.Second)
+	stuck, giveUp := scCallWithoutDeadline(t, tr)
 	rfEventually(t, "the call is left unanswered", func() bool { return deafener.heldCalls.Load() > 0 })
 	rfEventually(t, "the backend is connected again", func() bool {
 		s := tr.currentSession(conn)
@@ -585,13 +610,16 @@ func TestMCPAdapter_SilentSessionNotClosedInTimeIsReplacedAllTheSame(t *testing.
 		t.Errorf("the watcher did not say it stopped waiting for the close:\n%s", tr.logs.String())
 	}
 	scCall(t, tr)
+	giveUp()
 	if got := <-stuck; got.err == nil {
 		t.Error("the call that got no answer succeeded")
 	}
 }
 
 // Close ends the wait for a silent session to be closed: it returns within
-// its grace period although a call on that session gets no answer.
+// its grace period although a call on that session gets no answer. The call
+// has no deadline, and pace.callWait is zero, so it does not hold the
+// session.
 func TestMCPAdapter_CloseEndsTheWaitForASilentSession(t *testing.T) {
 	server := rfServer(scHandshakeOnly(), rfFirst)
 	deafener := newSCDeafener(server)
@@ -603,7 +631,7 @@ func TestMCPAdapter_CloseEndsTheWaitForASilentSession(t *testing.T) {
 	tr := rfConnected(t, pace, host.entry(rfLive))
 
 	deafener.deaf.Store(true)
-	stuck := scCallAsync(tr, time.Minute)
+	stuck, _ := scCallWithoutDeadline(t, tr)
 	rfEventually(t, "the call is left unanswered", func() bool { return deafener.heldCalls.Load() > 0 })
 	rfEventually(t, "the watcher has found the session silent", func() bool {
 		return strings.Contains(tr.logs.String(), scReplacedLine)
@@ -618,8 +646,13 @@ func TestMCPAdapter_CloseEndsTheWaitForASilentSession(t *testing.T) {
 	case <-time.After(pace.closeGrace + 3*time.Second):
 		t.Fatalf("Close waited for the silent session longer than its grace period:\n%s", tr.logs.String())
 	}
-	if got := <-stuck; got.err == nil {
-		t.Error("the call that got no answer succeeded")
+	select {
+	case got := <-stuck:
+		if got.err == nil {
+			t.Error("the call that got no answer succeeded")
+		}
+	case <-time.After(3 * time.Second):
+		t.Error("Close did not end the call that got no answer")
 	}
 }
 
@@ -690,10 +723,19 @@ func TestMCPAdapter_SSESessionIsAskedWhetherItAnswers(t *testing.T) {
 	}
 }
 
+// scRunning is a call that runs on a session, for TestSilentForGood: how
+// long ago it began, and how long from now its deadline is, 0 for a call
+// without one and less than 0 for one past its deadline.
+type scRunning struct {
+	ago, deadline time.Duration
+}
+
 // The verdict about a session that answered neither a ping nor the reading
-// of its tool list: replaced at once when no call runs on it, given
-// pace.callWait while calls run, kept when a call got an answer since it
-// fell quiet, and left alone once it is no longer the backend's session.
+// of its tool list: replaced at once when no call holds it; held by the
+// calls that ran on it when it fell quiet, each until its deadline, or
+// pace.callWait after it began for a call without one; not held by calls
+// that began later; kept when a call got an answer since it fell quiet; and
+// left alone once it is no longer the backend's session.
 func TestSilentForGood(t *testing.T) {
 	const callWait = time.Minute
 	now := time.Now()
@@ -701,26 +743,83 @@ func TestSilentForGood(t *testing.T) {
 		name string
 		// quiet is how long ago the session fell quiet, 0 for this round.
 		quiet    time.Duration
-		running  int64
+		running  []scRunning
 		answered time.Duration // how long ago a call got an answer; 0 for none
 		replaced bool
 		want     bool
+		// held is how many calls hold the session, and due how long from
+		// now the last of them is due.
+		held int
+		due  time.Duration
 		// keepQuiet says that the time the session fell quiet is kept.
 		keepQuiet bool
 	}{
 		{name: "no call runs", want: true, keepQuiet: true},
-		{name: "a call runs", running: 1, keepQuiet: true},
-		{name: "calls run, quiet for less than a request may take", quiet: callWait / 2, running: 2, keepQuiet: true},
-		{name: "calls run, quiet for longer than a request may take", quiet: 2 * callWait, running: 1, want: true, keepQuiet: true},
-		{name: "a call got an answer since", quiet: 2 * callWait, running: 1, answered: callWait},
+		{
+			name:    "a call that ran when it fell quiet, before its deadline",
+			running: []scRunning{{ago: time.Second, deadline: callWait / 2}},
+			held:    1, due: callWait / 2, keepQuiet: true,
+		},
+		{
+			name:    "a call that ran when it fell quiet, past its deadline",
+			running: []scRunning{{ago: time.Second, deadline: -time.Second}},
+			want:    true, keepQuiet: true,
+		},
+		{
+			name:    "a call with a deadline longer than a request may take",
+			quiet:   2 * callWait,
+			running: []scRunning{{ago: 3 * callWait, deadline: callWait}},
+			held:    1, due: callWait, keepQuiet: true,
+		},
+		{
+			name:    "a call without a deadline, quiet for less than a request may take",
+			quiet:   callWait / 2,
+			running: []scRunning{{ago: callWait/2 + time.Second}},
+			held:    1, due: callWait/2 - time.Second, keepQuiet: true,
+		},
+		{
+			name:    "a call without a deadline, quiet for longer than a request may take",
+			quiet:   2 * callWait,
+			running: []scRunning{{ago: 2*callWait + time.Second}},
+			want:    true, keepQuiet: true,
+		},
+		{
+			name:    "calls that began after it fell quiet",
+			quiet:   callWait / 2,
+			running: []scRunning{{ago: callWait / 4, deadline: callWait}, {ago: time.Second}},
+			want:    true, keepQuiet: true,
+		},
+		{
+			name:  "the last of several calls is due",
+			quiet: time.Second,
+			running: []scRunning{
+				{ago: 2 * time.Second, deadline: callWait},
+				{ago: 3 * time.Second, deadline: 2 * callWait},
+				{ago: 4 * time.Second, deadline: -time.Second},
+				{ago: 0, deadline: 3 * callWait},
+			},
+			held: 2, due: 2 * callWait, keepQuiet: true,
+		},
+		{
+			name:     "a call got an answer since",
+			quiet:    2 * callWait,
+			running:  []scRunning{{ago: 3 * callWait, deadline: callWait}},
+			answered: callWait,
+		},
 		{name: "a call got an answer before", quiet: callWait / 2, answered: callWait, want: true, keepQuiet: true},
 		{name: "the session was replaced", replaced: true, keepQuiet: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tr := rfAdapter(t, scPace())
 			session := &mcp.ClientSession{}
-			calls := &sessionCalls{}
-			calls.running.Store(tc.running)
+			calls := &sessionCalls{running: map[*runningCall]struct{}{}}
+			for _, r := range tc.running {
+				call := &runningCall{began: now.Add(-r.ago), done: make(chan struct{})}
+				if r.deadline != 0 {
+					call.deadline = now.Add(r.deadline)
+				}
+				calls.running[call] = struct{}{}
+			}
 			if tc.answered > 0 {
 				calls.answered.Store(now.Add(-tc.answered).UnixNano())
 			}
@@ -740,8 +839,25 @@ func TestSilentForGood(t *testing.T) {
 				before = probe.since
 			}
 
-			if got := tr.silentForGood(rfLive, conn, probe, pace, &quiet); got != tc.want {
+			got, hold := tr.silentForGood(rfLive, conn, probe, pace, &quiet)
+			if got != tc.want {
 				t.Errorf("silentForGood = %v, want %v", got, tc.want)
+			}
+			switch {
+			case tc.held == 0 && hold != nil:
+				t.Errorf("held by %d calls, want by none", len(hold.done))
+			case tc.held > 0 && hold == nil:
+				t.Errorf("held by no call, want by %d", tc.held)
+			case tc.held > 0:
+				if len(hold.done) != tc.held {
+					t.Errorf("held by %d calls, want by %d", len(hold.done), tc.held)
+				}
+				if want := now.Add(tc.due); !hold.due.Equal(want) {
+					t.Errorf("due in %v, want in %v", hold.due.Sub(now), tc.due)
+				}
+				if !hold.since.Equal(before) {
+					t.Errorf("held since %v, want %v", hold.since, before)
+				}
 			}
 			if tc.keepQuiet && !quiet.Equal(before) {
 				t.Errorf("quiet = %v, want %v", quiet, before)

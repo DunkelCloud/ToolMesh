@@ -704,9 +704,12 @@ func TestRestAuth_RedactEchoedCredentialsXML(t *testing.T) {
 				t.Fatalf("the converted answer does not hold the token, the case tests nothing: %s (%v)", converted, err)
 			}
 			// ... and the XML search redacts it there.
-			got := auth.RedactEchoedCredentialsXML(resp, body, XMLOptions{})
+			got, replaced, convErr := auth.RedactEchoedCredentialsXML(resp, body, XMLOptions{})
 			if strings.Contains(string(got), "trial12345") {
 				t.Errorf("token left in %s", got)
+			}
+			if !replaced || convErr != nil {
+				t.Errorf("replaced = %v, err = %v; want the converted form and no error", replaced, convErr)
 			}
 			m := NewErrorMapper(ErrorConfig{MessagePath: testS3MessagePath, CodePath: testS3CodePath}).ReadXML(XMLOptions{})
 			err, _ = m.CheckResponse(resp.StatusCode, got)
@@ -722,18 +725,40 @@ func TestRestAuth_RedactEchoedCredentialsXML(t *testing.T) {
 
 	// A token the plain search finds leaves the answer XML.
 	body := []byte(answer(sigV4TestToken))
-	got := string(auth.RedactEchoedCredentialsXML(resp, body, XMLOptions{}))
-	if strings.Contains(got, "trial12345") || !strings.HasPrefix(got, "<?xml") || !strings.Contains(got, RedactedPlaceholder) {
-		t.Errorf("plain token: got %s", got)
+	plain, replaced, convErr := auth.RedactEchoedCredentialsXML(resp, body, XMLOptions{})
+	if got := string(plain); strings.Contains(got, "trial12345") || !strings.HasPrefix(got, "<?xml") ||
+		!strings.Contains(got, RedactedPlaceholder) || replaced || convErr != nil {
+		t.Errorf("plain token: got %s (replaced %v, err %v)", got, replaced, convErr)
 	}
-	// A successful answer and another auth type are not searched.
+	// An answer cut short cannot be converted: it comes back as the search
+	// of the answer as sent leaves it, with the error that tells the caller
+	// a token hidden in it cannot have been found.
 	hidden := []byte(answer(tests[0].quoted))
-	if got := auth.RedactEchoedCredentialsXML(&http.Response{StatusCode: http.StatusOK, Request: req}, hidden, XMLOptions{}); string(got) != string(hidden) {
-		t.Errorf("a 200 answer was changed: %s", got)
+	cut := hidden[:len(hidden)-len("</Error>")]
+	got, replaced, convErr := auth.RedactEchoedCredentialsXML(resp, cut, XMLOptions{})
+	if string(got) != string(cut) || replaced || convErr == nil {
+		t.Errorf("cut answer: got %s (replaced %v, err %v), want it unchanged with an error", got, replaced, convErr)
 	}
+	// A successful answer and another auth type are not searched, whole or
+	// cut: nothing was looked for, so there is no error either.
+	ok := &http.Response{StatusCode: http.StatusOK, Request: req}
 	bearer := NewRestAuth(AuthConfig{Type: authTypeBearer, Credential: "c"}, svBucketHost, sigV4Store{}, slog.Default())
-	if got := bearer.RedactEchoedCredentialsXML(resp, hidden, XMLOptions{}); string(got) != string(hidden) {
-		t.Errorf("another auth type changed the answer: %s", got)
+	unsearched := []struct {
+		name string
+		auth *RestAuth
+		resp *http.Response
+		body []byte
+	}{
+		{"a 200 answer", auth, ok, hidden},
+		{"a cut 200 answer", auth, ok, cut},
+		{"another auth type", bearer, resp, hidden},
+		{"another auth type, cut", bearer, resp, cut},
+	}
+	for _, tt := range unsearched {
+		got, replaced, convErr := tt.auth.RedactEchoedCredentialsXML(tt.resp, tt.body, XMLOptions{})
+		if string(got) != string(tt.body) || replaced || convErr != nil {
+			t.Errorf("%s: got %s (replaced %v, err %v), want it unchanged without an error", tt.name, got, replaced, convErr)
+		}
 	}
 }
 

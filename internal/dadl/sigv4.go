@@ -320,24 +320,27 @@ func (a *RestAuth) RedactEchoedCredentials(resp *http.Response, body []byte) []b
 // the search of the answer as sent cannot see may stand in clear in what
 // result_path, transform and errors.message_path read. The converted
 // answer is searched too, and when the token turns up there, the answer is
-// replaced by its converted form with the token redacted; the response
-// pipeline and the error paths read that form as they would read the
-// converted answer. An answer that cannot be converted is returned as
-// RedactEchoedCredentials returns it: nothing decodes it later either.
-func (a *RestAuth) RedactEchoedCredentialsXML(resp *http.Response, body []byte, opts XMLOptions) []byte {
+// replaced by its converted form with the token redacted, and replaced is
+// true; the response pipeline and the error paths read that form as they
+// would read the converted answer. An answer that is searched but cannot be
+// converted is returned as RedactEchoedCredentials returns it, with the
+// error of the conversion: nothing decodes it later either, but an answer
+// the caller cut short may hide the token in a form only the conversion of
+// the whole answer decodes.
+func (a *RestAuth) RedactEchoedCredentialsXML(resp *http.Response, body []byte, opts XMLOptions) (out []byte, replaced bool, err error) {
 	token := a.echoedToken(resp, body)
 	if token == "" {
-		return body
+		return body, false, nil
 	}
 	body = redactEchoedToken(body, token)
 	converted, err := XMLToJSON(body, opts)
 	if err != nil {
-		return body
+		return body, false, err
 	}
 	if scrubbed := redactEchoedToken(converted, token); !bytes.Equal(scrubbed, converted) {
-		return scrubbed
+		return scrubbed, true, nil
 	}
-	return body
+	return body, false, nil
 }
 
 // echoedToken returns the token RedactEchoedCredentials searches the answer

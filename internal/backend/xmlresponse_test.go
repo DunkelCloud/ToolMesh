@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -521,6 +522,226 @@ func TestRESTAdapter_XMLResponse_EchoedTokenOnRedirectStatus(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// An error answer that quotes the session token in a form only the
+// conversion decodes is replaced by its converted form (see
+// dadl.RestAuth.RedactEchoedCredentialsXML), which the error text or the
+// errors paths may then quote. What the tool redacts in its results must
+// not show there: not for a redact path that relies on the rules of an XML
+// tool, which JSON rules would miss, and not on a tool whose paths name
+// positions in the result its result_path shapes. A 200 answer with the
+// same fields shows that each path does redact them in a result.
+func TestRESTAdapter_XMLResponse_EchoedTokenErrorRedacted(t *testing.T) {
+	const token = "EXAMPLE-session-token/of+the==trial24680" //nolint:gosec // test fixture, not a credential
+	hidden := strings.NewReplacer("+", "&#43;", "/", "&#x2F;").Replace(token)
+	paths := []struct {
+		name string
+		// path is the redact path below $.Result, inner the XML of the
+		// fields inside <Result>.
+		path, inner string
+	}{
+		{"name over a repeated element", ".Keys.Key.Secret",
+			`<Keys><Key><Secret>topsecret-1</Secret></Key><Key><Secret>topsecret-2</Secret></Key></Keys>`},
+		{"wildcard on a single element", ".Keys.Key[*].Secret", `<Keys><Key><Secret>topsecret-1</Secret></Key></Keys>`},
+		{"#text on a plain string", ".Owner.ID.#text", `<Owner><ID>topsecret-1</ID></Owner>`},
+		{"dotted name", ".Secret.Key", `<Secret.Key>topsecret-1</Secret.Key>`},
+	}
+	variants := []struct {
+		name string
+		// extra is the YAML for sigv4XMLDADL, with %s for the redact path
+		// below $.Result; behind result_path $.Result the path starts at $.
+		extra string
+	}{
+		{"no errors block", `      redact: ["$.Result%s"]`},
+		{"errors path that misses", `      redact: ["$.Result%s"]
+    errors:
+      message_path: $.Error.Message`},
+		{"result_path", `      result_path: $.Result
+      redact: ["$%s"]`},
+	}
+	for _, p := range paths {
+		answer := func(status int) string {
+			note := ""
+			if status >= http.StatusMultipleChoices {
+				note = `<Note>` + hidden + `</Note>`
+			}
+			return `<Result>` + note + p.inner + `</Result>`
+		}
+		// The case tests something only if JSON rules miss the field in
+		// the converted answer.
+		converted, err := dadl.XMLToJSON([]byte(answer(http.StatusForbidden)), dadl.XMLOptions{})
+		if err != nil {
+			t.Fatalf("%s: XMLToJSON: %v", p.name, err)
+		}
+		if plain, err := dadl.RedactResult(converted, []string{"$.Result" + p.path}); err != nil || !strings.Contains(string(plain), "topsecret") {
+			t.Fatalf("%s: JSON rules redact the field too (%v), the case tests nothing: %s", p.name, err, plain)
+		}
+		for _, v := range variants {
+			for _, status := range []int{http.StatusOK, http.StatusMultipleChoices, http.StatusForbidden} {
+				t.Run(fmt.Sprintf("%s/%s/%d", p.name, v.name, status), func(t *testing.T) {
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.Header.Get("X-Amz-Security-Token") != token {
+							w.WriteHeader(http.StatusInternalServerError)
+							return
+						}
+						w.Header().Set(testHeaderContentType, "application/xml")
+						w.WriteHeader(status)
+						_, _ = w.Write([]byte(answer(status)))
+					}))
+					t.Cleanup(srv.Close)
+					spec, err := dadl.ParseBytes([]byte(fmt.Sprintf(sigv4XMLDADL(fmt.Sprintf(v.extra, p.path)), srv.URL)))
+					if err != nil {
+						t.Fatalf("ParseBytes: %v", err)
+					}
+					a, err := NewRESTAdapter(spec, sigv4XMLCreds(token), slog.Default(), testRESTOpts)
+					if err != nil {
+						t.Fatal(err)
+					}
+					result, err := a.Execute(context.Background(), "list_buckets", nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					text := resultText(t, result)
+					if strings.Contains(text, "topsecret") || strings.Contains(text, "trial24680") {
+						t.Fatalf("a redacted field or the token reached the caller: %s", text)
+					}
+					if status == http.StatusOK {
+						if result.IsError || !strings.Contains(text, dadl.RedactedPlaceholder) {
+							t.Errorf("want the result with the field redacted: %s", text)
+						}
+					} else if !result.IsError {
+						t.Errorf("want an error result: %s", text)
+					}
+				})
+			}
+		}
+	}
+}
+
+// A streamed binary or file_url tool reads its error answers as XML like a
+// buffered one, so a session token they quote in a form only the
+// conversion decodes is redacted on either path. An XML error answer longer
+// than the streamed path reads, or one whose read breaks off, is not read
+// whole and cannot be converted, and a token hidden in it could not be
+// found: its quote is left out. Without a session token nothing is searched
+// for, and such an answer is quoted as before. The buffered path fails a
+// call whose read breaks off and quotes nothing.
+func TestRESTAdapter_XMLResponse_EchoedTokenStreamedError(t *testing.T) {
+	const token = "EXAMPLE-session-token/of+the==trial13579" //nolint:gosec // test fixture, not a credential
+	hidden := strings.NewReplacer("+", "&#43;", "/", "&#x2F;").Replace(token)
+	short := `<Error><Code>InvalidToken</Code><Message>The provided token is malformed.</Message><Token-0>` +
+		hidden + `</Token-0></Error>`
+	// Longer than the 64 KiB a streamed call reads of an error answer.
+	long := `<Error><Code>InvalidToken</Code><Message>The provided token is malformed.</Message><Token-0>` +
+		hidden + `</Token-0><Padding>` + strings.Repeat("x", 80<<10) + `</Padding></Error>`
+	// The answer up to the hidden token, of which the server announces more
+	// than it sends before it closes the connection.
+	broken := `<Error><Code>InvalidToken</Code><Message>The provided token is malformed.</Message><Token-0>` +
+		hidden + `</Token-0>`
+	const doc = `
+spec: "https://dadl.ai/spec/dadl-spec-v0.2.md"
+requires:
+  features: [xml_response]
+backend:
+  name: objects
+  type: rest
+  base_url: %s
+  auth:
+    type: sigv4
+    access_key_credential: objects_access_key
+    secret_key_credential: objects_secret_key
+    session_token_credential: objects_session_token
+    region: us-east-1
+    service: s3
+  defaults:
+    response:
+      format: xml
+%s
+  tools:
+    get_object:
+      method: GET
+      path: /bkt/obj
+      response:
+%s
+        streaming: %t
+        stream_handling: collect
+`
+	tools := []struct{ name, defaults, response string }{
+		{"file_url with errors.format xml", `    errors:
+      format: xml
+      message_path: $.Error.Message
+      code_path: $.Error.Code`, `        format: json
+        type: file_url`},
+		{"binary without errors block", "", `        binary: true
+        content_type: application/octet-stream`},
+	}
+	for _, tool := range tools {
+		for _, streaming := range []bool{false, true} {
+			for _, tc := range []struct {
+				name, body, token string
+				// aborted makes the server announce more than body and
+				// close the connection after it; withheld is whether the
+				// streamed path leaves the answer out.
+				aborted, withheld bool
+			}{
+				{"short answer", short, token, false, false},
+				{"answer longer than the read limit", long, token, false, true},
+				{"long answer without a session token", long, "", false, false},
+				{"answer whose read breaks off", broken, token, true, true},
+				{"broken off answer without a session token", broken, "", true, false},
+			} {
+				t.Run(fmt.Sprintf("%s/streaming=%t/%s", tool.name, streaming, tc.name), func(t *testing.T) {
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.Header.Get("X-Amz-Security-Token") != tc.token {
+							w.WriteHeader(http.StatusInternalServerError)
+							return
+						}
+						w.Header().Set(testHeaderContentType, "application/xml")
+						if tc.aborted {
+							w.Header().Set("Content-Length", strconv.Itoa(len(tc.body)+512))
+						}
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = w.Write([]byte(tc.body))
+					}))
+					t.Cleanup(srv.Close)
+					spec, err := dadl.ParseBytes([]byte(fmt.Sprintf(doc, srv.URL, tool.defaults, tool.response, streaming)))
+					if err != nil {
+						t.Fatalf("ParseBytes: %v", err)
+					}
+					a, err := NewRESTAdapter(spec, sigv4XMLCreds(tc.token), slog.Default(), testRESTOpts)
+					if err != nil {
+						t.Fatal(err)
+					}
+					a.SetFileBroker(&FileBrokerClient{BaseURL: srv.URL, HTTPClient: srv.Client()})
+					result, err := a.Execute(context.Background(), "get_object", nil)
+					if err != nil {
+						if !tc.aborted || streaming {
+							t.Fatal(err)
+						}
+						if strings.Contains(err.Error(), "trial13579") {
+							t.Fatalf("the session token reached the caller: %v", err)
+						}
+						return
+					}
+					text := resultText(t, result)
+					if !result.IsError {
+						t.Fatalf("want an error result: %.300s", text)
+					}
+					decoded := strings.NewReplacer("&#43;", "+", "&#x2F;", "/").Replace(text)
+					if tc.token != "" && (strings.Contains(text, "trial13579") || strings.Contains(decoded, token)) {
+						t.Fatalf("the session token reached the caller: %.300s", text)
+					}
+					if withheld := strings.Contains(text, streamErrorBodyCut); withheld != (streaming && tc.withheld) {
+						t.Errorf("answer left out = %t, want %t: %.300s", withheld, streaming && tc.withheld, text)
+					}
+					if tc.token == "" && !strings.Contains(text, "InvalidToken") {
+						t.Errorf("without a session token the answer is quoted as before: %.300s", text)
+					}
+				})
+			}
+		}
 	}
 }
 

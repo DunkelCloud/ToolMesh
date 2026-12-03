@@ -154,6 +154,39 @@ func TestSetAccessAnnotations_CopiesTheMap(t *testing.T) {
 	}
 }
 
+// The log names the promoted tools an entry marks read-only or only
+// adding, so the operator sees what a class name covers across backends.
+func TestSetAccessAnnotations_LogsTheToolsItRelaxes(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	object := map[string]any{contentKeyType: jsonTypeObject}
+	mb := &promotingBackend{promoted: []backend.Promotion{
+		{Descriptor: backend.ToolDescriptor{Name: anToolLookup, InputSchema: object, Access: anClassOwn}, Canonical: anBackend + "_" + anToolLookup},
+		{Descriptor: backend.ToolDescriptor{Name: anToolPlain, InputSchema: object, Access: accessClassWrite}, Canonical: anBackend + "_" + anToolPlain},
+		{Descriptor: backend.ToolDescriptor{Name: "remove", InputSchema: object, Access: accessClassDangerous}, Canonical: anBackend + "_remove"},
+	}}
+	h := NewHandler(nil, mb, nil, "", nil, logger, false)
+	if err := h.SetAccessAnnotations(map[string]string{
+		anClassOwn:           config.AccessHintsRead,
+		accessClassWrite:     config.AccessHintsAdditive,
+		accessClassDangerous: config.AccessHintsWrite,
+	}); err != nil {
+		t.Fatalf("SetAccessAnnotations: %v", err)
+	}
+	logs := buf.String()
+	for _, want := range []string{
+		"read-only; a client may call them without asking its user\" class=billing tools=[notes_find_note]",
+		"only adding, never deleting or overwriting\" class=write tools=[notes_plain]",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("the log lacks %q:\n%s", want, logs)
+		}
+	}
+	if strings.Contains(logs, "notes_remove") {
+		t.Errorf("a tool whose hints are not relaxed is named:\n%s", logs)
+	}
+}
+
 // A class no promoted tool carries, most often a misspelled one, is named
 // in the log; a class that is carried is not.
 func TestSetAccessAnnotations_WarnsForClassWithoutTools(t *testing.T) {

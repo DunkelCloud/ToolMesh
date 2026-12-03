@@ -111,9 +111,13 @@ func (h *Handler) promotedAnnotations(d backend.ToolDescriptor) *backend.ToolAnn
 // expose_tools other hints than the default ones of their class
 // (TOOLMESH_ACCESS_ANNOTATIONS): overrides maps a class to one of the
 // config.AccessHints* values. It returns an error, and changes nothing,
-// for an unknown value. It logs a warning for every class that no tool
-// under expose_tools carries at the time of the call, which is most often
-// a misspelled class. Call it before the handler serves requests.
+// for an unknown value. Call it before the handler serves requests.
+//
+// An entry covers its class in every backend and unit, also in one added
+// later by a reload. So that the operator sees what an entry covers, it
+// logs, for the tools under expose_tools at the time of the call, the
+// tools an entry marks read-only or only adding, and a warning for every
+// class that no such tool carries, most often a misspelled class.
 func (h *Handler) SetAccessAnnotations(overrides map[string]string) error {
 	classes := slices.Sorted(maps.Keys(overrides))
 	for _, class := range classes {
@@ -127,16 +131,27 @@ func (h *Handler) SetAccessAnnotations(overrides map[string]string) error {
 	}
 	h.accessHints = maps.Clone(overrides)
 
-	carried := make(map[string]bool)
+	carriedBy := make(map[string][]string) // access class -> canonical names of the promoted tools
 	if promoter, ok := h.backend.(backend.ToolPromoter); ok {
 		for _, p := range promoter.PromotedTools() {
-			carried[p.Descriptor.Access] = true
+			carriedBy[p.Descriptor.Access] = append(carriedBy[p.Descriptor.Access], p.Canonical)
 		}
 	}
 	for _, class := range classes {
-		if !carried[class] {
+		tools := carriedBy[class]
+		hints := overrides[class]
+		switch {
+		case len(tools) == 0:
 			h.logger.Warn("TOOLMESH_ACCESS_ANNOTATIONS names an access class that no tool under expose_tools carries; access classes are matched as written",
-				"class", class, "hints", overrides[class])
+				"class", class, "hints", hints)
+		case hints == config.AccessHintsRead && class != config.AccessHintsRead:
+			slices.Sort(tools)
+			h.logger.Info("TOOLMESH_ACCESS_ANNOTATIONS marks these tools under expose_tools read-only; a client may call them without asking its user",
+				"class", class, "tools", tools)
+		case hints == config.AccessHintsAdditive:
+			slices.Sort(tools)
+			h.logger.Info("TOOLMESH_ACCESS_ANNOTATIONS marks these tools under expose_tools as only adding, never deleting or overwriting",
+				"class", class, "tools", tools)
 		}
 	}
 	return nil

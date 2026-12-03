@@ -32,7 +32,6 @@ func TestLoad_AccessAnnotations(t *testing.T) {
 	}{
 		{name: "unset", env: ""},
 		{name: "blank", env: "  "},
-		{name: "only separators", env: " , ,"},
 		{name: "one class", env: "write=dangerous", want: map[string]string{AccessHintsWrite: AccessHintsDangerous}},
 		{
 			name: "several classes, spaces and case of the hints",
@@ -70,6 +69,18 @@ func TestLoad_AccessAnnotationsRejectsMalformedEntries(t *testing.T) {
 		"my class=read",         // a class with a space
 		"write=read,write=read", // a class named twice
 		"write=dangerous,read",  // a malformed second entry
+		" , ,",                  // separators without any entry
+		// A specification class in other case: the entry would match no
+		// tool and leave the default hints of read in force.
+		"Read=write",
+		"WRITE=dangerous",
+		// Characters that are not printable make a class that matches no
+		// tool, however it looks in the environment.
+		"write\u200b=read",
+		"\ufeffwrite=read",
+		"wr\u00a0ite=read",
+		"wr\nite=read",
+		"write=add\u0130t\u0130ve", // hints only in ASCII
 	} {
 		t.Run(env, func(t *testing.T) {
 			t.Setenv(envAccessAnnotations, env)
@@ -84,7 +95,7 @@ func TestLoad_AccessAnnotationsRejectsMalformedEntries(t *testing.T) {
 	}
 }
 
-func TestAccessClassesMarkedReadOnly(t *testing.T) {
+func TestAccessClassesGiven(t *testing.T) {
 	cfg := &Config{AccessAnnotations: map[string]string{
 		AccessHintsWrite:     AccessHintsRead,
 		testClassOwn:         AccessHintsRead,
@@ -92,12 +103,16 @@ func TestAccessClassesMarkedReadOnly(t *testing.T) {
 		AccessHintsDangerous: AccessHintsAdditive,
 		AccessHintsAdmin:     AccessHintsNone,
 	}}
-	got := cfg.AccessClassesMarkedReadOnly()
-	want := []string{testClassOwn, AccessHintsWrite}
-	if !slices.Equal(got, want) {
-		t.Errorf("AccessClassesMarkedReadOnly() = %v, want %v", got, want)
+	for hints, want := range map[string][]string{
+		AccessHintsRead:      {testClassOwn, AccessHintsWrite},
+		AccessHintsAdditive:  {AccessHintsDangerous},
+		AccessHintsDangerous: nil,
+	} {
+		if got := cfg.AccessClassesGiven(hints); !slices.Equal(got, want) {
+			t.Errorf("AccessClassesGiven(%q) = %v, want %v", hints, got, want)
+		}
 	}
-	if got := (&Config{}).AccessClassesMarkedReadOnly(); len(got) != 0 {
+	if got := (&Config{}).AccessClassesGiven(AccessHintsRead); len(got) != 0 {
 		t.Errorf("without overrides: %v, want none", got)
 	}
 }

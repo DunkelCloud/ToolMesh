@@ -278,9 +278,12 @@ for the full narrative and details.
   whole instance, as `<class>=<hints>` entries: `write=dangerous` makes the
   `write` tools destructive, `write=additive` tells a client that they
   only add, `billing=write` gives a class of a DADL's own hints, and
-  `read=none` takes the hints away. A class other than `read` that gets
-  `read` is listed in the startup summary of the security posture. An
-  invalid entry stops the start.
+  `read=none` takes the hints away. An entry covers its class in every
+  DADL and unit. A class other than `read` that gets `read`, and a class
+  that gets `additive`, is listed in the startup summary of the security
+  posture, and the log names the tools concerned. An invalid entry stops
+  the start, as does a class that differs from `read`, `write`, `admin` or
+  `dangerous` only in case.
   The hints an MCP
   server backend declares for its own tools are passed on only for an
   entry with `trust_annotations: true` in `backends.yaml`, since a tool

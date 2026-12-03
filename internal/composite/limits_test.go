@@ -25,6 +25,10 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/scriptproc"
 )
 
+// longTimeout is the time of a composite that is meant to end at another
+// limit than its time.
+const longTimeout = "20s"
+
 // TestExecute_ScriptLimits: a composite whose code drives a built-in
 // function into a deep recursion, past the memory of a run, or past the end
 // of its time fails with an error, quickly, and the server goes on. A
@@ -44,8 +48,8 @@ func TestExecute_ScriptLimits(t *testing.T) {
 		deadline bool
 	}{
 		{"toLocaleString calls itself", `const o = {toString: Object.prototype.toLocaleString}; return String(o);`, "5s", "nested too deeply inside a built-in function", false},
-		{"join of a deep array", `let a = []; for (let i = 0; i < 1000000; i++) a = [a]; return a.join().length;`, "20s", "was stopped", false},
-		{"array growing in a loop", `const a = []; for (;;) a.push({i: a.length});`, "20s", "MB of memory, the limit of one run", false},
+		{"join of a deep array", `let a = []; for (let i = 0; i < 1000000; i++) a = [a]; return a.join().length;`, longTimeout, "was stopped", false},
+		{"array growing in a loop", `const a = []; for (;;) a.push({i: a.length});`, longTimeout, "MB of memory, the limit of one run", false},
 		{"JSON.stringify of a deep object", `let o = {}; for (let i = 0; i < 60000; i++) o = {a: o}; return JSON.stringify(o).length;`, "1s", "interrupted: composite limits: ", true},
 		{"regular expression that backtracks", `return /^(a+)+$(?!x)/.test("a".repeat(27) + "!");`, "300ms", "interrupted: composite limits: ", true},
 	}
@@ -64,5 +68,21 @@ func TestExecute_ScriptLimits(t *testing.T) {
 				t.Errorf("the composite ended after %s", time.Since(start))
 			}
 		})
+	}
+}
+
+// TestExecute_ConsoleOutputIsBounded: the lines a composite logs are kept up
+// to a limit, and the rest is counted.
+func TestExecute_ConsoleOutputIsBounded(t *testing.T) {
+	comp := dadl.CompositeDef{Code: `for (let i = 0; i < 3000; i++) console.log("line " + i); return 1;`, Timeout: longTimeout}
+	res, err := Execute(context.Background(), &comp, "chatty", nil, mockExecutor(nil), map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.ConsoleOutput) != maxConsoleLines+1 {
+		t.Fatalf("%d console lines kept, want %d and a note", len(res.ConsoleOutput), maxConsoleLines)
+	}
+	if note := res.ConsoleOutput[maxConsoleLines]; !strings.Contains(note, "2000 more lines not kept") {
+		t.Errorf("note = %q", note)
 	}
 }

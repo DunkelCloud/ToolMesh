@@ -510,6 +510,12 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 	}
 	proc, err := scriptproc.Start(ctx, jobCode, run.job())
 	if err != nil {
+		outcome = failedOutcome(ctx)
+		if ctx.Err() != nil {
+			// The caller's time ran out while the process started: the
+			// run ends as any run at the end of its time.
+			return nil, stoppedFor(fmt.Errorf("execute_code: %w", ctx.Err()))
+		}
 		r.logger.ErrorContext(ctx, "execute_code: the script process did not start", outcomeError, err)
 		return nil, fmt.Errorf("execute_code: %w", err)
 	}
@@ -545,6 +551,7 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 	if err := json.Unmarshal(raw, &end); err != nil {
 		return fail(fmt.Errorf("execute_code: read how the script ended: %w", err))
 	}
+	run.console += end.Console
 	if end.Refused {
 		if run.refusal == nil {
 			return fail(errors.New("execute_code: the script was not run"))
@@ -700,7 +707,7 @@ const (
 // the script; the failure comes last, because a backend chose its text.
 // returned is what the script returned when it ran to its end, nil
 // otherwise; it is listed after the calls.
-func (r *CodeRunner) toolErrorEnd(results []any, console []string, view *toolView, opts ExecuteOptions, note, failure string, returned any) (*backend.ToolResult, error) {
+func (r *CodeRunner) toolErrorEnd(results []any, console int, view *toolView, opts ExecuteOptions, note, failure string, returned any) (*backend.ToolResult, error) {
 	listed := "Every call listed in this result was made, the failed one included"
 	if !opts.IncludeResults {
 		results = compactReadResults(results, view.isReadTool)
@@ -978,7 +985,7 @@ func failedOutcome(ctx context.Context) string {
 // when the success path lands on an empty results slice (i.e. the code had
 // no toolmesh.* calls at all), but in an error path the actual error is
 // the message the caller needs to see.
-func (r *CodeRunner) errorResult(results []any, console []string) *backend.ToolResult {
+func (r *CodeRunner) errorResult(results []any, console int) *backend.ToolResult {
 	if len(results) == 0 {
 		return nil
 	}
@@ -986,7 +993,7 @@ func (r *CodeRunner) errorResult(results []any, console []string) *backend.ToolR
 }
 
 // buildResult marshals collected tool call results into the standard JSON format.
-func (r *CodeRunner) buildResult(results []any, console []string) *backend.ToolResult {
+func (r *CodeRunner) buildResult(results []any, console int) *backend.ToolResult {
 	if len(results) == 0 {
 		return &backend.ToolResult{
 			IsError: true,
@@ -1010,7 +1017,7 @@ func (r *CodeRunner) buildResult(results []any, console []string) *backend.ToolR
 
 	r.logger.Debug("execute_code complete",
 		"resultJSON", redactUploadURLs(string(resultJSON)),
-		"consoleLines", len(console),
+		"consoleLines", console,
 	)
 
 	return &backend.ToolResult{

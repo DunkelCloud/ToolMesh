@@ -166,3 +166,37 @@ func TestCodeRunner_LimitKeepsCallsAndFreesSlot(t *testing.T) {
 		t.Errorf("the next run waited %s for its slot", elapsed)
 	}
 }
+
+// TestCodeRunner_ArgumentsAreBounded: the arguments of a run's calls are
+// bounded in total, and the listing of a failed call shows a long text
+// argument cut short.
+func TestCodeRunner_ArgumentsAreBounded(t *testing.T) {
+	mb := &oeReadBackend{}
+	mb.handler = func(string, map[string]any) (*backend.ToolResult, error) {
+		return nil, &testError{msg: "refused"}
+	}
+	logger := handlerTestLogger()
+	tools, err := mb.ListTools(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := executor.New(nil, nil, mb, nil, nil, 120*time.Second, logger, nil, nil)
+	runner := NewCodeRunner(tools, nil, exec, nil, logger)
+
+	result, err := runner.ExecuteWithOptions(testCtx(), `
+		const text = "x".repeat(40000000);
+		for (let i = 0; i < 3; i++) {
+			try { await toolmesh.test_foo({text}); } catch (e) { if (!e.code) throw e; }
+		}
+		return "done";`, ExecuteOptions{OnError: OnErrorThrow})
+	if err == nil || !strings.Contains(err.Error(), "take more than 64 MB together") {
+		t.Fatalf("err = %v, want the bound of the arguments", err)
+	}
+	text := extractText(t, result)
+	if !strings.Contains(text, "… (40000000 bytes)") {
+		t.Errorf("the listing does not cut the long argument short: %.300s", text)
+	}
+	if len(text) > 1<<20 {
+		t.Errorf("the listing holds %d bytes", len(text))
+	}
+}

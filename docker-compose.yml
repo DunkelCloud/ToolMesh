@@ -5,10 +5,13 @@ services:
     # and uncomment the next line:
     # build: .
     restart: unless-stopped
-    # Bound total memory so a runaway sandbox allocation (composite/code-mode
-    # JS has no per-runtime heap cap) is contained to this auto-restarting
-    # container instead of OOM-killing the host. GOMEMLIMIT below is a soft
-    # limit (~75% of mem_limit) so the GC reclaims and throttles first.
+    # Bound total memory so the container cannot OOM-kill the host.
+    # GOMEMLIMIT below is a soft limit (~75% of mem_limit) so the GC of the
+    # server reclaims and throttles first. Scripts (execute_code, composite
+    # and unit tools) run in processes of their own inside the container,
+    # each up to TOOLMESH_CODE_MEMORY_LIMIT (default 512 MB), and they count
+    # against this limit too; when it is reached, the kernel ends a script
+    # process before the server.
     mem_limit: 1g
     ports:
       # Behind a reverse proxy container in this Compose network (the caddy

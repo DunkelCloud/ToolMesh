@@ -114,7 +114,13 @@ func runCompositeJob(w *scriptproc.Worker, spec json.RawMessage) (any, error) {
 		}
 		return reply.Value, nil, nil
 	}
-	rt, err := newRuntime(job.Name, job.Tools, params, call, w.Log)
+	log := func(line string) {
+		if len(line) > maxConsoleBytes {
+			line = line[:maxConsoleBytes]
+		}
+		w.Log(line)
+	}
+	rt, err := newRuntime(job.Name, job.Tools, params, call, log)
 	if err != nil {
 		return nil, err
 	}

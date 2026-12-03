@@ -71,6 +71,9 @@ func Execute(
 	job := compositeJob{Name: compositeName, Code: comp.Code, Tools: toolNames, Params: paramsJSON}
 	proc, err := scriptproc.Start(ctx, jobComposite, job)
 	if err != nil {
+		if ctx.Err() != nil {
+			return &Result{}, fmt.Errorf("composite %s: interrupted: %w", compositeName, fmt.Errorf("composite %s: %w", compositeName, ctx.Err()))
+		}
 		return &Result{}, fmt.Errorf("composite %s: %w", compositeName, err)
 	}
 	defer proc.Close()
@@ -90,8 +93,9 @@ func Execute(
 	}
 	raw, err := proc.Serve(ctx, scriptproc.Host{
 		Call: host.answer,
-		Log:  func(line string) { host.console = append(host.console, line) },
+		Log:  host.log,
 	})
+	host.closeConsole()
 	partial := &Result{ConsoleOutput: host.console, AuditEvents: host.events}
 	if err != nil {
 		if errors.Is(err, scriptproc.ErrStopped) && ctx.Err() != nil {
@@ -142,6 +146,34 @@ type compositeHost struct {
 	calls   int
 	events  []AuditEvent
 	console []string
+	// consoleBytes counts the bytes of the console lines kept, dropped the
+	// lines past the limits.
+	consoleBytes int
+	dropped      int
+}
+
+// Limits of what a composite's console output keeps.
+const (
+	maxConsoleLines = 1000
+	maxConsoleBytes = 1 << 20
+)
+
+// log keeps a line the script logged, as long as the console output stays
+// within its limits; the lines after that are counted.
+func (h *compositeHost) log(line string) {
+	if h.dropped > 0 || len(h.console) >= maxConsoleLines || h.consoleBytes+len(line) > maxConsoleBytes {
+		h.dropped++
+		return
+	}
+	h.console = append(h.console, line)
+	h.consoleBytes += len(line)
+}
+
+// closeConsole notes the lines that were not kept.
+func (h *compositeHost) closeConsole() {
+	if h.dropped > 0 {
+		h.console = append(h.console, fmt.Sprintf("... %d more lines not kept: the console output of a composite is limited to %d lines and %d KB", h.dropped, maxConsoleLines, maxConsoleBytes>>10))
+	}
 }
 
 // answer answers the call name of the script's process.

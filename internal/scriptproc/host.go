@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"runtime"
@@ -64,6 +65,15 @@ type Process struct {
 
 	mu          sync.Mutex
 	endedInTime bool // the worker was ended because it outlived its time
+	ended       bool // the server ended the worker
+}
+
+// kill ends the worker and notes that the server did.
+func (p *Process) kill() {
+	p.mu.Lock()
+	p.ended = true
+	p.mu.Unlock()
+	_ = p.cmd.Process.Kill()
 }
 
 // Start starts a worker, waits until it runs and hands it the job of kind
@@ -71,6 +81,32 @@ type Process struct {
 // time of the job begins with Serve, so that the start of the process does
 // not count against the script. Close the process when done with it.
 func Start(ctx context.Context, kind string, spec any) (*Process, error) {
+	p, err := start(ctx, kind, spec)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.ErrorContext(ctx, "the script process could not be started", "job", kind, "error", err)
+		}
+		return nil, &StartError{cause: err}
+	}
+	return p, nil
+}
+
+// StartError reports a worker that could not be started. Its text says no
+// more than that, for the caller of the run; the cause, for the server's
+// log, can name paths and what the worker wrote. A start that ctx ended
+// has ctx's error in its chain.
+type StartError struct {
+	cause error
+}
+
+// Error says that the script process could not be started.
+func (e *StartError) Error() string { return "the script process could not be started" }
+
+// Unwrap returns the cause.
+func (e *StartError) Unwrap() error { return e.cause }
+
+// start is Start without the wrapping of its error.
+func start(ctx context.Context, kind string, spec any) (*Process, error) {
 	if os.Getenv(envWorker) != "" {
 		return nil, errNoWorker
 	}
@@ -92,6 +128,12 @@ func Start(ctx context.Context, kind string, spec any) (*Process, error) {
 	// and the process stopGrace later.
 	cmd := exec.Command(exe, workerArg) //nolint:gosec,noctx // the server's own binary; see above
 	cmd.Env = workerEnv()
+	// The worker needs no directory of its own; it does not run in the
+	// server's.
+	cmd.Dir = os.TempDir()
+	// Wait does not wait for the copy of the worker's standard error longer
+	// than this after the worker ended, should anything else hold it open.
+	cmd.WaitDelay = stopGrace
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("start the script process: %w", err)
@@ -174,8 +216,11 @@ func (p *Process) watch(ctx context.Context) {
 	case <-p.quit:
 		return
 	}
+	// The stop message goes out on its own: a worker that does not read
+	// would hold the writer, and must be ended all the same. Ending it
+	// closes the pipe, which frees the writer.
 	reason, _ := json.Marshal(ctx.Err().Error())
-	_ = p.out.send(frame{Kind: kindStop, Data: reason})
+	go func() { _ = p.out.send(frame{Kind: kindStop, Data: reason}) }()
 	timer := time.NewTimer(stopGrace)
 	defer timer.Stop()
 	select {
@@ -183,7 +228,7 @@ func (p *Process) watch(ctx context.Context) {
 		p.mu.Lock()
 		p.endedInTime = true
 		p.mu.Unlock()
-		_ = p.cmd.Process.Kill()
+		p.kill()
 	case <-p.quit:
 	}
 }
@@ -245,17 +290,17 @@ func firstLine(text string) string {
 // for the worker to end, ending it if need be, and tells why it ended.
 func (p *Process) failure(err error) error {
 	if errors.Is(err, errFrameTooLarge) {
-		_ = p.cmd.Process.Kill()
+		p.kill()
 		_ = p.wait()
 		return &ExitError{Reason: ErrValueTooLarge, Status: -1}
 	}
 	if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		// The worker broke the protocol: it is not to be trusted further.
-		_ = p.cmd.Process.Kill()
+		p.kill()
 	}
 	status := p.wait()
 	p.mu.Lock()
-	endedInTime := p.endedInTime
+	endedInTime, ended := p.endedInTime, p.ended
 	p.mu.Unlock()
 	exit := &ExitError{Reason: ErrCrashed, Status: status, Limit: MemoryLimit(), detail: p.stderr.String()}
 	switch text := p.stderr.String(); {
@@ -265,6 +310,8 @@ func (p *Process) failure(err error) error {
 		exit.Reason = ErrMemoryLimit
 	case status == exitNesting, strings.Contains(text, "stack overflow"), strings.Contains(text, "stack exceeds"):
 		exit.Reason = ErrNesting
+	case !ended && killedBySystem(p.cmd.ProcessState):
+		exit.Reason = ErrKilled
 	}
 	return exit
 }
@@ -278,7 +325,7 @@ func (p *Process) wait() int {
 	select {
 	case <-done:
 	case <-time.After(stopGrace):
-		_ = p.cmd.Process.Kill()
+		p.kill()
 		<-done
 	}
 	return p.cmd.ProcessState.ExitCode()

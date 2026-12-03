@@ -121,6 +121,8 @@ type codeEnd struct {
 	Unawaited *string `json:"unawaited,omitempty"`
 	// Return is the script's return value as JSON, absent for none.
 	Return json.RawMessage `json:"return,omitempty"`
+	// Console is how many lines the script logged.
+	Console int `json:"console,omitempty"`
 }
 
 // errRunStopped interrupts a script the server stopped, for a hint stop or
@@ -157,7 +159,7 @@ func runCodeJob(w *scriptproc.Worker, spec json.RawMessage) (any, error) {
 }
 
 // runCodeScript runs the script of job.
-func runCodeScript(w *scriptproc.Worker, job *codeJob) (codeEnd, error) {
+func runCodeScript(w *scriptproc.Worker, job *codeJob) (end codeEnd, err error) {
 	ctx := w.Context()
 	rt := goja.New()
 	// Cap JS call-stack depth so unbounded recursion throws a catchable
@@ -173,13 +175,17 @@ func runCodeScript(w *scriptproc.Worker, job *codeJob) (codeEnd, error) {
 	// carries the reason, which the run's error names.
 	w.OnStop(func(reason string) { rt.Interrupt(errors.New("execute_code: " + reason)) })
 
+	// console.log takes the text of its arguments, as it always did; the
+	// response of a run reports only how many lines there were, so the
+	// lines stay here.
+	consoleLines := 0
+	defer func() { end.Console = consoleLines }()
 	consoleObj := rt.NewObject()
 	_ = consoleObj.Set("log", func(call goja.FunctionCall) goja.Value {
-		parts := make([]string, 0, len(call.Arguments))
 		for _, arg := range call.Arguments {
-			parts = append(parts, arg.String())
+			_ = arg.String()
 		}
-		w.Log(fmt.Sprint(parts))
+		consoleLines++
 		return goja.Undefined()
 	})
 	if err := rt.Set("console", consoleObj); err != nil {
@@ -348,7 +354,6 @@ func runCodeScript(w *scriptproc.Worker, job *codeJob) (codeEnd, error) {
 	if err != nil {
 		return codeEnd{Error: err.Error()}, nil
 	}
-	var end codeEnd
 	if retVal != nil {
 		if end.Return, err = json.Marshal(retVal); err != nil {
 			return codeEnd{Error: fmt.Sprintf("execute_code: return value: %v", err)}, nil

@@ -250,6 +250,9 @@ var (
 	// ErrStopped: the worker did not stop at the end of its time and was
 	// ended.
 	ErrStopped = errors.New("stopped")
+	// ErrKilled: something other than the server ended the worker, on
+	// Linux most likely the kernel because memory ran short.
+	ErrKilled = errors.New("killed")
 	// ErrCrashed: the worker ended for another reason, or broke the
 	// protocol.
 	ErrCrashed = errors.New("crashed")
@@ -260,7 +263,7 @@ var (
 // standard error, for the server's log.
 type ExitError struct {
 	// Reason is one of ErrMemoryLimit, ErrNesting, ErrValueTooLarge,
-	// ErrStopped and ErrCrashed.
+	// ErrStopped, ErrKilled and ErrCrashed.
 	Reason error
 	// Limit is the memory limit for ErrMemoryLimit, in bytes.
 	Limit int64
@@ -280,6 +283,8 @@ func (e *ExitError) Error() string {
 		return fmt.Sprintf("the script handed over a value larger than %d MB, and was stopped", MaxValueBytes>>20)
 	case errors.Is(e.Reason, ErrStopped):
 		return "the script did not stop at the end of its time and was ended"
+	case errors.Is(e.Reason, ErrKilled):
+		return "the process of the script was ended by the system, most likely because the server ran short of memory"
 	}
 	return fmt.Sprintf("the process of the script ended unexpectedly (exit status %d)", e.Status)
 }
@@ -290,40 +295,106 @@ func (e *ExitError) Unwrap() error { return e.Reason }
 // Detail returns the end of what the worker wrote to its standard error.
 func (e *ExitError) Detail() string { return e.detail }
 
+// Limits of a value DecodeValue reads, the same a worker applies to the
+// values of a script: a worker that does not apply them is refused here.
+const (
+	// MaxValues bounds the values in one value, objects and arrays
+	// included.
+	MaxValues = 1_000_000
+	// MaxDepth bounds how deeply objects and arrays nest in one value.
+	MaxDepth = 1000
+)
+
+// errValueLimits is the error for a value beyond MaxValues or MaxDepth.
+var errValueLimits = fmt.Errorf("decode value: more than %d values or nested more than %d levels deep", MaxValues, MaxDepth)
+
 // DecodeValue decodes data, a JSON value a worker sent, with the number types
 // the engine exports: an integer that fits in an int64 as an int64, any other
-// number as a float64.
+// number as a float64. A value of more than MaxValues values, nested deeper
+// than MaxDepth, or with a number no float64 holds is refused: the server
+// reads it token by token and stops at the limit, before it holds the value.
 func DecodeValue(data json.RawMessage) (any, error) {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
-		return nil, fmt.Errorf("decode value: %w", err)
+	d := &valueDecoder{dec: json.NewDecoder(bytes.NewReader(data))}
+	d.dec.UseNumber()
+	v, err := d.value(0)
+	if err != nil {
+		return nil, err
 	}
-	if dec.More() {
+	if _, err := d.dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, errors.New("decode value: more than one value")
 	}
-	return engineNumbers(v), nil
+	return v, nil
 }
 
-// engineNumbers replaces the numbers in v, a value decoded with UseNumber,
-// with int64 and float64 values.
-func engineNumbers(v any) any {
-	switch x := v.(type) {
-	case json.Number:
-		if i, err := x.Int64(); err == nil {
-			return i
-		}
-		f, _ := x.Float64()
-		return f
-	case map[string]any:
-		for k, item := range x {
-			x[k] = engineNumbers(item)
-		}
-	case []any:
-		for i, item := range x {
-			x[i] = engineNumbers(item)
-		}
+// valueDecoder decodes one value and counts what it read.
+type valueDecoder struct {
+	dec    *json.Decoder
+	values int
+}
+
+// value decodes the next value at depth.
+func (d *valueDecoder) value(depth int) (any, error) {
+	tok, err := d.dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("decode value: %w", err)
 	}
-	return v
+	return d.from(tok, depth)
+}
+
+// from decodes the value that begins with tok, at depth.
+func (d *valueDecoder) from(tok json.Token, depth int) (any, error) {
+	d.values++
+	if d.values > MaxValues || depth > MaxDepth {
+		return nil, errValueLimits
+	}
+	switch t := tok.(type) {
+	case json.Delim:
+		switch t {
+		case '{':
+			out := map[string]any{}
+			for d.dec.More() {
+				keyTok, err := d.dec.Token()
+				if err != nil {
+					return nil, fmt.Errorf("decode value: %w", err)
+				}
+				key, ok := keyTok.(string)
+				if !ok {
+					return nil, errors.New("decode value: object key is not a string")
+				}
+				v, err := d.value(depth + 1)
+				if err != nil {
+					return nil, err
+				}
+				out[key] = v
+			}
+			if _, err := d.dec.Token(); err != nil {
+				return nil, fmt.Errorf("decode value: %w", err)
+			}
+			return out, nil
+		case '[':
+			out := []any{}
+			for d.dec.More() {
+				v, err := d.value(depth + 1)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, v)
+			}
+			if _, err := d.dec.Token(); err != nil {
+				return nil, fmt.Errorf("decode value: %w", err)
+			}
+			return out, nil
+		}
+		return nil, fmt.Errorf("decode value: unexpected %v", t)
+	case json.Number:
+		if i, err := t.Int64(); err == nil {
+			return i, nil
+		}
+		f, err := t.Float64()
+		if err != nil {
+			return nil, fmt.Errorf("decode value: number %s has no float64 form", t)
+		}
+		return f, nil
+	}
+	return tok, nil // string, bool or nil
 }

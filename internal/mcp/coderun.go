@@ -22,6 +22,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
@@ -44,10 +45,11 @@ type codeRun struct {
 	opts   ExecuteOptions
 	throws bool // on_error "throw"
 
-	calls   int // tool calls so far
-	results []any
-	console []string
-	failed  map[failedCall]struct{}
+	calls    int   // tool calls so far
+	argBytes int64 // bytes of the arguments of the calls so far
+	results  []any
+	console  int // lines the script logged
+	failed   map[failedCall]struct{}
 	// stopped is what the run was stopped for: a *hintStop or errCallLimit.
 	stopped any
 	// scanned: the process has reported the static analysis, so the script
@@ -89,7 +91,9 @@ func (c *codeRun) job() codeJob {
 func (c *codeRun) host() scriptproc.Host {
 	return scriptproc.Host{
 		Call: c.answer,
-		Log:  func(line string) { c.console = append(c.console, line) },
+		// The process keeps the lines and reports their number at the end;
+		// a line that comes all the same is counted, not kept.
+		Log: func(string) { c.console++ },
 	}
 }
 
@@ -179,8 +183,8 @@ func (c *codeRun) stoppedRun() error {
 
 // tool answers a toolmesh.<name>(...) call of the script.
 func (c *codeRun) tool(args json.RawMessage) codeReply {
-	if !c.scanned {
-		return errorReply("execute_code: a call before the script was checked")
+	if !c.cleared() {
+		return errorReply("execute_code: a call of a script that was not cleared to run")
 	}
 	var call codeToolCall
 	if err := json.Unmarshal(args, &call); err != nil {
@@ -207,6 +211,12 @@ func (c *codeRun) tool(args json.RawMessage) codeReply {
 	if call.Refused != "" {
 		return errorReply(call.Refused)
 	}
+	// The arguments of a run's calls stay in the server while the run
+	// lasts, those of a failed call in its listing; their total is bounded.
+	c.argBytes += int64(len(call.Args))
+	if c.argBytes > maxRunArgBytes {
+		return errorReply(fmt.Sprintf("toolmesh.%s: the arguments of this run's calls take more than %d MB together; the call was not made", call.Name, maxRunArgBytes>>20))
+	}
 	params, err := callParams(call.Args)
 	if err != nil {
 		return errorReply(argumentRefused(call.Name, err).Error())
@@ -215,6 +225,15 @@ func (c *codeRun) tool(args json.RawMessage) codeReply {
 		return c.backendTool(call.Name, canonical, params)
 	}
 	return c.metaTool(call.Name, meta, params)
+}
+
+// maxRunArgBytes bounds the arguments of all calls of one run, in bytes of
+// their JSON.
+const maxRunArgBytes = scriptproc.MaxValueBytes
+
+// cleared reports whether the scan let the script run.
+func (c *codeRun) cleared() bool {
+	return c.scanned && c.refusal == nil
 }
 
 // callParams reads the arguments of a call: a JSON object, or none.
@@ -272,7 +291,7 @@ func (c *codeRun) backendTool(sn, cn string, toolParams map[string]any) codeRepl
 				map[string]any{
 					logKeyTool:      cn,
 					outcomeError:    text,
-					resultKeyParams: executor.SanitizeParams(toolParams),
+					resultKeyParams: listedParams(toolParams),
 				},
 				r.toolError(sn, cn, toolerr.New(dadl.ErrCodeInvalidInput, text)),
 				failedCall{r.backendLabel(cn), metrics.SwallowedCoercion},
@@ -296,7 +315,7 @@ func (c *codeRun) backendTool(sn, cn string, toolParams map[string]any) codeRepl
 			map[string]any{
 				logKeyTool:      cn,
 				outcomeError:    err.Error(),
-				resultKeyParams: executor.SanitizeParams(toolParams),
+				resultKeyParams: listedParams(toolParams),
 			},
 			r.toolError(sn, cn, toolerr.From(err)),
 			failedCall{r.backendLabel(cn), metrics.SwallowedDispatch},
@@ -325,7 +344,7 @@ func (c *codeRun) backendTool(sn, cn string, toolParams map[string]any) codeRepl
 		c.results = append(c.results, map[string]any{
 			logKeyTool:      cn,
 			outcomeError:    "not executed: hint proof for " + hintBackend + " missing or expired",
-			resultKeyParams: executor.SanitizeParams(toolParams),
+			resultKeyParams: listedParams(toolParams),
 		})
 		// An interrupt, not an exception: a script cannot catch it, so the
 		// run ends here whatever the script does with errors, and the
@@ -353,7 +372,7 @@ func (c *codeRun) backendTool(sn, cn string, toolParams map[string]any) codeRepl
 		entry[resultKeyNotice] = notice
 	}
 	if result.IsError {
-		entry[resultKeyParams] = executor.SanitizeParams(toolParams)
+		entry[resultKeyParams] = listedParams(toolParams)
 		te := r.toolError(sn, cn, backend.ToolErrorOf(result))
 		te.Result = errorResultObject(result)
 		return c.failCall(
@@ -376,7 +395,7 @@ func (c *codeRun) metaTool(mn string, mfn metaTool, params map[string]any) codeR
 	result := mfn(c.ctx, params)
 	entry := map[string]any{logKeyTool: mn, resultKeyResult: result}
 	if result == nil || result.IsError {
-		entry[resultKeyParams] = executor.SanitizeParams(params)
+		entry[resultKeyParams] = listedParams(params)
 		te := backend.ToolErrorOf(result)
 		if te == nil {
 			te = toolerr.New(toolerr.CodeToolError, "the tool gave no result")
@@ -400,7 +419,7 @@ func (c *codeRun) metaTool(mn string, mfn metaTool, params map[string]any) codeR
 // run's tool set, without a backend round trip.
 func (c *codeRun) discover(args json.RawMessage) codeReply {
 	var req codeDiscover
-	if err := json.Unmarshal(args, &req); err != nil {
+	if !c.cleared() || json.Unmarshal(args, &req) != nil {
 		return errorReply("toolmesh.discover: the call could not be read")
 	}
 	query := strings.TrimSpace(req.Query)
@@ -438,7 +457,7 @@ func (c *codeRun) discover(args json.RawMessage) codeReply {
 // describe answers toolmesh.describe(name) from the run's tool set.
 func (c *codeRun) describe(args json.RawMessage) codeReply {
 	var req codeDescribe
-	if err := json.Unmarshal(args, &req); err != nil {
+	if !c.cleared() || json.Unmarshal(args, &req) != nil {
 		return errorReply("toolmesh.describe: the call could not be read")
 	}
 	name := req.Name
@@ -543,4 +562,50 @@ func plainValue(v any) any {
 		return nil
 	}
 	return plainValue(generic)
+}
+
+// maxListedText is how much of a text argument the listing of a failed call
+// keeps, in bytes.
+const maxListedText = 4096
+
+// listedParams is the arguments of a failed call as its listing shows them:
+// secrets redacted, and a long text cut to its start and its length.
+func listedParams(params map[string]any) map[string]any {
+	sanitized := executor.SanitizeParams(params)
+	if sanitized == nil {
+		return nil
+	}
+	out := make(map[string]any, len(sanitized))
+	for k, v := range sanitized {
+		out[k] = clippedValue(v)
+	}
+	return out
+}
+
+// clippedValue is v with every text longer than maxListedText cut short.
+func clippedValue(v any) any {
+	switch x := v.(type) {
+	case string:
+		if len(x) <= maxListedText {
+			return x
+		}
+		cut := maxListedText
+		for cut > 0 && !utf8.RuneStart(x[cut]) {
+			cut--
+		}
+		return x[:cut] + fmt.Sprintf("… (%d bytes)", len(x))
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, item := range x {
+			out[k] = clippedValue(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = clippedValue(item)
+		}
+		return out
+	}
+	return v
 }

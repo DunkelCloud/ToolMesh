@@ -115,7 +115,7 @@ func runUnitJob(ctx context.Context, job unitJob, host *apiHost) (any, error) {
 	}
 	raw, err := scriptproc.Run(ctx, jobUnit, job, scriptproc.Host{Call: call})
 	if err != nil {
-		if errors.Is(err, scriptproc.ErrStopped) && ctx.Err() != nil {
+		if ctx.Err() != nil && (errors.Is(err, scriptproc.ErrStopped) || errors.Is(err, ctx.Err())) {
 			return nil, fmt.Errorf("unit %s: interrupted: unit %s: %w", job.Unit, job.Unit, ctx.Err())
 		}
 		return nil, fmt.Errorf("unit %s: %w", job.Unit, err)

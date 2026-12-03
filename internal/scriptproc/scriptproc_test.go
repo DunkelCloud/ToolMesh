@@ -29,6 +29,16 @@ func init() {
 	Register("test.echo", func(_ *Worker, spec json.RawMessage) (any, error) {
 		return spec, nil
 	})
+	// A worker that stops reading the server's messages: it sends calls
+	// without waiting for their answers, so that its reader stalls once the
+	// first answer waits unread, and the server's large answers fill the
+	// pipe.
+	Register("test.deaf", func(w *Worker, _ json.RawMessage) (any, error) {
+		for id := uint64(100); id < 105; id++ {
+			_ = w.out.send(frame{Kind: kindCall, ID: id, Name: "big"})
+		}
+		select {}
+	})
 	Register("test.call", func(w *Worker, spec json.RawMessage) (any, error) {
 		w.Log("adding")
 		reply, err := w.Call("add", spec)
@@ -247,5 +257,52 @@ func assertExit(t *testing.T, err error, reason error) {
 	}
 	if !errors.Is(err, reason) {
 		t.Fatalf("err = %v (status %d, detail %q), want %v", err, exit.Status, exit.Detail(), reason)
+	}
+}
+
+// TestServeEndsWorkerThatStopsReading: a worker that no longer reads what the
+// server writes is ended at the end of its time all the same.
+func TestServeEndsWorkerThatStopsReading(t *testing.T) {
+	p, err := Start(context.Background(), "test.deaf", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	big := strings.Repeat("x", 4<<20)
+	start := time.Now()
+	_, err = p.Serve(ctx, Host{Call: func(string, json.RawMessage) any { return big }})
+	assertExit(t, err, ErrStopped)
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond+stopGrace+5*time.Second {
+		t.Errorf("Serve returned after %s", elapsed)
+	}
+}
+
+// TestDecodeValueLimits: the server refuses a value from a worker beyond the
+// limits a worker applies, and a number without a float64 form.
+func TestDecodeValueLimits(t *testing.T) {
+	cases := map[string]string{
+		"too deep":       strings.Repeat("[", MaxDepth+2) + strings.Repeat("]", MaxDepth+2),
+		"too many":       "[" + strings.Repeat("0,", MaxValues) + "0]",
+		"infinite":       `{"a": 1e999}`,
+		"two values":     `1 2`,
+		"not terminated": `{"a": [1, 2`,
+	}
+	for name, data := range cases {
+		if v, err := DecodeValue(json.RawMessage(data)); err == nil {
+			t.Errorf("%s: decoded to %T, want an error", name, v)
+		}
+	}
+	v, err := DecodeValue(json.RawMessage(`{"n": 3, "f": 1.5, "big": 18446744073709551616, "s": ["x", true, null]}`))
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	m := v.(map[string]any)
+	if m["n"] != int64(3) || m["f"] != 1.5 || m["big"] != float64(1<<64) {
+		t.Errorf("numbers = %#v %#v %#v", m["n"], m["f"], m["big"])
+	}
+	if list, _ := m["s"].([]any); len(list) != 3 || list[0] != "x" || list[1] != true || list[2] != nil {
+		t.Errorf("list = %#v", m["s"])
 	}
 }

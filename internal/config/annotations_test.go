@@ -81,6 +81,11 @@ func TestLoad_AccessAnnotationsRejectsMalformedEntries(t *testing.T) {
 		"wr\u00a0ite=read",
 		"wr\nite=read",
 		"write=add\u0130t\u0130ve", // hints only in ASCII
+		// Printable, but not ASCII: a class that prints like read or
+		// write and matches no tool.
+		"read\ufe0f=write",
+		"wr\u0456te=dangerous",
+		"b\u00fcro=read",
 	} {
 		t.Run(env, func(t *testing.T) {
 			t.Setenv(envAccessAnnotations, env)
@@ -102,10 +107,13 @@ func TestAccessClassesGiven(t *testing.T) {
 		AccessHintsRead:      AccessHintsRead, // read stays read: no relaxation
 		AccessHintsDangerous: AccessHintsAdditive,
 		AccessHintsAdmin:     AccessHintsNone,
+		// A DADL's own class named additive has no hints by default, so
+		// additive relaxes it.
+		AccessHintsAdditive: AccessHintsAdditive,
 	}}
 	for hints, want := range map[string][]string{
 		AccessHintsRead:      {testClassOwn, AccessHintsWrite},
-		AccessHintsAdditive:  {AccessHintsDangerous},
+		AccessHintsAdditive:  {AccessHintsAdditive, AccessHintsDangerous},
 		AccessHintsDangerous: nil,
 	} {
 		if got := cfg.AccessClassesGiven(hints); !slices.Equal(got, want) {

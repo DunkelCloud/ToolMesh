@@ -66,13 +66,16 @@ var specAccessClasses = []string{AccessHintsRead, AccessHintsWrite, AccessHintsA
 // gives it; the hints value is one of AccessHintsValues, in any case of
 // its ASCII letters. Unset or blank leaves AccessAnnotations nil.
 //
-// What stops the start: a malformed entry, a class with a space or a
-// character that is not printable, a class that differs from one of the
-// specification's classes only in case, an unknown hints value, a class
-// named twice, and a value without any entry. The setting decides whether
-// a client asks its user before a call, and a typo must not leave the
-// operator on hints other than the ones they believe they set: an entry
-// whose class matches no tool keeps the defaults in force.
+// What stops the start: a malformed entry, a class with a character other
+// than printable ASCII (a space, a letter outside ASCII, an invisible
+// character), a class that differs from one of the specification's
+// classes only in case, an unknown hints value, a class named twice, and
+// a value without any entry. The setting decides whether a client asks
+// its user before a call, and an entry whose class matches no tool keeps
+// the defaults in force. These refusals catch the typos that look right;
+// any other misspelled class, which the parser cannot tell from a class
+// of a DADL's own, is named in a warning at startup
+// (Handler.SetAccessAnnotations).
 func (c *Config) loadAccessAnnotations() error {
 	c.AccessAnnotations = nil
 	raw := strings.TrimSpace(envStr(envAccessAnnotations, ""))
@@ -91,8 +94,11 @@ func (c *Config) loadAccessAnnotations() error {
 		if !ok || class == "" {
 			return fmt.Errorf("invalid %s entry %q: must be <access class>=<hints>", envAccessAnnotations, item)
 		}
-		if strings.IndexFunc(class, func(r rune) bool { return unicode.IsSpace(r) || !unicode.IsPrint(r) }) >= 0 {
-			return fmt.Errorf("invalid %s entry %q: the access class contains a space or a character that is not printable; such a class cannot be named here", envAccessAnnotations, item)
+		// Printable ASCII only: an invisible character or a look-alike
+		// letter (Cyrillic, a variation selector) would make a class that
+		// matches no tool but prints like one that does.
+		if strings.IndexFunc(class, func(r rune) bool { return r <= ' ' || r > '~' }) >= 0 {
+			return fmt.Errorf("invalid %s entry %q: the access class contains a space or a character other than printable ASCII; such a class cannot be named here", envAccessAnnotations, item)
 		}
 		for _, spec := range specAccessClasses {
 			if class != spec && strings.EqualFold(class, spec) {
@@ -121,13 +127,14 @@ func isASCII(s string) bool {
 
 // AccessClassesGiven returns, sorted, the access classes that
 // TOOLMESH_ACCESS_ANNOTATIONS gives the hints value hints, other than a
-// class of that name itself. For AccessHintsRead these are the classes
-// whose tools under expose_tools a client may call without asking its
-// user; for AccessHintsAdditive those whose tools it is told only add.
+// class of the specification given its own default hints (read=read).
+// For AccessHintsRead these are the classes whose tools under
+// expose_tools a client may call without asking its user; for
+// AccessHintsAdditive those whose tools it is told only add.
 func (c *Config) AccessClassesGiven(hints string) []string {
 	var out []string
 	for class, h := range c.AccessAnnotations {
-		if h == hints && class != hints {
+		if h == hints && (class != hints || !slices.Contains(specAccessClasses, class)) {
 			out = append(out, class)
 		}
 	}

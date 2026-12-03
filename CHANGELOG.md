@@ -281,9 +281,10 @@ for the full narrative and details.
   `read=none` takes the hints away. An entry covers its class in every
   DADL and unit. A class other than `read` that gets `read`, and a class
   that gets `additive`, is listed in the startup summary of the security
-  posture, and the log names the tools concerned. An invalid entry stops
-  the start, as does a class that differs from `read`, `write`, `admin` or
-  `dangerous` only in case.
+  posture, and at startup the log names the tools concerned. An invalid
+  entry stops the start, as does a class that differs from `read`,
+  `write`, `admin` or `dangerous` only in case or holds a character other
+  than printable ASCII.
   The hints an MCP
   server backend declares for its own tools are passed on only for an
   entry with `trust_annotations: true` in `backends.yaml`, since a tool

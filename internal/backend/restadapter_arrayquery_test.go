@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -41,8 +42,10 @@ const (
 	aqWantCodesAB = "codes%5B%5D=x1&codes%5B%5D=y2"
 	aqWantIDsAB   = "ids=x1&ids=y2"
 	aqHeaderPages = "X-Total-Pages"
-	aqPageOne     = `[{"id": 1}, {"id": 2}]`
-	aqPageTwo     = `[{"id": 3}]`
+	// The second item of the first page carries the cursor of the next
+	// page for the cursor strategy; the other strategies ignore it.
+	aqPageOne = `[{"id": 1}, {"id": 2, "next": "c2"}]`
+	aqPageTwo = `[{"id": 3}]`
 )
 
 // TestBuildQuery_ArrayValues pins the form of an array in a query: one pair
@@ -123,24 +126,53 @@ func TestBuildQuery_ArrayDefault(t *testing.T) {
 	}
 }
 
-// TestBuildQuery_NestedElementRefused pins that an element without a query
-// form fails the call instead of going out as Go's rendering of it.
+// TestBuildQuery_NestedElementRefused pins the request builder's own check
+// for values that did not pass dadl.ValidateParams, such as a declared
+// default: an element without a query form, a list for a parameter not
+// declared array, and more elements than a query takes fail the call
+// instead of going out as Go's rendering of the value, or as a URL that
+// grows with every element.
 func TestBuildQuery_NestedElementRefused(t *testing.T) {
-	decl := map[string]dadl.ParamDef{aqParamIDs: {Type: aqTypeArray, In: paramInQuery}}
-	for name, val := range map[string][]any{
-		"array element":  {aqCodeA, []any{aqCodeB}},
-		"object element": {aqCodeA, map[string]any{"k": aqCodeB}},
-	} {
-		t.Run(name, func(t *testing.T) {
+	const fileURLParam = "src"
+	decl := map[string]dadl.ParamDef{
+		aqParamIDs:   {Type: aqTypeArray, In: paramInQuery},
+		fileURLParam: {Type: dadl.ParamTypeFileURL, In: paramInQuery},
+	}
+	tooMany := make([]any, dadl.MaxQueryArrayElements+1)
+	for i := range tooMany {
+		tooMany[i] = ""
+	}
+	tests := []struct {
+		name  string
+		param string
+		val   any
+		want  string
+	}{
+		{"array element", aqParamIDs, []any{aqCodeA, []any{aqCodeB}}, `query parameter "ids": element 1`},
+		{"object element", aqParamIDs, []any{aqCodeA, map[string]any{"k": aqCodeB}}, `query parameter "ids": element 1`},
+		{"too many elements", aqParamIDs, tooMany, `query parameter "ids": an array in a query takes at most 1000 elements`},
+		{"list for another type", fileURLParam, []any{aqCodeA, aqCodeB}, `query parameter "src" is declared file_url`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
 			var a RESTAdapter
-			got, err := a.buildQuery(&dadl.ToolDef{Params: decl}, map[string]any{aqParamIDs: val})
+			got, err := a.buildQuery(&dadl.ToolDef{Params: decl}, map[string]any{tt.param: tt.val})
 			if err == nil {
 				t.Fatalf("buildQuery = %q, want an error", got)
 			}
-			if !strings.Contains(err.Error(), `query parameter "ids": element 1`) {
-				t.Errorf("error = %v, want it to name the parameter and the element", err)
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error = %v, want %q", err, tt.want)
 			}
 		})
+	}
+
+	// A declared default goes through the same check.
+	withDefault := &dadl.ToolDef{Params: map[string]dadl.ParamDef{
+		aqParamIDs: {Type: aqTypeArray, In: paramInQuery, Default: []any{[]any{aqCodeA}}},
+	}}
+	var a RESTAdapter
+	if got, err := a.buildQuery(withDefault, map[string]any{}); err == nil {
+		t.Errorf("buildQuery with a nested default = %q, want an error", got)
 	}
 }
 
@@ -158,21 +190,27 @@ func TestBuildInputSchema_ArrayQueryParam(t *testing.T) {
 }
 
 // arrayQueryServer records the raw query of every request and answers
-// page 1 with two items and page 2 with one, announcing two pages.
+// page 1 with two items and page 2 with one, announcing two pages. second
+// tells a request for page 2 by its query; nil means page=2.
 type arrayQueryServer struct {
 	mu      sync.Mutex
 	queries []string
+	second  func(url.Values) bool
 }
 
 func (s *arrayQueryServer) start(t *testing.T) string {
 	t.Helper()
+	second := s.second
+	if second == nil {
+		second = func(q url.Values) bool { return q.Get(testParamPage) == "2" }
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.queries = append(s.queries, r.URL.RawQuery)
 		s.mu.Unlock()
 		w.Header().Set(testHeaderContentType, testContentTypeJSON)
 		w.Header().Set(aqHeaderPages, "2")
-		if r.URL.Query().Get(testParamPage) == "2" {
+		if second(r.URL.Query()) {
 			_, _ = w.Write([]byte(aqPageTwo))
 			return
 		}
@@ -194,6 +232,24 @@ func (s *arrayQueryServer) seen() []string {
 // the only place the adapter reads a pagination config from).
 func newArrayQueryAdapter(t *testing.T, baseURL string, paginate bool) *RESTAdapter {
 	t.Helper()
+	var pagination *dadl.PaginationConfig
+	if paginate {
+		pagination = &dadl.PaginationConfig{
+			Strategy: testParamPage,
+			Request:  dadl.PaginationRequest{PageParam: testParamPage},
+			Response: dadl.PaginationResponse{TotalPagesHeader: aqHeaderPages},
+			Behavior: testPaginationAuto,
+			MaxPages: 5,
+		}
+	}
+	return newArrayQueryAdapterWith(t, baseURL, pagination, nil)
+}
+
+// newArrayQueryAdapterWith is newArrayQueryAdapter with the given
+// pagination config (nil for none) and with the given parameters added to
+// the tool's.
+func newArrayQueryAdapterWith(t *testing.T, baseURL string, pagination *dadl.PaginationConfig, extra map[string]dadl.ParamDef) *RESTAdapter {
+	t.Helper()
 	tool := dadl.ToolDef{
 		Method: testMethodGET, Path: testPathItems,
 		Params: map[string]dadl.ParamDef{
@@ -202,16 +258,10 @@ func newArrayQueryAdapter(t *testing.T, baseURL string, paginate bool) *RESTAdap
 			testParamPage:   {Type: schemaTypeInteger, In: paramInQuery},
 		},
 	}
-	var defaults dadl.DefaultsConfig
-	if paginate {
-		defaults.Pagination = &dadl.PaginationConfig{
-			Strategy: testParamPage,
-			Request:  dadl.PaginationRequest{PageParam: testParamPage},
-			Response: dadl.PaginationResponse{TotalPagesHeader: aqHeaderPages},
-			Behavior: testPaginationAuto,
-			MaxPages: 5,
-		}
+	for name, def := range extra {
+		tool.Params[name] = def
 	}
+	defaults := dadl.DefaultsConfig{Pagination: pagination}
 	spec := &dadl.Spec{
 		Spec: testDADLSpecURL,
 		Backend: dadl.BackendDef{
@@ -271,26 +321,45 @@ func TestExecute_ArrayQueryParamFromComposite(t *testing.T) {
 	}
 }
 
-// TestExecute_ArrayQueryParamRefusals pins what never reaches the API: a
-// JSON text of an array is a string, which the type check refuses, and an
-// element without a query form fails the call.
+// TestExecute_ArrayQueryParamRefusals pins what never reaches the gate or
+// the API, each answered with invalid_input as any argument of the wrong
+// type: a JSON text of an array, which is a string, an element without a
+// query form, and more elements than a query takes.
 func TestExecute_ArrayQueryParamRefusals(t *testing.T) {
 	var srv arrayQueryServer
 	a := newArrayQueryAdapter(t, srv.start(t), false)
 
-	result, err := a.Execute(context.Background(), aqToolList, map[string]any{aqParamCodes: `["x1","y2"]`})
-	if err != nil {
-		t.Fatal(err)
+	tooMany := make([]any, dadl.MaxQueryArrayElements+1)
+	for i := range tooMany {
+		tooMany[i] = aqCodeA
 	}
-	if !result.IsError || result.Metadata[metadataKeyErrorCode] != dadl.ErrCodeInvalidInput {
-		t.Fatalf("result = %v, want an invalid_input error", result.Content)
+	tests := []struct {
+		name string
+		val  any
+		want string
+	}{
+		{"JSON text of an array", `["x1","y2"]`, `parameter "codes[]" must be array, got string`},
+		{"nested array", []any{aqCodeA, []any{aqCodeB}}, `parameter "codes[]": element 1 is of type array`},
+		{"object element", []any{map[string]any{"k": aqCodeB}}, `parameter "codes[]": element 0 is of type object`},
+		{"too many elements", tooMany, "at most 1000 elements, got 1001"},
 	}
-	if text := resultText(t, result); !strings.Contains(text, `parameter "codes[]" must be array, got string`) {
-		t.Errorf("message = %s, want the type mismatch", text)
-	}
-
-	if _, err := a.Execute(context.Background(), aqToolList, map[string]any{aqParamCodes: []any{[]any{aqCodeA}}}); err == nil {
-		t.Error("a nested array went through, want an error")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args := map[string]any{aqParamCodes: tt.val}
+			if _, err := a.ValidateToolParams(aqToolList, args); err == nil {
+				t.Error("ValidateToolParams passed the call to the gate, want a refusal")
+			}
+			result, err := a.Execute(context.Background(), aqToolList, args)
+			if err != nil {
+				t.Fatalf("Execute: %v, want an error result", err)
+			}
+			if !result.IsError || result.Metadata[metadataKeyErrorCode] != dadl.ErrCodeInvalidInput {
+				t.Fatalf("result = %v, want an invalid_input error", result.Content)
+			}
+			if text := resultText(t, result); !strings.Contains(text, tt.want) {
+				t.Errorf("message = %s, want %q", text, tt.want)
+			}
+		})
 	}
 
 	if got := srv.seen(); len(got) != 0 {

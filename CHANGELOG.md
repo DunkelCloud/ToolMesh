@@ -412,14 +412,19 @@ for the full narrative and details.
 
 - A query parameter of type `array` goes out as one pair per element under
   its declared name, in the order given: `ids: [7, 9]` as `ids=7&ids=9`,
-  `"tags[]": ["a", "b"]` as `tags[]=a&tags[]=b`. A `null` element is
-  skipped, an empty array sends nothing, and an element that is an array or
-  object fails the call. Until now the array went out as one value in Go
-  notation, `tags[]=[a b]`, so a filter matched nothing or something else
-  without an error. With `pagination.behavior: auto` the pages after the
-  first keep the array, and no longer send `<nil>` for a parameter passed
-  as `null`. A DADL can list `array_query` in `requires.features` so that
-  an older ToolMesh refuses it instead of sending the old form. See
+  `"tags[]": ["a", "b"]` as `tags[]=a&tags[]=b`. With `auth.type: sigv4`
+  the elements go out sorted, as the signature's canonical query has them.
+  A `null` element is skipped, and an optional empty array sends nothing.
+  Answered with `invalid_input` before the gate, without a request: a
+  `required` array without an element other than `null` (`[]`, `[null]`),
+  an element that is an array or object, more than 1000 elements, and an
+  array for a query parameter not declared `array`, `file_url` and `file`
+  included. Until now the array went out as one value in Go notation,
+  `tags[]=[a b]`, so a filter matched nothing or something else without
+  an error. With `pagination.behavior: auto` the pages after the first keep
+  the array, and no longer send `<nil>` for a parameter passed as `null`.
+  A DADL can list `array_query` in `requires.features` so that an older
+  ToolMesh refuses it instead of sending the old form. See
   [Array query parameters](docs/configuration.md#array-query-parameters).
 - A policy's refusal in a preflight is no longer logged as the warning
   `policy rejected request`, only at debug level as `policy rejected

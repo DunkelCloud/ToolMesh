@@ -1680,12 +1680,20 @@ func escapeGreedyPathValue(name, value string, trailingSlash bool) (string, erro
 
 // buildQuery renders the `in: query` parameters of a call as an encoded
 // query string, ordered by parameter name. A scalar value is one pair. An
-// array is one pair per element under the declared name, in the order the
-// caller gave: ids [1, 2] goes out as ids=1&ids=2, and a name declared with
-// brackets keeps them ("tags[]" as tags%5B%5D=a&tags%5B%5D=b, the form PHP
-// and Rails read as a list). A nil element is skipped, and an empty array
-// sends nothing. An element that is an array or an object has no form in a
-// query; the call fails instead of sending Go's rendering of it.
+// array of a parameter declared array is one pair per element under the
+// declared name, in the order the caller gave: ids [1, 2] goes out as
+// ids=1&ids=2, and a name declared with brackets keeps them ("tags[]" as
+// tags%5B%5D=a&tags%5B%5D=b, the form PHP and Rails read as a list). A nil
+// element is skipped, and an empty array sends nothing. The signer of
+// auth type sigv4 then sends the query in its canonical form, sorted by
+// name and value, so there the elements go out sorted.
+//
+// dadl.ValidateParams refuses what has no form in a query before the gate:
+// an array for a parameter of another type, an element that is an array or
+// an object, more than dadl.MaxQueryArrayElements elements, and a required
+// array without an element that is not nil. The first three are checked
+// here again for values that did not pass it, such as a declared default;
+// the call then fails instead of sending Go's rendering of the value.
 func (a *RESTAdapter) buildQuery(tool *dadl.ToolDef, params map[string]any) (string, error) {
 	type queryParam struct {
 		prefix string // the escaped name with "=", the sort key
@@ -1704,7 +1712,7 @@ func (a *RESTAdapter) buildQuery(tool *dadl.ToolDef, params map[string]any) (str
 				continue
 			}
 		}
-		values, err := queryParamValues(name, val)
+		values, err := queryParamValues(name, def.Type, val)
 		if err != nil {
 			return "", err
 		}
@@ -1724,12 +1732,19 @@ func (a *RESTAdapter) buildQuery(tool *dadl.ToolDef, params map[string]any) (str
 }
 
 // queryParamValues returns the texts a query parameter's value is sent as:
-// one for a scalar, one per element that is not nil for an array.
-func queryParamValues(name string, val any) ([]string, error) {
+// one for a scalar, one per element that is not nil for an array of a
+// parameter of type declaredType "array".
+func queryParamValues(name, declaredType string, val any) ([]string, error) {
 	if !isListValue(val) {
 		return []string{formatScalarParam(val)}, nil
 	}
+	if !strings.EqualFold(declaredType, schemaTypeArray) {
+		return nil, fmt.Errorf("query parameter %q is declared %s, but its value is an array; only a parameter declared array goes out as one pair per element", name, declaredType)
+	}
 	list := reflect.ValueOf(val)
+	if n := list.Len(); n > dadl.MaxQueryArrayElements {
+		return nil, fmt.Errorf("query parameter %q: an array in a query takes at most %d elements, got %d", name, dadl.MaxQueryArrayElements, n)
+	}
 	values := make([]string, 0, list.Len())
 	for i := range list.Len() {
 		elem := list.Index(i).Interface()

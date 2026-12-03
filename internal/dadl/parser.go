@@ -76,6 +76,7 @@ const (
 const (
 	backendTypeREST = "rest"
 	paramInPath     = "path"
+	paramInQuery    = "query"
 	paramInBody     = "body"
 	paramInHeader   = "header"
 )

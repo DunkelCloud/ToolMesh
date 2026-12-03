@@ -34,6 +34,14 @@ import (
 // the caller knows the list was cut.
 const maxDeclaredParamsListed = 40
 
+// MaxQueryArrayElements bounds the elements of an array an `in: query`
+// parameter takes. Each element goes out as a pair of its own under the
+// parameter's name, so the URL grows with every element, and it is built
+// again for every page and every retry of the call. Servers refuse a
+// request line beyond a few kilobytes anyway; a longer list is answered
+// with invalid_input before anything is sent.
+const MaxQueryArrayElements = 1000
+
 // ParamError reports a tool call whose arguments do not match the tool's
 // declared parameters (DADL spec §6.1) — an argument the tool does not
 // declare, a required parameter left out, or both.
@@ -55,8 +63,9 @@ type ParamError struct {
 	// Unknown lists the supplied arguments the tool does not declare, sorted.
 	Unknown []string
 	// MissingRequired lists declared required parameters the call left out,
-	// sorted. A parameter carrying a `default:` is never listed here — the
-	// runtime supplies the value.
+	// sorted. A parameter carrying a `default:` is listed here only for an
+	// `in: query` array that holds no element other than null — the runtime
+	// supplies the default for an absent or null value, not for that one.
 	MissingRequired []string
 	// Suggestions maps an unknown argument to the closest declared parameter
 	// name, where one is close enough to be worth naming. Not every entry in
@@ -67,6 +76,10 @@ type ParamError struct {
 	WrongType map[string]string
 	// gotType names the JSON type each WrongType value actually has.
 	gotType map[string]string
+	// QueryValue maps an `in: query` array argument to why it cannot go
+	// into a query: an element that is an array or object, or more than
+	// [MaxQueryArrayElements] elements.
+	QueryValue map[string]string
 
 	// declared renders the tool's full parameter set into the message.
 	declared []string
@@ -95,6 +108,14 @@ func (e *ParamError) Error() string {
 	sort.Strings(wrong)
 	for _, name := range wrong {
 		parts = append(parts, fmt.Sprintf("parameter %q must be %s, got %s", name, e.WrongType[name], e.gotType[name]))
+	}
+	queryNames := make([]string, 0, len(e.QueryValue))
+	for name := range e.QueryValue {
+		queryNames = append(queryNames, name)
+	}
+	sort.Strings(queryNames)
+	for _, name := range queryNames {
+		parts = append(parts, fmt.Sprintf("parameter %q: %s", name, e.QueryValue[name]))
 	}
 
 	msg := fmt.Sprintf("tool %q: %s", e.Tool, strings.Join(parts, "; "))
@@ -142,12 +163,19 @@ func (e *ParamError) Unwrap() error {
 //     file types are passed as given. The check runs before the gate, so a
 //     policy that tests a boolean for false cannot be passed with the string
 //     "false".
+//   - An `in: query` parameter takes an array only when it is declared
+//     array; a list for any other type, the file types included, is a
+//     value of the wrong type. The array goes out as one pair per element,
+//     so each element must be a string, number, boolean or null, and there
+//     are at most [MaxQueryArrayElements] of them.
 //
 // A parameter counts as supplied when the key is present; an explicit nil
 // counts only for `in: body`, where JSON null is a distinct instruction
 // ("clear this field") rather than an omission. A declared `default:`
 // satisfies required on its own — the runtime fills the value in, so the
-// caller need not.
+// caller need not. An `in: query` array counts as supplied only with an
+// element that is not null: [] and [null] send no pair, and the runtime
+// does not put a default in their place.
 func ValidateParams(toolName string, declared map[string]ParamDef, params map[string]any) error {
 	return validateParams(toolName, declared, params, true)
 }
@@ -184,18 +212,27 @@ func validateParams(toolName string, declared map[string]ParamDef, params map[st
 
 	wrongType := map[string]string{}
 	gotType := map[string]string{}
+	queryValue := map[string]string{}
 	for name, val := range params {
 		def, ok := declared[name]
 		if !ok || val == nil {
 			continue
 		}
-		if want := strings.ToLower(def.Type); !valueFitsType(want, val) {
+		want := strings.ToLower(def.Type)
+		queryList := def.In == paramInQuery && isList(val)
+		if !valueFitsType(want, val) || (queryList && want != jsTypeArray) {
 			wrongType[name] = want
 			gotType[name] = jsonTypeName(val)
+			continue
+		}
+		if queryList {
+			if problem := queryListProblem(val); problem != "" {
+				queryValue[name] = problem
+			}
 		}
 	}
 
-	if len(unknown) == 0 && len(missing) == 0 && len(wrongType) == 0 {
+	if len(unknown) == 0 && len(missing) == 0 && len(wrongType) == 0 && len(queryValue) == 0 {
 		return nil
 	}
 	sort.Strings(unknown)
@@ -221,8 +258,42 @@ func validateParams(toolName string, declared map[string]ParamDef, params map[st
 		Suggestions:     suggestions,
 		WrongType:       wrongType,
 		gotType:         gotType,
+		QueryValue:      queryValue,
 		declared:        describeParams(declared, names),
 	}
+}
+
+// queryListProblem says why the list val cannot go into a query as one pair
+// per element, or returns "" when it can: it has at most
+// [MaxQueryArrayElements] elements, and each is a string, number, boolean
+// or null.
+func queryListProblem(val any) string {
+	list := reflect.ValueOf(val)
+	if n := list.Len(); n > MaxQueryArrayElements {
+		return fmt.Sprintf("an array in a query takes at most %d elements, got %d", MaxQueryArrayElements, n)
+	}
+	for i := range list.Len() {
+		elem := list.Index(i).Interface()
+		if elem == nil {
+			continue
+		}
+		if _, isString := elem.(string); !isString && !isScalarNonString(elem) {
+			return fmt.Sprintf("element %d is of type %s, but a query carries only strings, numbers and booleans", i, jsonTypeName(elem))
+		}
+	}
+	return ""
+}
+
+// listHasValue reports whether the list val holds an element that is not
+// nil, one that goes out as a pair when the list is an `in: query` value.
+func listHasValue(val any) bool {
+	list := reflect.ValueOf(val)
+	for i := range list.Len() {
+		if list.Index(i).Interface() != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // maxExactInteger is the largest integer a float64, and so a JavaScript
@@ -504,10 +575,17 @@ func jsonTypeName(val any) string {
 // builder will actually use. See [ValidateParams] for the nil and default
 // rules this encodes.
 func paramSupplied(name string, def ParamDef, params map[string]any) bool {
+	val, ok := params[name]
+	if ok && def.In == paramInQuery && isList(val) && !listHasValue(val) {
+		// An array in a query goes out as one pair per element that is
+		// not null, so [] and [null] send nothing, and the request builder
+		// takes the default only for an absent or null value. A required
+		// filter would otherwise reach the API as no filter at all.
+		return false
+	}
 	if def.Default != nil {
 		return true
 	}
-	val, ok := params[name]
 	if !ok {
 		return false
 	}

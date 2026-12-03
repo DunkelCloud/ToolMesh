@@ -35,6 +35,7 @@ const (
 	anHintsLocalRead  = `{"readOnlyHint":true,"openWorldHint":false}`
 	anHintsRunsAny    = `{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true}`
 	anHintsAddsInside = `{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}`
+	anHintsFetches    = `{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}`
 	anHintsRead       = `{"readOnlyHint":true}`
 	anHintsWrite      = `{"readOnlyHint":false}`
 	anHintsDestroys   = `{"readOnlyHint":false,"destructiveHint":true}`
@@ -62,29 +63,35 @@ func hintsJSON(t *testing.T, a *backend.ToolAnnotations) string {
 	return string(b)
 }
 
-// allBuiltinTools returns the built-in tools a handler lists that offers
-// every one of them: with kits to ask for, a blob store and the debug tools.
-func allBuiltinTools(t *testing.T) []ToolDefinition {
+// setBlobStore gives h a blob store, so that it offers upload_file and
+// create_upload_url.
+func setBlobStore(t *testing.T, h *Handler) {
 	t.Helper()
-	s, _ := newGrantSetup(t)
 	store, err := blob.NewStore(t.TempDir(), "http://localhost:8080", newQuietMCPLogger())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
-	s.handler.SetBlobStore(store, blob.DefaultUploadLimits())
+	h.SetBlobStore(store, blob.DefaultUploadLimits())
+}
+
+// allBuiltinTools returns the built-in tools a handler lists that offers
+// every one of them: with kits to ask for, a blob store and the debug tools.
+// Its backends promote no tool, so every tool it lists is a built-in one,
+// whatever other list of the handler knows it or not.
+func allBuiltinTools(t *testing.T) []ToolDefinition {
+	t.Helper()
+	s, _ := newGrantSetup(t)
+	setBlobStore(t, s.handler)
 	s.handler.debugTools = true
 
+	if promoter, ok := s.handler.backend.(backend.ToolPromoter); ok && len(promoter.PromotedTools()) > 0 {
+		t.Fatalf("the backends promote %+v: the tool list holds more than the built-in tools", promoter.PromotedTools())
+	}
 	tools, err := s.handler.BuildToolList(grantCaller(testGrantCaller))
 	if err != nil {
 		t.Fatalf("BuildToolList: %v", err)
 	}
-	builtins := tools[:0]
-	for _, d := range tools {
-		if s.handler.isBuiltinTool(d.Name) {
-			builtins = append(builtins, d)
-		}
-	}
-	return builtins
+	return tools
 }
 
 // Every built-in tool states its hints. A built-in tool added without them
@@ -98,7 +105,7 @@ func TestBuildToolList_BuiltinToolAnnotations(t *testing.T) {
 		toolExecuteCode:     anHintsRunsAny,
 		toolRequestGrant:    anHintsAddsInside,
 		toolCreateUploadURL: anHintsAddsInside,
-		toolUploadFile:      `{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}`,
+		toolUploadFile:      anHintsFetches,
 	}
 
 	listed := map[string]bool{}
@@ -165,6 +172,82 @@ func TestBuildToolList_PromotedNameOfBuiltinIsDemoted(t *testing.T) {
 			}
 			if got := h.aliasResolver.ResolveAlias(builtin); got != builtin {
 				t.Errorf("a call of %s reaches %s, not the built-in tool", builtin, got)
+			}
+		})
+	}
+}
+
+// A promotion whose canonical name is itself the name of a built-in tool is
+// not listed: the tool code of a unit named execute, which a unit promotes
+// under its canonical name, and the bare name file of a backend named upload,
+// which a conflict with another backend demotes to upload_file. tools/list
+// carries the name once, with the built-in tool's hints, so that a client
+// cannot take the read-only hint of the promoted tool for the built-in one.
+func TestBuildToolList_PromotedCanonicalNameOfBuiltinNotListed(t *testing.T) {
+	const (
+		bareFile    = "file"
+		otherFile   = "other_file"
+		otherServer = "other"
+	)
+	object := map[string]any{contentKeyType: jsonTypeObject}
+	readTool := func(name, canonical string) *promotingBackend {
+		return &promotingBackend{promoted: []backend.Promotion{{
+			Descriptor: backend.ToolDescriptor{Name: name, InputSchema: object, Access: accessClassRead},
+			Canonical:  canonical,
+		}}}
+	}
+	tests := []struct {
+		name     string
+		children map[string]backend.ToolBackend
+		builtin  string
+		hints    string
+		others   []string
+	}{
+		{
+			name:     "unit",
+			children: map[string]backend.ToolBackend{"execute": readTool(toolExecuteCode, toolExecuteCode)},
+			builtin:  toolExecuteCode,
+			hints:    anHintsRunsAny,
+		},
+		{
+			name: "conflict",
+			children: map[string]backend.ToolBackend{
+				"upload":    readTool(bareFile, toolUploadFile),
+				otherServer: readTool(bareFile, otherFile),
+			},
+			builtin: toolUploadFile,
+			hints:   anHintsFetches,
+			others:  []string{otherFile},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			composite := backend.NewCompositeBackend(tt.children)
+			h := NewHandler(nil, composite, nil, "", nil, newQuietMCPLogger(), false)
+			setBlobStore(t, h)
+			tools, err := h.BuildToolList(context.Background())
+			if err != nil {
+				t.Fatalf("BuildToolList: %v", err)
+			}
+			count := map[string]int{}
+			for _, d := range tools {
+				count[d.Name]++
+				if d.Name == tt.builtin {
+					if got := hintsJSON(t, d.Annotations); got != tt.hints {
+						t.Errorf("%s: annotations %s, want the built-in tool's %s", d.Name, got, tt.hints)
+					}
+				}
+			}
+			if count[tt.builtin] != 1 {
+				t.Errorf("listed %s %d times, want once", tt.builtin, count[tt.builtin])
+			}
+			for _, name := range tt.others {
+				if count[name] != 1 {
+					t.Errorf("listed %s %d times, want once", name, count[name])
+				}
+			}
+			if got := h.aliasResolver.ResolveAlias(tt.builtin); got != tt.builtin {
+				t.Errorf("a call of %s reaches %s, not the built-in tool", tt.builtin, got)
 			}
 		})
 	}

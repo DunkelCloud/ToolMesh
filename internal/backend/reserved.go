@@ -83,7 +83,8 @@ const (
 // be listed a second time under the name, with other hints, and a call of
 // the name would reach the promoted tool instead of the built-in one. The
 // composite lists such a tool under its canonical "<backend>_<tool>" name
-// instead. The mcp package tests that every built-in tool it lists is in
+// instead, and does not promote a tool whose canonical name is itself in
+// this set. The mcp package tests that every built-in tool it lists is in
 // this set.
 var builtinToolNames = map[string]struct{}{
 	builtinDiscoverTools:   {},

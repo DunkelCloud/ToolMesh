@@ -115,9 +115,10 @@ type CompositeBackend struct {
 	// disables logging entirely. Set via SetLogger after construction.
 	logger atomic.Pointer[slog.Logger]
 	// warnedReservedAlias deduplicates the reserved-name and built-in-name
-	// WARNs so a message appears at most once per canonical name even
-	// though PromotedTools is called on every tools/list request.
-	warnedReservedAlias sync.Map // key: canonical "<backend>_<tool>", value: struct{}
+	// WARNs of PromotedTools so each message appears at most once per
+	// canonical name even though PromotedTools is called on every
+	// tools/list request.
+	warnedReservedAlias sync.Map // key: promotedNameWarning, value: struct{}
 
 	// unreachableMu guards unreachableLogged, the tools left out of the
 	// last ListTools because their names are routed to another backend and
@@ -744,6 +745,12 @@ func (c *CompositeBackend) BackendSummaries() []BackendInfo {
 // a WARN log once per canonical name so operators can see that their
 // expose_tools configuration triggered the fallback.
 //
+// A promotion whose final name is still the name of a built-in tool is
+// dropped, with a WARN once per canonical name: its canonical name is itself
+// such a name (the tool code of a unit or backend named execute is
+// execute_code), so there is no name left to list it under, and a call of
+// the name reaches the built-in tool.
+//
 // Returns Promotions in their resolved form so the handler can advertise
 // Descriptor directly. Use [CompositeBackend.ResolveAlias] to translate the
 // advertised name back to the canonical routing form on dispatch.
@@ -805,10 +812,18 @@ func (c *CompositeBackend) PromotedTools() []Promotion {
 			p.Descriptor.Name = p.Canonical
 		case IsReservedClientToolName(bareName):
 			p.Descriptor.Name = p.Canonical
-			c.warnDemotedAlias(reservedAliasWarning, bareName, p.Canonical)
+			c.warnPromotedName(reservedAliasWarning, bareName, p.Canonical)
 		case IsBuiltinToolName(bareName):
 			p.Descriptor.Name = p.Canonical
-			c.warnDemotedAlias(builtinAliasWarning, bareName, p.Canonical)
+			c.warnPromotedName(builtinAliasWarning, bareName, p.Canonical)
+		}
+		// The canonical name of a unit's promotion, and the one a conflict
+		// demotes to, can itself be the name of a built-in tool. Listed under
+		// it, the tool would stand next to the built-in one with other hints,
+		// for calls that reach the built-in tool.
+		if IsBuiltinToolName(p.Descriptor.Name) {
+			c.warnPromotedName(builtinCanonicalWarning, bareName, p.Canonical)
+			continue
 		}
 		if _, dup := seen[p.Descriptor.Name]; dup {
 			continue
@@ -819,21 +834,32 @@ func (c *CompositeBackend) PromotedTools() []Promotion {
 	return out
 }
 
-// The WARNs of a bare expose_tools alias that PromotedTools demotes to its
-// canonical form.
+// The WARNs of PromotedTools: a bare expose_tools alias demoted to its
+// canonical form, and a promotion dropped because its canonical name is
+// the name of a built-in tool.
 const (
-	reservedAliasWarning = "expose_tools alias collides with a reserved upstream tool name; promoting under canonical form to keep the MCP surface compatible with OpenAI's Responses API"
-	builtinAliasWarning  = "expose_tools alias is the name of a ToolMesh built-in tool; promoting under canonical form so that the name keeps calling the built-in tool"
+	reservedAliasWarning    = "expose_tools alias collides with a reserved upstream tool name; promoting under canonical form to keep the MCP surface compatible with OpenAI's Responses API"
+	builtinAliasWarning     = "expose_tools alias is the name of a ToolMesh built-in tool; promoting under canonical form so that the name keeps calling the built-in tool"
+	builtinCanonicalWarning = "promoted tool's canonical name is the name of a ToolMesh built-in tool; not promoting it, since the name keeps calling the built-in tool (rename the backend or unit to promote it)"
 )
 
-// warnDemotedAlias emits a one-shot WARN log when a bare expose_tools
-// alias is demoted to its canonical form because it collides with a name
-// reserved by an upstream LLM client or with a built-in tool. The dedup
-// keys on the canonical name, so each backend's demoted promotion logs at
-// most once per process lifetime — PromotedTools may be called per
-// tools/list request and we do not want to spam.
-func (c *CompositeBackend) warnDemotedAlias(msg, bareName, canonical string) {
-	if _, already := c.warnedReservedAlias.LoadOrStore(canonical, struct{}{}); already {
+// promotedNameWarning is the key of a WARN of PromotedTools: one message
+// for one canonical name.
+type promotedNameWarning struct {
+	msg       string
+	canonical string
+}
+
+// warnPromotedName emits a one-shot WARN log when PromotedTools demotes a
+// bare expose_tools alias to its canonical form, because it collides with
+// a name reserved by an upstream LLM client or with a built-in tool, or
+// drops a promotion whose canonical name is the name of a built-in tool.
+// The dedup keys on the message and the canonical name, so each backend's
+// promotion logs each message at most once per process lifetime —
+// PromotedTools may be called per tools/list request and we do not want to
+// spam.
+func (c *CompositeBackend) warnPromotedName(msg, bareName, canonical string) {
+	if _, already := c.warnedReservedAlias.LoadOrStore(promotedNameWarning{msg: msg, canonical: canonical}, struct{}{}); already {
 		return
 	}
 	logger := c.logger.Load()

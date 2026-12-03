@@ -485,6 +485,81 @@ func TestCompositeBackend_PromotedTools_BuiltinNameDemoted(t *testing.T) {
 	}
 }
 
+// A promotion whose canonical name is itself the name of one of ToolMesh's
+// own tools has no name left to be listed under: the tool code of a unit
+// named execute (a unit promotes under its canonical name), or the bare name
+// file of a backend named upload that a conflict demotes to upload_file.
+// Listed, it would stand next to the built-in tool with other hints, for
+// calls that reach the built-in tool; it is not promoted, and the log says
+// so once.
+func TestCompositeBackend_PromotedTools_CanonicalBuiltinNameDropped(t *testing.T) {
+	const other = "other"
+	for name := range builtinToolNames {
+		t.Run("unit/"+name, func(t *testing.T) {
+			var buf bytes.Buffer
+			backendName, _, _ := strings.Cut(name, "_")
+			unit := &promoterStub{
+				stubBackend: stubBackend{name: backendName},
+				promoted: []Promotion{{
+					Descriptor: ToolDescriptor{Name: name, Description: name, Access: accessRead},
+					Canonical:  name,
+				}},
+			}
+			c := NewCompositeBackend(map[string]ToolBackend{backendName: unit})
+			c.SetLogger(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+
+			for range 3 {
+				if got := c.PromotedTools(); len(got) != 0 {
+					t.Fatalf("promoted %+v, want none", got)
+				}
+			}
+			if got := c.ResolveAlias(name); got != name {
+				t.Errorf("ResolveAlias(%q) = %q: the name must keep reaching the built-in tool", name, got)
+			}
+			if n := strings.Count(buf.String(), builtinCanonicalWarning); n != 1 {
+				t.Errorf("warning logged %d times, want once:\n%s", n, buf.String())
+			}
+			if !strings.Contains(buf.String(), "canonical_name="+name) {
+				t.Errorf("warning does not name %s:\n%s", name, buf.String())
+			}
+		})
+	}
+
+	t.Run("conflict", func(t *testing.T) {
+		// upload_file is the canonical name of the tool file of a backend
+		// named upload.
+		uploadName, bare, _ := strings.Cut(builtinUploadFile, "_")
+		var buf bytes.Buffer
+		upload := &promoterStub{
+			stubBackend: stubBackend{name: uploadName},
+			promoted: []Promotion{{
+				Descriptor: ToolDescriptor{Name: bare, Description: uploadName, Access: accessRead},
+				Canonical:  builtinUploadFile,
+			}},
+		}
+		second := &promoterStub{
+			stubBackend: stubBackend{name: other},
+			promoted: []Promotion{{
+				Descriptor: ToolDescriptor{Name: bare, Description: other, Access: accessRead},
+				Canonical:  other + "_" + bare,
+			}},
+		}
+		c := NewCompositeBackend(map[string]ToolBackend{uploadName: upload, other: second})
+		c.SetLogger(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+
+		got := c.PromotedTools()
+		if len(got) != 1 || got[0].Descriptor.Name != other+"_"+bare {
+			t.Fatalf("promoted %+v, want only %s_%s", got, other, bare)
+		}
+		if got := c.ResolveAlias(builtinUploadFile); got != builtinUploadFile {
+			t.Errorf("ResolveAlias(%q) = %q: the name must keep reaching the built-in tool", builtinUploadFile, got)
+		}
+		if n := strings.Count(buf.String(), builtinCanonicalWarning); n != 1 {
+			t.Errorf("warning logged %d times, want once:\n%s", n, buf.String())
+		}
+	})
+}
+
 // Every change of the children must move the tool set version, and the new
 // children must already be listed once the version moved: a caller that
 // caches what it built from a listing (the execute_code name table) relies

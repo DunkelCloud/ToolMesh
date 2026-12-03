@@ -268,6 +268,14 @@ func TestRESTAdapter_RedirectFromForeignHostIsAnError(t *testing.T) {
 // carry in their redacted field.
 const errorBodySecret = "s3cr3t-value" //nolint:gosec // test fixture, not a credential
 
+// errorBodyRedactPath is the redact path of the error body tests, which
+// names the field token, and errorBodyKept is a field of their answers that
+// is not redacted.
+const (
+	errorBodyRedactPath = "$.token"
+	errorBodyKept       = `"x":1`
+)
+
 // errorBodyAdapter builds an adapter whose one tool, testToolStats, has the
 // response config rc and no errors block, against a server that answers
 // every request with status and body.
@@ -295,13 +303,28 @@ func errorBodyAdapter(t *testing.T, status int, body []byte, rc *dadl.ResponseCo
 	return a
 }
 
+// paddedErrorBody returns a JSON object of size bytes that carries
+// errorBodySecret in its field token, followed by "x":1 and a field zpad that
+// fills it up, so that the redacted and re-encoded object (which sorts its
+// keys) starts with the placeholder and "x":1.
+func paddedErrorBody(t *testing.T, size int) []byte {
+	t.Helper()
+	head := `{"token":"` + errorBodySecret + `",` + errorBodyKept + `,"zpad":"`
+	tail := `"}`
+	if size < len(head)+len(tail) {
+		t.Fatalf("size %d is too small for the padded body", size)
+	}
+	return []byte(head + strings.Repeat("p", size-len(head)-len(tail)) + tail)
+}
+
 // TestRESTAdapter_ErrorBodyHonorsRedact pins DADL spec §9.3 for the error
 // text of a tool without an errors block, which quotes the API's answer: on a
 // tool with response.redact the quote is redacted, or left out when the
-// redaction cannot be applied to it, for an unfollowed 3xx as for a 4xx.
+// redaction cannot be applied to it, for an unfollowed 3xx as for a 4xx. An
+// answer over errorBodyRedactLimit is left out without being parsed.
 func TestRESTAdapter_ErrorBodyHonorsRedact(t *testing.T) {
-	redact := []string{"$.token"}
-	jsonBody := []byte(`{"token":"` + errorBodySecret + `","x":1}`)
+	redact := []string{errorBodyRedactPath}
+	jsonBody := []byte(`{"token":"` + errorBodySecret + `",` + errorBodyKept + `}`)
 	tests := []struct {
 		name      string
 		status    int
@@ -311,15 +334,21 @@ func TestRESTAdapter_ErrorBodyHonorsRedact(t *testing.T) {
 		wantQuote string // "" = the body is left out
 	}{
 		{name: "3xx, redact", status: http.StatusMultipleChoices, body: jsonBody,
-			rc: &dadl.ResponseConfig{Redact: redact}, wantCode: dadl.ErrCodeUnexpectedStatus, wantQuote: `"x":1`},
+			rc: &dadl.ResponseConfig{Redact: redact}, wantCode: dadl.ErrCodeUnexpectedStatus, wantQuote: errorBodyKept},
 		{name: "4xx, redact", status: http.StatusNotFound, body: jsonBody,
-			rc: &dadl.ResponseConfig{Redact: redact}, wantCode: dadl.ErrCodeNotFound, wantQuote: `"x":1`},
+			rc: &dadl.ResponseConfig{Redact: redact}, wantCode: dadl.ErrCodeNotFound, wantQuote: errorBodyKept},
 		{name: "redact after a transform", status: http.StatusFound, body: jsonBody,
 			rc: &dadl.ResponseConfig{Transform: "{token: .token}", Redact: redact}, wantCode: dadl.ErrCodeUnexpectedStatus},
 		{name: "redact after a result_path", status: http.StatusFound, body: jsonBody,
 			rc: &dadl.ResponseConfig{ResultPath: "$.payload", Redact: redact}, wantCode: dadl.ErrCodeUnexpectedStatus},
 		{name: "redact on a body that is not JSON", status: http.StatusFound, body: []byte("token=" + errorBodySecret),
 			rc: &dadl.ResponseConfig{Redact: redact}, wantCode: dadl.ErrCodeUnexpectedStatus},
+		{name: "redact on a JSON body at the parse limit", status: http.StatusNotFound,
+			body: paddedErrorBody(t, errorBodyRedactLimit),
+			rc:   &dadl.ResponseConfig{Redact: redact}, wantCode: dadl.ErrCodeNotFound, wantQuote: errorBodyKept},
+		{name: "redact on a JSON body over the parse limit", status: http.StatusNotFound,
+			body: paddedErrorBody(t, errorBodyRedactLimit+1),
+			rc:   &dadl.ResponseConfig{Redact: redact}, wantCode: dadl.ErrCodeNotFound},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -361,21 +390,70 @@ func TestRESTAdapter_ErrorBodyHonorsRedact(t *testing.T) {
 	}
 }
 
+// TestRESTAdapter_LargeErrorBodyOfBinaryRedactTool pins that the error
+// answer of a binary tool, which may be up to maxStreamingBytes large, is not
+// parsed for a response.redact that the tool takes from the defaults: the
+// quote is left out. Parsing a large JSON array costs many times its size in
+// memory, and the quote would keep only its first few KiB.
+func TestRESTAdapter_LargeErrorBodyOfBinaryRedactTool(t *testing.T) {
+	body := append([]byte("["), bytes.Repeat([]byte("0,"), 2<<20)...)
+	body = append(body, []byte("0]")...)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(testHeaderContentType, testContentTypeJSON)
+		w.WriteHeader(http.StatusFound)
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+	spec := &dadl.Spec{
+		Spec: testDADLSpecURL,
+		Backend: dadl.BackendDef{
+			Name: testBackendNameAPI, Type: transportTypeREST, BaseURL: srv.URL,
+			Defaults: dadl.DefaultsConfig{
+				Response: &dadl.ResponseConfig{Redact: []string{errorBodyRedactPath}},
+			},
+			Tools: map[string]dadl.ToolDef{
+				testToolStats: {Method: testMethodGET, Path: "/",
+					Response: &dadl.ResponseConfig{Binary: true, ContentType: testContentTypeAudioMPEG}},
+			},
+		},
+	}
+	a, err := NewRESTAdapter(spec, &testCredStore{}, slog.Default(), testRESTOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := a.Execute(context.Background(), testToolStats, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := resultText(t, result)
+	if !result.IsError {
+		t.Fatalf("expected an error result, got %d bytes", len(text))
+	}
+	assertUnexpectedStatus(t, result, http.StatusFound)
+	if !strings.Contains(text, errorBodyWithheld) || strings.Contains(text, "[0,0") {
+		t.Errorf("result text = %.200q, want the answer left out", text)
+	}
+}
+
 // TestRESTAdapter_ErrorBodyIsCut pins that the error text of a tool without
 // an errors block quotes at most errorBodyLimit bytes of the answer, also the
-// large body of a binary tool, and cuts it between characters.
+// large body of a binary tool, and cuts it between characters. An answer
+// that is no UTF-8 text is cut at the limit and still quoted.
 func TestRESTAdapter_ErrorBodyIsCut(t *testing.T) {
 	tests := []struct {
-		name   string
-		status int
-		body   []byte
-		rc     *dadl.ResponseConfig
+		name    string
+		status  int
+		body    []byte
+		rc      *dadl.ResponseConfig
+		notUTF8 bool
 	}{
 		{name: "binary tool, 3xx", status: http.StatusFound, body: bytes.Repeat([]byte("A"), 1<<20),
 			rc: &dadl.ResponseConfig{Binary: true, ContentType: testContentTypeAudioMPEG}},
 		{name: "5xx", status: http.StatusInternalServerError, body: bytes.Repeat([]byte("B"), 64<<10)},
 		{name: "multi-byte characters across the cut", status: http.StatusBadRequest,
 			body: []byte("x" + strings.Repeat("é", errorBodyLimit))},
+		{name: "continuation bytes only", status: http.StatusInternalServerError,
+			body: bytes.Repeat([]byte{0x80}, 10000), notUTF8: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -391,10 +469,13 @@ func TestRESTAdapter_ErrorBodyIsCut(t *testing.T) {
 			if len(text) > errorBodyLimit+100 {
 				t.Errorf("error text is %d bytes long, want at most about %d", len(text), errorBodyLimit)
 			}
+			if len(text) < errorBodyLimit-(utf8.UTFMax-1) {
+				t.Errorf("error text is %d bytes long, want the first %d bytes of the answer in it", len(text), errorBodyLimit-(utf8.UTFMax-1))
+			}
 			if !strings.HasSuffix(text, "(truncated)") {
 				t.Errorf("error text ends in %q, want a mark of the cut", text[max(0, len(text)-40):])
 			}
-			if !utf8.ValidString(text) {
+			if !tt.notUTF8 && !utf8.ValidString(text) {
 				t.Error("error text is cut inside a character")
 			}
 		})

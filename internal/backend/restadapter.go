@@ -2283,7 +2283,7 @@ func (a *RESTAdapter) executeStreamingBinary(ctx context.Context, tool *dadl.Too
 		// Redact before statusErrorResult cuts the body, so a quoted
 		// credential that crosses the cut is replaced whole and not
 		// returned in part.
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, streamErrorReadLimit))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, errorBodyRedactLimit))
 		body = a.auth.RedactEchoedCredentials(resp, body)
 		return a.statusErrorResult(tool, resp.StatusCode, body), nil
 	}
@@ -2359,11 +2359,15 @@ func (a *RESTAdapter) doRequestRaw(ctx context.Context, tool *dadl.ToolDef, para
 }
 
 // The error text of a failed call quotes at most errorBodyLimit bytes of the
-// API's answer. A streamed call reads streamErrorReadLimit bytes of it, so
-// that credentials the answer quotes are redacted before it is cut.
+// API's answer. The response.redact paths of a tool are applied to an answer
+// of at most errorBodyRedactLimit bytes: parsing JSON costs many times its
+// size in memory, the answer of a binary tool may be as large as
+// maxStreamingBytes, and the quote keeps only its first few KiB. A streamed
+// call reads errorBodyRedactLimit bytes of the answer, so that credentials
+// it quotes are redacted before it is cut.
 const (
 	errorBodyLimit       = 4096
-	streamErrorReadLimit = 64 << 10
+	errorBodyRedactLimit = 64 << 10
 )
 
 // errorBodyWithheld stands in the error text for an answer whose body is not
@@ -2393,17 +2397,22 @@ func (a *RESTAdapter) statusErrorResult(tool *dadl.ToolDef, status int, body []b
 // does not shape it, but response.redact still holds for it (DADL spec §9.3:
 // nothing unredacted becomes visible): on a tool that declares it, the redact
 // paths are applied to the body as it came, and the body is left out when
-// they cannot be. That is the case when it is not JSON, and when the tool has
-// a result_path or transform, since the paths then name positions in the
-// shaped result and not in the body. The body is cut to errorBodyLimit bytes
-// after the redaction, so that a replaced value is not split, and so that a
-// large body, such as that of a binary tool, does not fill the error text.
+// they cannot be. That is the case when it is not JSON, when the tool has a
+// result_path or transform, since the paths then name positions in the
+// shaped result and not in the body, and when the body is larger than
+// errorBodyRedactLimit, which it is not worth the memory to parse. The body
+// is cut to errorBodyLimit bytes after the redaction, so that a replaced
+// value is not split, and so that a large body, such as that of a binary
+// tool, does not fill the error text.
 func (a *RESTAdapter) errorBodyText(tool *dadl.ToolDef, body []byte) string {
 	if len(bytes.TrimSpace(body)) == 0 {
 		return ""
 	}
 	if paths := a.effectiveRedactPaths(tool); len(paths) > 0 {
 		if rc := a.effectiveResponseConfig(tool); rc != nil && (rc.ResultPath != "" || rc.Transform != "") {
+			return errorBodyWithheld
+		}
+		if len(body) > errorBodyRedactLimit {
 			return errorBodyWithheld
 		}
 		redacted, err := dadl.RedactResult(body, paths)
@@ -2415,9 +2424,15 @@ func (a *RESTAdapter) errorBodyText(tool *dadl.ToolDef, body []byte) string {
 	if len(body) <= errorBodyLimit {
 		return string(body)
 	}
+	// Cut before the character that crosses the limit. Its first byte is
+	// at most utf8.UTFMax-1 bytes back; a body without one there is no
+	// UTF-8 text and is cut at the limit.
 	cut := errorBodyLimit
-	for cut > 0 && !utf8.RuneStart(body[cut]) {
+	for cut > errorBodyLimit-(utf8.UTFMax-1) && !utf8.RuneStart(body[cut]) {
 		cut--
+	}
+	if !utf8.RuneStart(body[cut]) {
+		cut = errorBodyLimit
 	}
 	return string(body[:cut]) + "... (truncated)"
 }

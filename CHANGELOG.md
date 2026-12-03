@@ -165,9 +165,10 @@ for the full narrative and details.
   `response.redact` by: a field that the DADL redacts in results reached
   the caller there as the API sent it. The quote is now redacted with the
   tool's paths, or left out when they cannot be applied to it (an answer
-  that is not JSON, or a tool with `result_path` or `transform`, whose
-  result the paths refer to). It is also cut at 4 KiB; a binary tool could
-  put up to 100 MB of an answer into the error text. See
+  that is not JSON or larger than 64 KiB, or a tool with `result_path` or
+  `transform`, whose result the paths refer to). It is also cut at 4 KiB;
+  a binary tool could put up to 100 MB of an answer into the error
+  text. See
   [Requests to REST backends](docs/configuration.md#requests-to-rest-backends).
 
 ### Added

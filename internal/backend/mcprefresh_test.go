@@ -724,6 +724,10 @@ func TestDiffTools(t *testing.T) {
 	}
 	object := func() map[string]any { return map[string]any{schemaKeyType: schemaTypeObject} }
 	withParam := map[string]any{schemaKeyType: schemaTypeObject, schemaKeyProperties: map[string]any{"q": object()}}
+	annotated := func(d ToolDescriptor, readOnly bool) ToolDescriptor {
+		d.Annotations = &ToolAnnotations{ReadOnlyHint: new(readOnly)}
+		return d
+	}
 
 	tests := []struct {
 		name          string
@@ -758,6 +762,23 @@ func TestDiffTools(t *testing.T) {
 			before: []ToolDescriptor{tool(rfFirst, "a", object())},
 			after:  []ToolDescriptor{tool(rfFirst, "a", withParam)},
 			want:   toolListChange{changed: []string{rfFirst}},
+		},
+		{
+			name:   "other trusted hints",
+			before: []ToolDescriptor{annotated(tool(rfFirst, "a", object()), false)},
+			after:  []ToolDescriptor{annotated(tool(rfFirst, "a", object()), true)},
+			want:   toolListChange{changed: []string{rfFirst}},
+		},
+		{
+			name:   "hints first trusted",
+			before: []ToolDescriptor{tool(rfFirst, "a", object())},
+			after:  []ToolDescriptor{annotated(tool(rfFirst, "a", object()), true)},
+			want:   toolListChange{changed: []string{rfFirst}},
+		},
+		{
+			name:   "same hints",
+			before: []ToolDescriptor{annotated(tool(rfFirst, "a", object()), true)},
+			after:  []ToolDescriptor{annotated(tool(rfFirst, "a", object()), true)},
 		},
 	}
 	for _, tt := range tests {

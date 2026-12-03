@@ -79,7 +79,8 @@ type backendsReloader struct {
 // safe.)
 //
 // A configuration that loads a backend under the name of a running unit is
-// refused as a whole, and the MCP sessions it opened are closed. Applying it
+// refused as a whole, and the MCP sessions it opened are closed (see
+// discard). Applying it
 // would either take the name away from the unit or leave the backend
 // shadowed by it. On a restart the backend wins and the unit is skipped, as
 // loadUnits does at startup.
@@ -93,7 +94,7 @@ func (r *backendsReloader) reload(ctx context.Context) error {
 		return err
 	}
 	if clashes := unitNameClashes(res, r.units); len(clashes) > 0 {
-		closeAdapter(res.mcpAdapter)
+		r.discard(res)
 		return fmt.Errorf("backends.yaml loads a backend under the name of a running unit (%s): rename the entry, or restart ToolMesh to let the entry replace the unit", strings.Join(clashes, ", "))
 	}
 
@@ -106,7 +107,7 @@ func (r *backendsReloader) reload(ctx context.Context) error {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		closeAdapter(res.mcpAdapter)
+		r.discard(res)
 		return errors.New("ToolMesh is shutting down")
 	}
 	drained := r.composite.Swap(res.named, res.passthroughs)
@@ -131,7 +132,8 @@ func (r *backendsReloader) reload(ctx context.Context) error {
 // (TOOLMESH_EXEC_TIMEOUT) the executor sets for each backend call. Closing
 // earlier, after a fixed grace period, would cut off a longer call, and the
 // adapter's reconnect on a closed session would open a new one that nobody
-// closes. The caller holds r.mu.
+// closes. Once a is closed, the adapter in use asks its sessions whether they
+// still answer (MCPAdapter.CheckSessions). The caller holds r.mu.
 func (r *backendsReloader) retireLocked(a *backend.MCPAdapter, drained <-chan struct{}) {
 	if a == nil {
 		return
@@ -155,6 +157,13 @@ func (r *backendsReloader) retireLocked(a *backend.MCPAdapter, drained <-chan st
 		r.mu.Unlock()
 		if ok {
 			a.Close()
+			// A server that serves all of its sessions over one connection
+			// lets go of it when the replaced session ends, and then
+			// answers the session in use no more: the adapter in use asks
+			// its sessions now instead of at its next periodic reading.
+			if current := r.currentAdapter(); current != nil {
+				current.CheckSessions()
+			}
 		}
 	}()
 }
@@ -201,10 +210,19 @@ func (r *backendsReloader) currentAdapter() *backend.MCPAdapter {
 	return r.adapter
 }
 
-// closeAdapter closes a, when there is one.
-func closeAdapter(a *backend.MCPAdapter) {
-	if a != nil {
-		a.Close()
+// discard closes the MCPAdapter of a rebuild that is not put in place, with
+// the sessions it opened to the MCP backends. A server that serves all of
+// its sessions over one connection lets go of it when one of them is
+// closed, and then answers the session in use no more: the adapter in use
+// asks its sessions whether they still answer, instead of at its next
+// periodic reading.
+func (r *backendsReloader) discard(res *backendsResult) {
+	if res.mcpAdapter == nil {
+		return
+	}
+	res.mcpAdapter.Close()
+	if current := r.currentAdapter(); current != nil {
+		current.CheckSessions()
 	}
 }
 

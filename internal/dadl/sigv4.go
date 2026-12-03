@@ -306,14 +306,60 @@ func signSigV4(req *http.Request, keys sigV4Keys, region, service string, now ti
 // replaced as sent, JSON-escaped, URL-encoded and as hex. Other auth types,
 // a nil response and a token shorter than 8 bytes return body unchanged.
 func (a *RestAuth) RedactEchoedCredentials(resp *http.Response, body []byte) []byte {
+	token := a.echoedToken(resp, body)
+	if token == "" {
+		return body
+	}
+	return redactEchoedToken(body, token)
+}
+
+// RedactEchoedCredentialsXML is RedactEchoedCredentials for an answer that
+// is read as XML (response.format or errors.format xml, with the settings
+// opts). The conversion decodes character references and joins the text
+// that CDATA sections, comments and child elements split, so a token that
+// the search of the answer as sent cannot see may stand in clear in what
+// result_path, transform and errors.message_path read. The converted
+// answer is searched too, and when the token turns up there, the answer is
+// replaced by its converted form with the token redacted, and replaced is
+// true; the response pipeline and the error paths read that form as they
+// would read the converted answer. An answer that is searched but cannot be
+// converted is returned as RedactEchoedCredentials returns it, with the
+// error of the conversion: nothing decodes it later either, but an answer
+// the caller cut short may hide the token in a form only the conversion of
+// the whole answer decodes.
+func (a *RestAuth) RedactEchoedCredentialsXML(resp *http.Response, body []byte, opts XMLOptions) (out []byte, replaced bool, err error) {
+	token := a.echoedToken(resp, body)
+	if token == "" {
+		return body, false, nil
+	}
+	body = redactEchoedToken(body, token)
+	converted, err := XMLToJSON(body, opts)
+	if err != nil {
+		return body, false, err
+	}
+	if scrubbed := redactEchoedToken(converted, token); !bytes.Equal(scrubbed, converted) {
+		return scrubbed, true, nil
+	}
+	return body, false, nil
+}
+
+// echoedToken returns the token RedactEchoedCredentials searches the answer
+// resp with body for, or "" when it searches for none.
+func (a *RestAuth) echoedToken(resp *http.Response, body []byte) string {
 	if a == nil || resp == nil || resp.Request == nil || resp.StatusCode < http.StatusMultipleChoices ||
 		a.config.Type != authTypeSigV4 || len(body) == 0 {
-		return body
+		return ""
 	}
 	token := resp.Request.Header.Get(headerAmzSecurityToken)
 	if len(token) < 8 {
-		return body
+		return ""
 	}
+	return token
+}
+
+// redactEchoedToken replaces token in body as sent, JSON-escaped,
+// URL-encoded and as hex.
+func redactEchoedToken(body []byte, token string) []byte {
 	spaced := func(h string) string {
 		var b strings.Builder
 		for i := 0; i < len(h); i += 2 {
@@ -326,11 +372,12 @@ func (a *RestAuth) RedactEchoedCredentials(resp *http.Response, body []byte) []b
 	}
 	lowerHex := hex.EncodeToString([]byte(token))
 	upperHex := strings.ToUpper(lowerHex)
-	forms := []string{
+	forms := make([]string, 0, 12)
+	forms = append(forms,
 		token, strings.ReplaceAll(token, "/", `\/`),
 		url.QueryEscape(token), url.PathEscape(token), sigV4Escape(token),
 		lowerHex, upperHex, spaced(lowerHex), spaced(upperHex),
-	}
+	)
 	for _, escaped := range forms[2:5] {
 		forms = append(forms, sigV4LowerPercent(escaped))
 	}

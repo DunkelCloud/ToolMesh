@@ -40,3 +40,20 @@ func TestIsReservedClientToolName(t *testing.T) {
 		}
 	}
 }
+
+func TestIsBuiltinToolName(t *testing.T) {
+	builtin := []string{
+		builtinDiscoverTools, builtinExecuteCode, builtinTellMeMyRights, builtinRequestGrant,
+		builtinUploadFile, builtinCreateUploadURL, builtinDebugEcho, builtinDebugGenerate,
+	}
+	for _, name := range builtin {
+		if !IsBuiltinToolName(name) {
+			t.Errorf("IsBuiltinToolName(%q) = false, want true", name)
+		}
+	}
+	for _, name := range []string{"notes_execute_code", "Execute_Code", "execute_code_now", "fetch_url", ""} {
+		if IsBuiltinToolName(name) {
+			t.Errorf("IsBuiltinToolName(%q) = true, want false", name)
+		}
+	}
+}

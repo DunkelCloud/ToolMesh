@@ -413,9 +413,25 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 	outcome := metrics.ScriptOutcomeError
 	defer func() { r.metrics.RecordCodeScript(outcome) }()
 
-	// Static analysis: scan code-mode submissions for forbidden patterns
+	// Static analysis: scan code-mode submissions for forbidden patterns. A
+	// script the scan cannot parse is refused, not run unscanned; the runtime
+	// below parses the same text (composite.WrapScript) and would fail on it
+	// too.
 	violations, err := composite.ScanCode(code, "execute_code")
-	if err == nil && len(violations) > 0 {
+	if err != nil {
+		cause := errors.Unwrap(err) // the parser's error, without the composite prefix
+		if cause == nil {
+			cause = err
+		}
+		return &backend.ToolResult{
+			IsError: true,
+			Content: []any{map[string]any{
+				contentKeyType: contentKeyText,
+				contentKeyText: fmt.Sprintf("execute_code: the script does not parse: %v", cause),
+			}},
+		}, nil
+	}
+	if len(violations) > 0 {
 		msgs := make([]string, 0, len(violations))
 		for _, v := range violations {
 			msgs = append(msgs, fmt.Sprintf("line %d: %s", v.Line, v.Message))
@@ -769,8 +785,9 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 		}
 	}()
 
-	// Wrap code in async IIFE so `await` works on toolmesh.* calls
-	wrappedCode := fmt.Sprintf("(async function() {\n\"use strict\";\n%s\n})()", code)
+	// Wrap code in a strict async IIFE so `await` works on toolmesh.* calls;
+	// the static analysis above parsed the same text.
+	wrappedCode := composite.WrapScript(code)
 
 	// fail ends a run that did not complete with err, or with its hint stop
 	// if it had one. goja may have called the refused function itself, as an

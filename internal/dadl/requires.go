@@ -43,7 +43,21 @@ var implementedFeatures = map[string]bool{
 	FeatureResumableUpload: true,
 	// ToolMesh extension: greedy path labels ({name+})
 	FeatureGreedyPath: true,
+	// ToolMesh extension: array query params as one pair per element
+	FeatureArrayQuery: true,
+	// ToolMesh extension: XML answers converted to JSON (response.format)
+	FeatureXMLResponse: true,
 }
+
+// FeatureArrayQuery is the requires.features identifier for the form an
+// `in: query` parameter of type array goes out in: one pair per element
+// under the declared name (ids=1&ids=2, tags[]=a&tags[]=b). A ToolMesh
+// version without it sent the array as one value in Go notation
+// (tags[]=[a b]), which an API takes for a single, wrong value without an
+// error. Listing it is optional, so files with array query params load
+// either way; a file lists it to make such a version refuse it. A ToolMesh
+// extension: DADL spec v0.2 does not say how an array goes into a query.
+const FeatureArrayQuery = "array_query"
 
 // checkRequires enforces the file's requires block (DADL spec §15.3,
 // ADR-0003): a runtime that cannot satisfy every entry refuses to load the

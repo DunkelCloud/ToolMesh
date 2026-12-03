@@ -46,7 +46,7 @@ func loadSizeTestBackend(t *testing.T, url, maxResponseSize string) (backend.Too
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 	named := make(map[string]backend.ToolBackend)
-	loadRESTBackendsInto(named, backendsPath, dir, nil, credentials.NewEmbeddedStore(), nil, nil, logger, nil, nil, nil, nil)
+	loadRESTBackendsInto(named, readBackendsFile(t, backendsPath), dir, nil, credentials.NewEmbeddedStore(), nil, nil, logger, nil, nil, nil, nil)
 	b, ok := named["testapi"]
 	if !ok {
 		t.Fatalf("backend not loaded; log:\n%s", logBuf.String())

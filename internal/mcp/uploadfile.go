@@ -230,5 +230,8 @@ func uploadFileToolDefinition() ToolDefinition {
 			},
 			schemaKeyRequired: []string{argNameURL},
 		},
+		// Stores a new file, fetched from a URL on the web, and takes
+		// quota; it overwrites nothing.
+		Annotations: &backend.ToolAnnotations{ReadOnlyHint: new(false), DestructiveHint: new(false), OpenWorldHint: new(true)},
 	}
 }

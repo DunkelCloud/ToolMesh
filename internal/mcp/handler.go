@@ -184,6 +184,24 @@ func (h *Handler) offersBuiltinTool(name string) bool {
 	return h.isBuiltinTool(name)
 }
 
+// resolveAlias maps the name of a promoted tool to its canonical
+// "<backend>_<tool>" name and returns any other name unchanged. A canonical
+// name that is the name of a built-in tool is not followed: dispatched by
+// it, the call would reach the built-in tool instead of the promoted one.
+// The composite promotes no such tool; the check keeps any other resolver
+// from turning a call of a backend tool into one of a built-in tool such as
+// execute_code.
+func (h *Handler) resolveAlias(name string) string {
+	if h.aliasResolver == nil {
+		return name
+	}
+	canonical := h.aliasResolver.ResolveAlias(name)
+	if canonical != name && backend.IsBuiltinToolName(canonical) {
+		return name
+	}
+	return canonical
+}
+
 // HandleToolCall processes a single tool call through the execution pipeline.
 func (h *Handler) HandleToolCall(ctx context.Context, toolName string, params map[string]any) (result *backend.ToolResult, err error) {
 	h.logger.InfoContext(ctx, "handling tool call", logKeyTool, toolName)
@@ -194,15 +212,17 @@ func (h *Handler) HandleToolCall(ctx context.Context, toolName string, params ma
 	// name. This keeps authz, gate, audit, and metrics consistently keyed on
 	// the canonical identifier regardless of which surface the caller used.
 	// Built-in meta-tools (discover_tools, execute_code, ...) never have
-	// aliases registered, so the resolver is a no-op for them.
-	if h.aliasResolver != nil {
-		if canonical := h.aliasResolver.ResolveAlias(toolName); canonical != toolName {
-			h.logger.DebugContext(ctx, "resolved promoted tool alias",
-				"alias", toolName,
-				"canonical", canonical,
-			)
-			toolName = canonical
-		}
+	// aliases registered, so the resolver is a no-op for them: the
+	// composite lists a tool promoted under such a name under its
+	// canonical name, and does not promote one whose canonical name is
+	// such a name (backend.IsBuiltinToolName). No alias resolves onto
+	// such a name either (see resolveAlias).
+	if canonical := h.resolveAlias(toolName); canonical != toolName {
+		h.logger.DebugContext(ctx, "resolved promoted tool alias",
+			"alias", toolName,
+			"canonical", canonical,
+		)
+		toolName = canonical
 	}
 
 	// Instrument only the built-in meta-tools here. Real tool calls — both
@@ -743,10 +763,14 @@ func (h *Handler) BuildToolList(ctx context.Context) ([]ToolDefinition, error) {
 					},
 				},
 			},
+			Annotations: discoverToolsAnnotations(),
 		},
 		{
 			Name:        toolExecuteCode,
 			Description: executeCodeDesc,
+			// A script can call every tool the caller may call, dangerous
+			// ones and those of any backend included.
+			Annotations: &backend.ToolAnnotations{ReadOnlyHint: new(false), DestructiveHint: new(true), OpenWorldHint: new(true)},
 			InputSchema: map[string]any{
 				contentKeyType: jsonTypeObject,
 				schemaKeyProperties: map[string]any{
@@ -839,6 +863,7 @@ func (h *Handler) promotedToolDefinitions(ctx context.Context) []ToolDefinition 
 			Name:        p.Descriptor.Name,
 			Description: p.Descriptor.Description,
 			InputSchema: p.Descriptor.InputSchema,
+			Annotations: promotedAnnotations(p.Descriptor),
 		})
 	}
 	return out
@@ -935,4 +960,7 @@ type ToolDefinition struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"inputSchema"`
+	// Annotations are the tool's MCP behavior hints; nil lists none, and a
+	// client then applies the protocol's defaults.
+	Annotations *backend.ToolAnnotations `json:"annotations,omitempty"`
 }

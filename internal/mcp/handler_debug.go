@@ -214,6 +214,8 @@ func debugToolDefinitions() []ToolDefinition {
 				},
 				schemaKeyRequired: []string{argNamePayload},
 			},
+			// Answers from the payload alone; it calls no backend.
+			Annotations: localReadAnnotations(),
 		},
 		{
 			Name:        toolDebugGenerate,
@@ -233,6 +235,8 @@ func debugToolDefinitions() []ToolDefinition {
 				},
 				schemaKeyRequired: []string{"size_bytes"},
 			},
+			// Generates its answer; it calls no backend.
+			Annotations: localReadAnnotations(),
 		},
 	}
 }

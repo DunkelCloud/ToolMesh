@@ -15,9 +15,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -48,6 +50,7 @@ const (
 	reloadPong      = "pong"
 	reloadKeyType   = "type"
 	reloadTypeObj   = "object"
+	reloadVersion   = "1.0.0"
 
 	// Placeholders in the configurations below, replaced with the address
 	// of the relay's server and the path of the test binary.
@@ -99,7 +102,7 @@ func TestHelperReloadMCPServer(t *testing.T) {
 		_ = os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.%s", os.Getpid(), event)), nil, 0o600) //nolint:gosec // dir is the temp dir the parent test passed in
 	}
 	report(reloadEventStart)
-	server := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "reload-child", Version: "1.0.0"}, nil)
+	server := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "reload-child", Version: reloadVersion}, nil)
 	server.AddTool(&mcpsdk.Tool{Name: "ping", Description: "Answers pong", InputSchema: map[string]any{reloadKeyType: reloadTypeObj}},
 		func(context.Context, *mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, error) {
 			return &mcpsdk.CallToolResult{Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: reloadPong}}}, nil
@@ -153,7 +156,7 @@ func newRelayServer(t *testing.T) *relayServer {
 		entered: make(chan struct{}, 8),
 		release: func() { once.Do(func() { close(released) }) },
 	}
-	server := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "reload-relay", Version: "1.0.0"}, nil)
+	server := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "reload-relay", Version: reloadVersion}, nil)
 	server.AddTool(&mcpsdk.Tool{Name: "wait", Description: "Answers once the test releases it", InputSchema: map[string]any{reloadKeyType: reloadTypeObj}},
 		func(ctx context.Context, _ *mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, error) {
 			r.calls.Add(1)
@@ -436,6 +439,114 @@ func TestBackendsReload_AfterClose(t *testing.T) {
 		t.Error("a reload after close published a new tool set")
 	}
 	waitUntil(t, "every stdio child has ended", func() bool { return runningChildren(t, reports) == 0 })
+}
+
+// pingCountingBackend serves an MCP server of the older revision over HTTP
+// and counts the pings it gets. newAdapter connects an adapter with one
+// backend, named name, to it. The periodic reading is set off for the time
+// of the test, so that a ping is sent only when an adapter is asked to.
+func pingCountingBackend(t *testing.T, name string) (pings *atomic.Int32, newAdapter func() *backend.MCPAdapter) {
+	t.Helper()
+	t.Setenv("TOOLMESH_MCP_REFRESH_INTERVAL", "3600")
+	pings = &atomic.Int32{}
+	server := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "reload-check", Version: reloadVersion},
+		&mcpsdk.ServerOptions{SupportedProtocolVersions: []string{"2025-11-25"}})
+	handler := mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return server }, nil)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil {
+			body, _ := io.ReadAll(r.Body)
+			if bytes.Contains(body, []byte(`"method":"ping"`)) {
+				pings.Add(1)
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return pings, func() *backend.MCPAdapter {
+		ctx := context.Background()
+		a := backend.NewMCPAdapterFromEntries([]backend.BackendEntry{{
+			Name:      name,
+			Transport: "http",
+			URL:       srv.URL,
+		}}, credentials.NewEmbeddedStore(), quietLogger())
+		t.Cleanup(a.Close)
+		if err := a.Connect(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Healthy(ctx); err != nil {
+			t.Fatalf("%s not connected: %v", name, err)
+		}
+		return a
+	}
+}
+
+// Once the adapter a reload replaced is closed, the adapter in use asks its
+// sessions whether they still answer, without waiting for its periodic
+// reading: closing the replaced session can leave a server that serves all
+// of its sessions over one connection answering none of them.
+func TestBackendsReloader_ClosingReplacedAdapterChecksSessionsInUse(t *testing.T) {
+	pings, newAdapter := pingCountingBackend(t, "relay")
+	replaced, current := newAdapter(), newAdapter()
+	r := &backendsReloader{adapter: current}
+	t.Cleanup(r.close)
+	if n := pings.Load(); n != 0 {
+		t.Fatalf("%d pings before the reload", n)
+	}
+
+	drained := make(chan struct{})
+	close(drained)
+	r.mu.Lock()
+	r.retireLocked(replaced, drained)
+	r.mu.Unlock()
+	r.closing.Wait()
+	waitUntil(t, "the adapter in use has asked its session whether it answers", func() bool {
+		return pings.Load() > 0
+	})
+}
+
+// A reload that is refused closes the sessions it has opened, and the
+// adapter in use asks its sessions whether they still answer, as after a
+// reload that went through: closing the session the refused reload opened
+// can leave a server that serves all of its sessions over one connection
+// answering none of them.
+func TestBackendsReload_RefusedReloadChecksSessionsInUse(t *testing.T) {
+	const unit = "relay"
+	pings, newAdapter := pingCountingBackend(t, unit)
+	current := newAdapter()
+	var built *backend.MCPAdapter
+	r := &backendsReloader{
+		adapter: current,
+		// A unit of the name the rebuilt configuration loads a backend
+		// under: the reload is refused.
+		units: map[string]backend.ToolBackend{unit: nil},
+		build: func(context.Context) (*backendsResult, error) {
+			built = newAdapter()
+			return &backendsResult{
+				named:        map[string]backend.ToolBackend{},
+				passthroughs: []backend.ToolBackend{built},
+				mcpAdapter:   built,
+			}, nil
+		},
+	}
+	t.Cleanup(r.close)
+	if n := pings.Load(); n != 0 {
+		t.Fatalf("%d pings before the reload", n)
+	}
+
+	err := r.reload(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "running unit") {
+		t.Fatalf("reload: error = %v, want the refusal for the name of a running unit", err)
+	}
+	if built.Healthy(context.Background()) == nil {
+		t.Error("the refused reload left the sessions it opened open")
+	}
+	if r.currentAdapter() != current {
+		t.Fatal("the refused reload replaced the adapter in use")
+	}
+	waitUntil(t, "the adapter in use has asked its session whether it answers", func() bool {
+		return pings.Load() > 0
+	})
 }
 
 // A wait for a replaced adapter takes it out of the bookkeeping once the

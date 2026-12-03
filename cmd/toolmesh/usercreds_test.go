@@ -84,7 +84,7 @@ func TestLoadRESTBackends_UserCredentials(t *testing.T) {
 	// The store is off: the per-user backend stays out, the other loads.
 	buf := &capturedWriter{}
 	named := make(map[string]backend.ToolBackend)
-	loadRESTBackendsInto(named, backendsPath, dir, nil, credentials.NewEmbeddedStore(), nil, nil, slog.New(slog.NewTextHandler(buf, nil)), nil, nil, nil, nil)
+	loadRESTBackendsInto(named, readBackendsFile(t, backendsPath), dir, nil, credentials.NewEmbeddedStore(), nil, nil, slog.New(slog.NewTextHandler(buf, nil)), nil, nil, nil, nil)
 	if _, loaded := named["mail"]; loaded || len(named) != 1 {
 		t.Fatalf("without the user credential store: loaded %d backends, want only the one without user_credentials", len(named))
 	}
@@ -108,7 +108,7 @@ func TestLoadRESTBackends_UserCredentials(t *testing.T) {
 		t.Errorf("enrollURL = %q", users.enrollURL)
 	}
 	named = make(map[string]backend.ToolBackend)
-	targets, _ := loadRESTBackendsInto(named, backendsPath, dir, nil, credentials.NewEmbeddedStore(), nil, nil, quietLogger(), nil, nil, nil, users)
+	targets, _ := loadRESTBackendsInto(named, readBackendsFile(t, backendsPath), dir, nil, credentials.NewEmbeddedStore(), nil, nil, quietLogger(), nil, nil, nil, users)
 	if len(named) != 2 {
 		t.Fatalf("with the user credential store: loaded %d backends, want both", len(named))
 	}

@@ -39,7 +39,7 @@ backends:
       timeout: 30s
 `)
 	var cfg backend.BackendConfig
-	if err := backendsYAMLUnmarshal(yaml, &cfg); err != nil {
+	if err := backend.UnmarshalBackendConfig(yaml, &cfg); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
 	if len(cfg.Backends) != 1 {
@@ -53,7 +53,7 @@ backends:
 
 func TestBackendsYAMLUnmarshal_Invalid(t *testing.T) {
 	var cfg backend.BackendConfig
-	if err := backendsYAMLUnmarshal([]byte("not: valid: yaml: : :"), &cfg); err == nil {
+	if err := backend.UnmarshalBackendConfig([]byte("not: valid: yaml: : :"), &cfg); err == nil {
 		t.Error("expected unmarshal error")
 	}
 }
@@ -85,21 +85,10 @@ func TestBackendLogger_DebugEnabled(t *testing.T) {
 func TestLoadRESTBackends_MissingFile(t *testing.T) {
 	// Non-existent file should simply return without error.
 	named := make(map[string]backend.ToolBackend)
-	loadRESTBackendsInto(named, filepath.Join(t.TempDir(), "does-not-exist.yaml"), "", nil, nil, nil, nil, quietLogger(), nil, nil, nil, nil)
+	loadRESTBackendsInto(named, readBackendsFile(t, filepath.Join(t.TempDir(), "does-not-exist.yaml")), "", nil, nil, nil, nil, quietLogger(), nil, nil, nil, nil)
 	if len(named) != 0 {
 		t.Errorf("expected 0 backends, got %d", len(named))
 	}
-}
-
-func TestLoadRESTBackends_InvalidYAML(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "backends.yaml")
-	if err := os.WriteFile(path, []byte(":::not valid: : : yaml"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	named := make(map[string]backend.ToolBackend)
-	loadRESTBackendsInto(named, path, dir, nil, nil, nil, nil, quietLogger(), nil, nil, nil, nil)
-	// Should log error but not panic.
 }
 
 func TestLoadRESTBackends_MissingDADLPath(t *testing.T) {
@@ -114,7 +103,7 @@ backends:
 		t.Fatal(err)
 	}
 	named := make(map[string]backend.ToolBackend)
-	loadRESTBackendsInto(named, path, dir, nil, nil, nil, nil, quietLogger(), nil, nil, nil, nil)
+	loadRESTBackendsInto(named, readBackendsFile(t, path), dir, nil, nil, nil, nil, quietLogger(), nil, nil, nil, nil)
 }
 
 func TestLoadRESTBackends_NonRestBackendSkipped(t *testing.T) {
@@ -130,7 +119,7 @@ backends:
 		t.Fatal(err)
 	}
 	named := make(map[string]backend.ToolBackend)
-	loadRESTBackendsInto(named, path, dir, nil, nil, nil, nil, quietLogger(), nil, nil, nil, nil)
+	loadRESTBackendsInto(named, readBackendsFile(t, path), dir, nil, nil, nil, nil, quietLogger(), nil, nil, nil, nil)
 	if len(named) != 0 {
 		t.Errorf("expected 0 backends for non-rest transport, got %d", len(named))
 	}
@@ -149,5 +138,5 @@ backends:
 		t.Fatal(err)
 	}
 	named := make(map[string]backend.ToolBackend)
-	loadRESTBackendsInto(named, backendsPath, dir, nil, nil, nil, nil, quietLogger(), nil, nil, nil, nil)
+	loadRESTBackendsInto(named, readBackendsFile(t, backendsPath), dir, nil, nil, nil, nil, quietLogger(), nil, nil, nil, nil)
 }

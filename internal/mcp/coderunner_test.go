@@ -493,6 +493,52 @@ func TestCodeRunner_SandboxViolation_Fetch(t *testing.T) {
 	}
 }
 
+// TestCodeRunner_DataKeyNamedLikeGlobal reads keys of a tool result that are
+// named like blocked globals: a composer.json's "require" section and a
+// device's "os" field are data and pass the static analysis, while the same
+// names on `this` stay refused.
+func TestCodeRunner_DataKeyNamedLikeGlobal(t *testing.T) {
+	mb := &codeRunnerTestBackend{
+		handler: func(_ string, _ map[string]any) (*backend.ToolResult, error) {
+			return &backend.ToolResult{
+				Content: []any{map[string]any{
+					contentKeyType: contentKeyText,
+					contentKeyText: `{"require": {"php": ">=8.1"}, "os": "linux"}`,
+				}},
+			}, nil
+		},
+	}
+	runner := newTestCodeRunner(t, mb)
+
+	code := `
+		const j = await toolmesh.test_foo({});
+		return j.require?.php + " " + j["require"].php + " " + j.os;
+	`
+	result, err := runner.Execute(testCtx(), code)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	text := extractText(t, result)
+	if result.IsError {
+		t.Fatalf("script refused: %s", text)
+	}
+	var results []map[string]any
+	if err := json.Unmarshal([]byte(text), &results); err != nil {
+		t.Fatalf("failed to unmarshal results: %v", err)
+	}
+	if got := results[len(results)-1][resultKeyReturn]; got != ">=8.1 >=8.1 linux" {
+		t.Errorf("return = %v, want \">=8.1 >=8.1 linux\"", got)
+	}
+
+	refused, err := runner.Execute(testCtx(), `return this.require;`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !refused.IsError || !strings.Contains(extractText(t, refused), "forbidden access to this.require") {
+		t.Errorf("this.require: IsError = %v, text = %q, want a refusal", refused.IsError, extractText(t, refused))
+	}
+}
+
 func TestCodeRunner_MultipleCallsResultFormat(t *testing.T) {
 	mb := &codeRunnerTestBackend{}
 	runner := newTestCodeRunner(t, mb)

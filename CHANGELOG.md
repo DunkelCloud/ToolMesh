@@ -410,6 +410,17 @@ for the full narrative and details.
 
 ### Fixed
 
+- A Code Mode script can read keys of data that are named like a global of
+  Node.js or a browser. The static analysis of `execute_code` and of DADL
+  composites refused these names as a property of any object, so
+  `pkg.require?.php` on a parsed `composer.json`, `device.os` or
+  `links.self.href` ended in `forbidden property access`. Such a name is now
+  refused as a variable (`require("fs")`) and as a member of `this`,
+  `globalThis`, `window`, `self` or `global`, and allowed on other objects:
+  the sandbox binds none of these globals. `constructor`, `__proto__`,
+  `getOwnPropertyDescriptor`, `getOwnPropertyDescriptors` and `Reflect` stay
+  refused on every object, now also as a template key (``obj[`constructor`]``).
+  See [Code Mode](docs/architecture.md#1-code-mode).
 - A policy's refusal in a preflight is no longer logged as the warning
   `policy rejected request`, only at debug level as `policy rejected
   preflight`. Until now one overview of `tell_me_my_rights` wrote a warning

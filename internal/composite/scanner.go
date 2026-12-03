@@ -30,7 +30,15 @@ type Violation struct {
 	Message string `json:"message"`
 }
 
-// scanBlocklist is the set of identifiers that are forbidden in composite code.
+// scanBlocklist is the set of names that composite code may not use as a
+// variable. Most of them are host globals of Node.js and browsers (require,
+// fetch, process, the timers, ...): the sandbox binds none of them, and
+// LockdownRuntime deletes them should a runtime ever bring one along. As the
+// property of a data object they are ordinary keys (a composer.json has a
+// "require" section, a device an "os" field, a JSON:API link a "self"), so
+// member access to them is refused only on a base that names the global
+// object; see checkMember. The names that are dangerous on every object are
+// in scanPropertyBlocklist.
 var scanBlocklist = map[unistring.String]bool{
 	jsIdentFetch:                true,
 	"XMLHttpRequest":            true,
@@ -57,13 +65,37 @@ var scanBlocklist = map[unistring.String]bool{
 	"Reflect":                   true,
 }
 
+// scanPropertyBlocklist is the set of property names that are forbidden as a
+// member of any object, whatever the base. They lead into the runtime's own
+// machinery wherever they are read: the constructor slot to the Function
+// constructors, __proto__ and the property-descriptor functions to the
+// prototype chain and the accessors on it, and Reflect is a global the
+// runtime does bind. A key of
+// that name in data can be read without naming it as a member, e.g. through
+// Object.entries.
+var scanPropertyBlocklist = map[unistring.String]bool{
+	"constructor":               true,
+	"__proto__":                 true,
+	"getOwnPropertyDescriptor":  true,
+	"getOwnPropertyDescriptors": true,
+	"Reflect":                   true,
+}
+
 // ScanCode performs static analysis on composite JavaScript code.
 // It parses the code and walks the AST looking for:
 //   - Identifier nodes matching the blocklist
 //   - CallExpression nodes calling eval/Function
 //   - DotExpression nodes accessing globalThis/window/self
-//   - Member access to blocklisted property names, both dot (obj.constructor)
-//     and string-literal bracket (obj["constructor"]) forms
+//   - Member access, dot (obj.constructor) or bracket with a literal key
+//     (obj["constructor"], obj[`constructor`]), to a name of
+//     scanPropertyBlocklist on any base, or to a name of scanBlocklist on
+//     `this`, which in sloppy code is the global object
+//
+// The scan is defense in depth, not the sandbox boundary: a key built at run
+// time (obj["con" + "structor"]) or an alias (const g = this; g.require)
+// escapes it. The boundary is the runtime: it binds none of the host globals,
+// so no base, the global object included, yields one, and LockdownRuntime
+// clears the constructor slots that lead to the Function constructors.
 //
 // Returns a list of violations with line numbers.
 func ScanCode(code, compositeName string) ([]Violation, error) {
@@ -137,17 +169,11 @@ func walkNode(node ast.Node, fileSet *file.FileSet, violations *[]Violation) {
 			}
 		}
 		// Flag a forbidden property NAME on any other base, so that member access
-		// such as obj.constructor / obj.__proto__ / obj.Reflect is caught — not
-		// only the bare identifier form. The member position is always a read, so
-		// this does not affect property definitions.
-		if scanBlocklist[n.Identifier.Name] {
-			pos := resolvePosition(fileSet, n.Identifier.Idx)
-			*violations = append(*violations, Violation{
-				Line:    pos.Line,
-				Column:  pos.Column,
-				Message: fmt.Sprintf("forbidden property access: .%s", string(n.Identifier.Name)),
-			})
-		}
+		// such as obj.constructor / obj.__proto__ / obj.Reflect or this.require is
+		// caught — not only the bare identifier form — while data.require stays
+		// a plain read (see checkMember). The member position is always a read,
+		// so this does not affect property definitions.
+		checkMember(n.Left, n.Identifier.Name, n.Identifier.Idx, "."+string(n.Identifier.Name), fileSet, violations)
 		walkExpression(n.Left, fileSet, violations)
 
 	}
@@ -162,6 +188,64 @@ func checkIdentifier(ident *ast.Identifier, fileSet *file.FileSet, violations *[
 			Message: fmt.Sprintf("forbidden identifier: %s", string(ident.Name)),
 		})
 	}
+}
+
+// checkMember reports member access to the property name on base, written in
+// the source as shown (".require" or `["require"]`). A name of
+// scanPropertyBlocklist is refused on every base. A name of scanBlocklist is
+// refused only on `this`, the one keyword that can name the global object,
+// where the name would mean the global. On any other base it is a key of the
+// object: pkg.require?.php reads a composer.json, not the require function,
+// which the sandbox does not have. The bases globalThis, window, self and
+// global are refused as identifiers of their own.
+func checkMember(base ast.Expression, name unistring.String, idx file.Idx, shown string, fileSet *file.FileSet, violations *[]Violation) {
+	var msg string
+	switch {
+	case scanPropertyBlocklist[name]:
+		msg = "forbidden property access: " + shown
+	case scanBlocklist[name] && isThis(base):
+		msg = "forbidden access to this" + shown
+	default:
+		return
+	}
+	pos := resolvePosition(fileSet, idx)
+	*violations = append(*violations, Violation{
+		Line:    pos.Line,
+		Column:  pos.Column,
+		Message: msg,
+	})
+}
+
+// isThis reports whether expr is `this`, also as the base of an optional
+// chain (this?.require).
+func isThis(expr ast.Expression) bool {
+	for {
+		switch e := expr.(type) {
+		case *ast.ThisExpression:
+			return true
+		case *ast.Optional:
+			expr = e.Expression
+		case *ast.OptionalChain:
+			expr = e.Expression
+		default:
+			return false
+		}
+	}
+}
+
+// literalKey returns the property name of a bracket member that is written as
+// a literal: a string ("require") or a template without substitutions
+// (`require`). A computed key yields ok == false.
+func literalKey(member ast.Expression) (name unistring.String, idx file.Idx, ok bool) {
+	switch m := member.(type) {
+	case *ast.StringLiteral:
+		return m.Value, m.Idx, true
+	case *ast.TemplateLiteral:
+		if m.Tag == nil && len(m.Expressions) == 0 && len(m.Elements) == 1 {
+			return m.Elements[0].Parsed, m.Elements[0].Idx, true
+		}
+	}
+	return "", 0, false
 }
 
 func resolvePosition(fileSet *file.FileSet, idx file.Idx) file.Position {
@@ -232,19 +316,15 @@ func walkExpression(expr ast.Expression, fileSet *file.FileSet, violations *[]Vi
 		}
 	case *ast.BracketExpression:
 		walkExpression(e.Left, fileSet, violations)
-		// Flag bracket access with a string-literal member matching the blocklist,
-		// e.g. obj["constructor"] or obj["__proto__"]. Scoped to the member
-		// position (always a read), so legitimate property definitions such as
-		// {"constructor": x} or a class method named constructor are unaffected.
-		// String concatenation and char-code-built keys remain statically
-		// uncatchable — this pairs with the runtime lockdown, not a substitute.
-		if sl, ok := e.Member.(*ast.StringLiteral); ok && scanBlocklist[sl.Value] {
-			pos := resolvePosition(fileSet, sl.Idx)
-			*violations = append(*violations, Violation{
-				Line:    pos.Line,
-				Column:  pos.Column,
-				Message: fmt.Sprintf("forbidden property access: [%q]", string(sl.Value)),
-			})
+		// Flag bracket access with a literal member matching the blocklists,
+		// e.g. obj["constructor"], obj[`__proto__`] or this["require"]. Scoped to
+		// the member position (always a read), so legitimate property definitions
+		// such as {"constructor": x} or a class method named constructor are
+		// unaffected. String concatenation and char-code-built keys remain
+		// statically uncatchable — this pairs with the runtime lockdown, not a
+		// substitute.
+		if name, idx, ok := literalKey(e.Member); ok {
+			checkMember(e.Left, name, idx, fmt.Sprintf("[%q]", string(name)), fileSet, violations)
 		}
 		walkExpression(e.Member, fileSet, violations)
 	case *ast.TemplateLiteral:

@@ -130,11 +130,46 @@ func TestScanCode_MemberAccessBypass(t *testing.T) {
 		{"dot __proto__", `const p = obj.__proto__;`, true},
 		{"bracket __proto__", `const p = r['__proto__'];`, true},
 		{"dot Reflect", `const g = obj.Reflect;`, true},
+		{"template constructor", "const F = obj[`constructor`];", true},
+		{"optional constructor", `const F = obj?.constructor;`, true},
+		{"optional bracket constructor", `const F = obj?.["constructor"];`, true},
+		{"async function constructor", `const F = Object.getPrototypeOf(async function(){}).constructor;`, true},
+		{"dot getOwnPropertyDescriptor", `const d = Object.getOwnPropertyDescriptor(o, "x");`, true},
+		// Global names stay refused as variables and as members of a base
+		// that names the global object.
+		{"require call", `const m = require("fs");`, true},
+		{"require reference", `const r = require;`, true},
+		{"require shorthand", `const o = {require};`, true},
+		{"this require", `const r = this.require;`, true},
+		{"this bracket require", `const r = this["require"];`, true},
+		{"this template require", "const r = this[`require`];", true},
+		{"this optional require", `const r = this?.require;`, true},
+		{"this optional bracket fetch", `const f = this?.["fetch"];`, true},
+		{"globalThis require", `const r = globalThis.require;`, true},
+		{"globalThis bracket require", `const r = globalThis["require"];`, true},
+		{"globalThis optional require", `const r = globalThis?.require;`, true},
+		{"window fetch", `const f = window.fetch;`, true},
+		{"self bracket process", `const p = self["process"];`, true},
+		{"global require", `const r = global.require;`, true},
 		// Reads with non-literal members and legitimate property definitions
 		// must NOT be flagged (no false positives).
 		{"dynamic index", `const v = arr[i];`, false},
 		{"quoted object key", `const o = {"constructor": 1};`, false},
 		{"normal property", `const n = obj.value;`, false},
+		{"global name as object key", `const o = {require: 1, fetch: 2};`, false},
+		// A global name as the key of a data object is data, not the global.
+		{"composer require optional", `const v = j.require?.php;`, false},
+		{"composer require bracket", `const v = j["require"].php;`, false},
+		{"composer require template", "const v = j[`require`];", false},
+		{"optional base require", `const v = j?.require;`, false},
+		{"device os", `const v = devices.map(d => d.os);`, false},
+		{"json api self link", `const v = r.links.self.href;`, false},
+		{"process status", `const v = job.process.status;`, false},
+		{"maintenance window", `const v = cfg["window"].start;`, false},
+		// A variable of a global name stays refused where it is used.
+		{"variable named os", `const os = device.os; return os;`, true},
+		// The documented way to read a data key named constructor.
+		{"constructor key through entries", `const c = Object.entries(obj).find(([k]) => k === "constructor")?.[1];`, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -149,6 +184,75 @@ func TestScanCode_MemberAccessBypass(t *testing.T) {
 				t.Errorf("expected no violation for %q, got %v", tt.code, violations)
 			}
 		})
+	}
+}
+
+// TestScanCode_MemberNamesByBlocklist checks every blocklisted name in the
+// member position: a name of scanPropertyBlocklist is refused on any base, a
+// name that is dangerous only as a global is refused on `this` and passes as
+// the key of a data object.
+func TestScanCode_MemberNamesByBlocklist(t *testing.T) {
+	for name := range scanBlocklist {
+		n := string(name)
+		onData := scanPropertyBlocklist[name]
+		cases := []struct {
+			code string
+			want bool
+		}{
+			{"const v = data." + n + ";", onData},
+			{"const v = data[\"" + n + "\"];", onData},
+			{"const v = data?." + n + ";", onData},
+			{"const v = this." + n + ";", true},
+			{"const v = this[\"" + n + "\"];", true},
+		}
+		for _, c := range cases {
+			violations, err := ScanCode(c.code, "test")
+			if err != nil {
+				t.Fatalf("unexpected parse error for %q: %v", c.code, err)
+			}
+			if got := len(violations) > 0; got != c.want {
+				t.Errorf("%q: violation = %v, want %v (%v)", c.code, got, c.want, violations)
+			}
+		}
+	}
+	// Every name refused on any base is also refused as a variable.
+	for name := range scanPropertyBlocklist {
+		if !scanBlocklist[name] {
+			t.Errorf("%s is in scanPropertyBlocklist but not in scanBlocklist", name)
+		}
+	}
+}
+
+// TestScanCode_ConstructorMessage pins the message for the prototype route to
+// the AsyncFunction constructor, which must stay refused.
+func TestScanCode_ConstructorMessage(t *testing.T) {
+	violations, err := ScanCode(`const F = Object.getPrototypeOf(async function(){}).constructor;`, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(violations) != 1 || violations[0].Message != "forbidden property access: .constructor" {
+		t.Errorf("violations = %v, want one \"forbidden property access: .constructor\"", violations)
+	}
+}
+
+// TestScanCode_ThisMessage pins the messages for a global name read through
+// `this`.
+func TestScanCode_ThisMessage(t *testing.T) {
+	tests := []struct {
+		code string
+		want string
+	}{
+		{`const r = this.require;`, "forbidden access to this.require"},
+		{`const r = this["require"];`, `forbidden access to this["require"]`},
+	}
+	for _, tt := range tests {
+		violations, err := ScanCode(tt.code, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(violations) != 1 || violations[0].Message != tt.want {
+			t.Errorf("%q: violations = %v, want one %q", tt.code, violations, tt.want)
+		}
 	}
 }
 

@@ -17,6 +17,7 @@ package dadl
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -106,6 +107,13 @@ func TestValidateParams_QueryArrays(t *testing.T) {
 		{name: "object element", params: base(map[string]any{qaIDs: []any{map[string]any{"a": 1}}}), queryValue: qaIDs,
 			message: `parameter "ids": element 0 is of type object`},
 		{name: "nested element of a required array", params: base(map[string]any{qaRequired: []any{[]any{qaElem}}}), queryValue: qaRequired},
+		{name: "NaN element", params: base(map[string]any{qaIDs: []any{5.0, math.NaN()}}), queryValue: qaIDs,
+			message: `parameter "ids": element 1 is NaN, but a query carries only finite numbers`},
+		{name: "infinite element", params: base(map[string]any{qaIDs: []any{math.Inf(1)}}), queryValue: qaIDs,
+			message: `parameter "ids": element 0 is +Inf`},
+		{name: "byte slice", params: base(map[string]any{qaIDs: []uint8{7, 8, 9}}), queryValue: qaIDs,
+			message: `parameter "ids": a byte array (such as a Uint8Array) is base64 text in JSON, not a list`},
+		{name: "int16 slice", params: base(map[string]any{qaIDs: []int16{7, 8, 9}})},
 		{name: "elements up to the limit", params: base(map[string]any{qaIDs: listOf(MaxQueryArrayElements, "")})},
 		{name: "elements beyond the limit", params: base(map[string]any{qaIDs: listOf(MaxQueryArrayElements+1, "")}), queryValue: qaIDs,
 			message: "at most 1000 elements, got 1001"},
@@ -183,6 +191,9 @@ func TestParse_QueryArrayDefaults(t *testing.T) {
 		{"nested array", "type: array\ndefault: [a, [b]]", badDefault + "element 1 is of type array"},
 		{"object element", "type: array\ndefault: [{a: 1}]", badDefault + "element 0 is of type object"},
 		{"unquoted date", "type: array\ndefault: [2026-01-31]", badDefault + "element 0 is of type time.Time"},
+		{"NaN default", "type: array\ndefault: [1, .nan]", badDefault + "element 1 is NaN, but a query carries only finite numbers"},
+		{"infinity", "type: array\ndefault: [.inf]", badDefault + "element 0 is +Inf"},
+		{"negative infinity", "type: array\ndefault: [-.inf]", badDefault + "element 0 is -Inf"},
 		{"elements beyond the limit", tooMany, badDefault + "an array in a query takes at most 1000 elements, got 1001"},
 		{"file_url with an array", "type: file_url\ndefault: [a]", "is declared file_url, but its default is an array"},
 	}
@@ -220,6 +231,26 @@ func TestQueryListProblem_ElementRule(t *testing.T) {
 		{"date", []any{"a", date}, "element 1 is of type time.Time"},
 		{"nested typed slice", []any{[]string{"a"}}, "element 0 is of type array"},
 		{"map", []any{map[string]string{"a": "b"}}, "element 0 is of type object"},
+		// A Code Mode script's NaN and Infinity, and a YAML default's .nan
+		// and .inf, have no JSON form, so the gate could not see them.
+		{"NaN among numbers", []any{1, math.NaN()}, "element 1 is NaN, but a query carries only finite numbers"},
+		{"infinity", []any{math.Inf(1)}, "element 0 is +Inf, but a query carries only finite numbers"},
+		{"negative infinity", []any{"a", math.Inf(-1)}, "element 1 is -Inf"},
+		{"float32 NaN", []float32{1, float32(math.NaN())}, "element 1 is NaN"},
+		{"float64 slice with NaN", []float64{math.NaN()}, "element 0 is NaN"},
+		{"finite float slice", []float64{1.5, -2}, ""},
+		// A json.Number is text and passes only as a finite decimal.
+		{"json.Number NaN", []any{json.Number("7"), json.Number("NaN")}, "element 1 is NaN, but a query carries only finite numbers"},
+		{"json.Number Infinity", []any{json.Number("-Infinity")}, "element 0 is -Infinity"},
+		{"json.Number beyond float64", []any{json.Number("1e400")}, "element 0 is 1e400"},
+		{"json.Number decimal", []any{json.Number("-2.5e3"), json.Number("0.1")}, ""},
+		// A Code Mode Uint8Array or Uint8ClampedArray arrives as []uint8,
+		// which JSON writes as base64 text; other typed arrays are lists.
+		{"byte slice", []uint8{7, 8, 9}, "a byte array (such as a Uint8Array) is base64 text in JSON"},
+		{"empty byte slice", []byte{}, "a byte array"},
+		{"int8 slice", []int8{7, 8, 9}, ""},
+		{"uint16 slice", []uint16{7, 8, 9}, ""},
+		{"Go array of bytes", [3]uint8{7, 8, 9}, ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

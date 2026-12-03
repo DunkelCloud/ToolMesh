@@ -166,8 +166,9 @@ func (e *ParamError) Unwrap() error {
 //   - An `in: query` parameter takes an array only when it is declared
 //     array; a list for any other type, the file types included, is a
 //     value of the wrong type. The array goes out as one pair per element,
-//     so each element must be a string, number, boolean or null, and there
-//     are at most [MaxQueryArrayElements] of them.
+//     so each element must be a string, a finite number, a boolean or null,
+//     there are at most [MaxQueryArrayElements] of them, and the array is
+//     no byte slice (see [QueryListProblem]).
 //
 // A parameter counts as supplied when the key is present; an explicit nil
 // counts only for `in: body`, where JSON null is a distinct instruction
@@ -267,11 +268,22 @@ func validateParams(toolName string, declared map[string]ParamDef, params map[st
 
 // QueryListProblem says why the list val cannot go into a query as one pair
 // per element, or returns "" when it can: it has at most
-// [MaxQueryArrayElements] elements, and each is a string, number, boolean
-// or null. [ValidateParams] applies it to a caller's array, the parser to a
-// declared default, and the request builder to whatever value it sends, so
-// all three refuse the same values.
+// [MaxQueryArrayElements] elements, and each is a string, a finite number,
+// a boolean or null. [ValidateParams] applies it to a caller's array, the
+// parser to a declared default, and the request builder to whatever value
+// it sends, so all three refuse the same values.
+//
+// Two values pass the type check as a list of numbers but have no JSON
+// form as one, so the gate and the audit log could not see the list the
+// API would get. A NaN or an infinity has no JSON form at all; a Code Mode
+// script passes them as NaN and Infinity, and a YAML default as .nan and
+// .inf. A byte slice, which is what a Code Mode script's Uint8Array or
+// Uint8ClampedArray becomes, is base64 text in JSON, so a policy would see
+// a string where the API gets one pair per byte. Both are refused.
 func QueryListProblem(val any) string {
+	if isByteSlice(val) {
+		return "a byte array (such as a Uint8Array) is base64 text in JSON, not a list; pass a plain array, for example with Array.from"
+	}
 	list := reflect.ValueOf(val)
 	if n := list.Len(); n > MaxQueryArrayElements {
 		return fmt.Sprintf("an array in a query takes at most %d elements, got %d", MaxQueryArrayElements, n)
@@ -284,8 +296,23 @@ func QueryListProblem(val any) string {
 		if _, isString := elem.(string); !isString && !isScalarNonString(elem) {
 			return fmt.Sprintf("element %d is of type %s, but a query carries only strings, numbers and booleans", i, jsonTypeName(elem))
 		}
+		if isNumeric(elem) && !isFiniteNumber(elem) {
+			return fmt.Sprintf("element %d is %s, but a query carries only finite numbers", i, FormatScalar(elem))
+		}
+		// A json.Number is text: it counts as a finite number only in the
+		// form a number parameter takes, so "NaN" or "1e400" is refused too.
+		if n, isNumber := elem.(json.Number); isNumber && !isDecimalLiteral(string(n)) {
+			return fmt.Sprintf("element %d is %s, but a query carries only finite numbers", i, n)
+		}
 	}
 	return ""
+}
+
+// isByteSlice reports whether val is a slice of bytes, which encoding/json
+// writes as a base64 string rather than as an array.
+func isByteSlice(val any) bool {
+	t := reflect.TypeOf(val)
+	return t != nil && t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8
 }
 
 // listHasValue reports whether the list val holds an element that is not
@@ -517,8 +544,9 @@ func isNumeric(val any) bool {
 }
 
 // isFiniteNumber reports whether val is a Go numeric value other than an
-// infinity or NaN. JSON has no form for those, so no caller can send them;
-// a YAML default can (".inf", ".nan").
+// infinity or NaN. JSON has no form for those, so no MCP caller can send
+// them; a YAML default can (".inf", ".nan"), and so can a Code Mode script
+// (NaN, Infinity).
 func isFiniteNumber(val any) bool {
 	switch v := val.(type) {
 	case float64:

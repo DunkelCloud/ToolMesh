@@ -87,10 +87,11 @@ func Execute(
 		}
 	}()
 
-	// Wrap code in an async IIFE so `await` works on api.* calls.
+	// Wrap code in a strict async IIFE so `await` works on api.* calls; this
+	// is the text ScanCode checks.
 	// goja processes the microtask queue (Promises) in leave() when RunString returns,
 	// so the Promise will be resolved by the time we inspect it.
-	wrappedCode := fmt.Sprintf("(async function() {\n\"use strict\";\n%s\n})()", comp.Code)
+	wrappedCode := WrapScript(comp.Code)
 
 	val, err := rt.RunString(wrappedCode)
 	if err != nil {

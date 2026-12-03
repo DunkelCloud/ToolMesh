@@ -507,6 +507,30 @@ for the full narrative and details.
   once: until now `tools/list` listed it as `code`, or as a second
   `execute_code`, while a call of it reached the built-in tool. See
   [Tool annotations](docs/configuration.md#tool-annotations).
+- A Code Mode script can read keys of data that are named like a global of
+  Node.js or a browser. The static analysis of `execute_code` and of DADL
+  composites refused these names as a property of any object, so
+  `pkg.require?.php` on a parsed `composer.json`, `device.os` or
+  `links.self.href` ended in `forbidden property access`. Such a name is now
+  refused as a variable (`require("fs")`) and as a member of `this`,
+  `globalThis`, `window`, `self` or `global`, and allowed on other objects:
+  the sandbox binds none of these globals. `constructor`, `__proto__`,
+  `getOwnPropertyDescriptor`, `getOwnPropertyDescriptors` and `Reflect` stay
+  refused on every object, now also as a template key (``obj[`constructor`]``).
+  The static analysis now also reads the heads of `for` loops, default values
+  of parameters and destructuring patterns, which it skipped until now:
+  `const {constructor: c} = obj`, `const {require: r} = this` and
+  `function f(a = fetch)` are refused like `obj.constructor`, `this.require`
+  and `fetch`. See [Code Mode](docs/architecture.md#1-code-mode).
+- `execute_code` refuses a script that closes the function it runs in and
+  goes on outside it (`return 1; })(); ...`). Such a script ran the rest at
+  script level outside strict mode, where a plain function call gets the
+  global object as `this`. That object binds none of the blocked globals, so
+  the script gained no access by it. A script the static analysis cannot
+  parse is now refused by the analysis, with the line of the script, before
+  anything runs; until now the runtime refused it with its own syntax error.
+  `lint-dadl` refuses a DADL composite that closes its function the same
+  way, and names the line of the composite in a parse error.
 
 - A policy's refusal in a preflight is no longer logged as the warning
   `policy rejected request`, only at debug level as `policy rejected

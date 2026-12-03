@@ -117,6 +117,13 @@ func TestCheckRequires(t *testing.T) {
 			version:  testVersion100,
 		},
 		{
+			// A file lists it so that a version sending arrays in a
+			// query as one Go-formatted value refuses the file.
+			name:     "array_query is implemented",
+			requires: &RequiresConfig{Features: []string{"array_query"}},
+			version:  testVersion100,
+		},
+		{
 			name:     "unimplemented feature refused",
 			requires: &RequiresConfig{Features: []string{"refresh_token_rotation"}},
 			version:  testVersion100,

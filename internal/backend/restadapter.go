@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -1347,7 +1348,10 @@ func (a *RESTAdapter) buildToolURL(tool *dadl.ToolDef, params map[string]any) (s
 
 	// A tool path may carry a query of its own ("/search?kind=issue"); the
 	// query parameters then continue it.
-	query := a.buildQuery(tool, params)
+	query, err := a.buildQuery(tool, params)
+	if err != nil {
+		return "", err
+	}
 	if query != "" {
 		sep := "?"
 		if strings.Contains(urlStr, "?") {
@@ -1640,8 +1644,33 @@ func escapeGreedyPathValue(value string, whole bool) string {
 	return strings.Join(segments, "/")
 }
 
-func (a *RESTAdapter) buildQuery(tool *dadl.ToolDef, params map[string]any) string {
-	var parts []string
+// buildQuery renders the `in: query` parameters of a call as an encoded
+// query string, ordered by parameter name. A scalar value is one pair. An
+// array of a parameter declared array is one pair per element under the
+// declared name, in the order the caller gave: ids [1, 2] goes out as
+// ids=1&ids=2, and a name declared with brackets keeps them ("tags[]" as
+// tags%5B%5D=a&tags%5B%5D=b, the form PHP and Rails read as a list). A nil
+// element is skipped, and an empty array sends nothing. The signer of
+// auth type sigv4 then sends the query in its canonical form, sorted by
+// name and value, so there the elements go out sorted.
+//
+// dadl.ValidateParams refuses what has no form in a query before the gate:
+// an array for a parameter of another type, a byte slice or an element
+// that is not a string, finite number, boolean or null, more than
+// dadl.MaxQueryArrayElements elements, and a required array without an
+// element that is not nil. The
+// parser refuses a declared default of that kind when the DADL is loaded.
+// All four are checked here again, with the same element rule
+// (dadl.QueryListProblem), for a value that passed neither check, such as
+// the default of a spec that was not parsed; the call then fails instead
+// of sending Go's rendering of the value, or a request without a required
+// filter.
+func (a *RESTAdapter) buildQuery(tool *dadl.ToolDef, params map[string]any) (string, error) {
+	type queryParam struct {
+		prefix string // the escaped name with "=", the sort key
+		values []string
+	}
+	var entries []queryParam
 	for name, def := range tool.Params {
 		if def.In != paramInQuery {
 			continue
@@ -1654,10 +1683,56 @@ func (a *RESTAdapter) buildQuery(tool *dadl.ToolDef, params map[string]any) stri
 				continue
 			}
 		}
-		parts = append(parts, url.QueryEscape(name)+"="+url.QueryEscape(formatScalarParam(val)))
+		values, err := queryParamValues(name, def.Type, val)
+		if err != nil {
+			return "", err
+		}
+		if def.Required && len(values) == 0 {
+			return "", fmt.Errorf("required query parameter %q: the array holds no element other than null, so the request would go out without it", name)
+		}
+		entries = append(entries, queryParam{prefix: url.QueryEscape(name) + "=", values: values})
 	}
-	sort.Strings(parts)
-	return strings.Join(parts, "&")
+	// Names are unique, so ordering by "name=" orders scalar pairs exactly
+	// as sorting the whole "name=value" strings did, and the elements of an
+	// array keep their order.
+	sort.Slice(entries, func(i, j int) bool { return entries[i].prefix < entries[j].prefix })
+	var parts []string
+	for _, e := range entries {
+		for _, v := range e.values {
+			parts = append(parts, e.prefix+url.QueryEscape(v))
+		}
+	}
+	return strings.Join(parts, "&"), nil
+}
+
+// queryParamValues returns the texts a query parameter's value is sent as:
+// one for a scalar, one per element that is not nil for an array of a
+// parameter of type declaredType "array".
+func queryParamValues(name, declaredType string, val any) ([]string, error) {
+	if !isListValue(val) {
+		return []string{formatScalarParam(val)}, nil
+	}
+	if !strings.EqualFold(declaredType, schemaTypeArray) {
+		return nil, fmt.Errorf("query parameter %q is declared %s, but its value is an array; only a parameter declared array goes out as one pair per element", name, declaredType)
+	}
+	if problem := dadl.QueryListProblem(val); problem != "" {
+		return nil, fmt.Errorf("query parameter %q: %s", name, problem)
+	}
+	list := reflect.ValueOf(val)
+	values := make([]string, 0, list.Len())
+	for i := range list.Len() {
+		if elem := list.Index(i).Interface(); elem != nil {
+			values = append(values, formatScalarParam(elem))
+		}
+	}
+	return values, nil
+}
+
+// isListValue reports whether val is a slice or array, the Go forms of a
+// JSON array.
+func isListValue(val any) bool {
+	k := reflect.ValueOf(val).Kind()
+	return k == reflect.Slice || k == reflect.Array
 }
 
 // buildBody collects all `in: body` parameters into a map for JSON marshaling.
@@ -2421,13 +2496,18 @@ func (c *byteCounter) Read(p []byte) (int, error) {
 func (a *RESTAdapter) paginateResults(ctx context.Context, tool *dadl.ToolDef, params map[string]any, firstResp *http.Response, firstBody []byte, config *dadl.PaginationConfig) ([]byte, error) {
 	paginator := dadl.NewPaginator(*config)
 
-	// Build current query params
+	// The paginator reads and advances the scalar query params (page,
+	// offset, limit, cursor), and its result replaces the call's values on
+	// the next page. An array or nil value stays out of it, so every page
+	// takes that value from params as the first page did: as text an array
+	// would go out as one wrong value, and nil as "<nil>".
 	currentParams := make(map[string]string)
 	for name, def := range tool.Params {
-		if def.In == paramInQuery {
-			if val, ok := params[name]; ok {
-				currentParams[name] = formatScalarParam(val)
-			}
+		if def.In != paramInQuery {
+			continue
+		}
+		if val, ok := params[name]; ok && val != nil && !isListValue(val) {
+			currentParams[name] = formatScalarParam(val)
 		}
 	}
 

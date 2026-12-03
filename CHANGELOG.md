@@ -274,6 +274,13 @@ for the full narrative and details.
   read-only, as ChatGPT does, no longer asks before the read-only ones,
   also not before one that sends its input outside, such as a web search;
   leave such a tool out of `expose_tools` where the user should be asked.
+  `TOOLMESH_ACCESS_ANNOTATIONS` gives an access class other hints for the
+  whole instance, as `<class>=<hints>` entries: `write=dangerous` makes the
+  `write` tools destructive, `write=additive` tells a client that they
+  only add, `billing=write` gives a class of a DADL's own hints, and
+  `read=none` takes the hints away. A class other than `read` that gets
+  `read` is listed in the startup summary of the security posture. An
+  invalid entry stops the start.
   The hints an MCP
   server backend declares for its own tools are passed on only for an
   entry with `trust_annotations: true` in `backends.yaml`, since a tool

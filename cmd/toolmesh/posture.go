@@ -91,6 +91,12 @@ func logSecurityPosture(cfg *config.Config, authConfigured, authzOpen bool, refu
 			remediation: "set TOOLMESH_CIMD_HOSTS to the hosts of your clients' documents (the log line 'client metadata document fetched' names them), or unset TOOLMESH_CIMD_ENABLED",
 		})
 	}
+	if lifted := cfg.AccessClassesMarkedReadOnly(); len(lifted) > 0 {
+		relaxed = append(relaxed, relaxedControl{
+			summary:     "tools under expose_tools of the access classes " + strings.Join(lifted, ", ") + " are marked read-only (TOOLMESH_ACCESS_ANNOTATIONS) — a client such as ChatGPT may call them without asking its user",
+			remediation: "give these classes other hints in TOOLMESH_ACCESS_ANNOTATIONS (write, additive, dangerous), or drop their entries, unless none of their tools changes anything",
+		})
+	}
 	if cfg.DebugTools {
 		relaxed = append(relaxed, relaxedControl{
 			summary:     "debug tools are exposed on the MCP surface (debug_echo, debug_generate)",

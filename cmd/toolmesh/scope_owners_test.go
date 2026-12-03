@@ -50,7 +50,7 @@ backends:
 		t.Fatal(err)
 	}
 	named := make(map[string]backend.ToolBackend)
-	_, refused := loadRESTBackendsInto(named, backendsPath, dir, nil, credentials.NewEmbeddedStore(), nil, nil, quietLogger(), nil, nil, nil, nil)
+	_, refused := loadRESTBackendsInto(named, readBackendsFile(t, backendsPath), dir, nil, credentials.NewEmbeddedStore(), nil, nil, quietLogger(), nil, nil, nil, nil)
 	if _, ok := named["my"]; ok || !slices.Contains(refused, "my") {
 		t.Errorf("entry my read the namespace of the MCP entry my-other; refused = %v", refused)
 	}
@@ -64,7 +64,7 @@ backends:
 	if err := os.WriteFile(filepath.Join(unitDir, "unit.yaml"), []byte(unitYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	names := credentialOwnerNames(backendsPath, unitsDir)
+	names := credentialOwnerNames(readBackendsFile(t, backendsPath), unitsDir)
 	for _, want := range []string{"my", "my-other", "my-unit", "my-sub"} {
 		if !slices.Contains(names, want) {
 			t.Errorf("owner names %v lack %q", names, want)

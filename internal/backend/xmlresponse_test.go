@@ -255,9 +255,9 @@ func TestRESTAdapter_XMLResponse_RedactFailsClosed(t *testing.T) {
 }
 
 // keysDADL returns a DADL whose tool list_keys reads the Key elements of an
-// XML listing through result_path and redacts them with the paths redact
+// XML listing through resultPath and redacts them with the paths redact
 // (a YAML flow sequence).
-func keysDADL(redact string) string {
+func keysDADL(resultPath, redact string) string {
 	return `
 spec: "https://dadl.ai/spec/dadl-spec-v0.2.md"
 requires:
@@ -272,7 +272,7 @@ backend:
       path: /keys
       response:
         format: xml
-        result_path: $.ListKeysResponse.Keys.Key
+        result_path: "` + resultPath + `"
         redact: ` + redact + `
 `
 }
@@ -291,27 +291,34 @@ func keysListing(n int) string {
 // A redact path that starts with a selector without a name, applied after
 // result_path, hides the secrets of a listing with one key as of one with
 // several, though the converter makes the only key an object and several
-// keys an array.
+// keys an array. A wildcard in result_path selects the Key elements whole,
+// also the only one, so that their members keep their names.
 func TestRESTAdapter_XMLResponse_RedactAfterResultPathAnyCount(t *testing.T) {
-	for _, redact := range []string{`["$[*].Secret"]`, `["$[0].Secret", "$[1].Secret"]`, `["$.*.Secret"]`, `["$.Secret"]`} {
-		for _, n := range []int{1, 2} {
-			t.Run(fmt.Sprintf("%s with %d keys", redact, n), func(t *testing.T) {
-				a := xmlTestAdapter(t, keysDADL(redact), http.StatusOK, keysListing(n))
-				result, err := a.Execute(context.Background(), "list_keys", nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				text := resultText(t, result)
-				if result.IsError {
-					t.Fatalf("error result: %s", text)
-				}
-				if strings.Contains(text, "EXAMPLE-secret") {
-					t.Errorf("a secret reached the caller: %s", text)
-				}
-				if strings.Count(text, "key-") != n || strings.Count(text, dadl.RedactedPlaceholder) != n {
-					t.Errorf("want %d Ids and %d placeholders: %s", n, n, text)
-				}
-			})
+	const keys = "$.ListKeysResponse.Keys.Key"
+	for _, resultPath := range []string{keys, keys + "[*]", keys + ".*"} {
+		for _, redact := range []string{`["$[*].Secret"]`, `["$[0].Secret", "$[1].Secret"]`, `["$.*.Secret"]`, `["$.Secret"]`} {
+			for _, n := range []int{1, 2} {
+				t.Run(fmt.Sprintf("%s then %s with %d keys", resultPath, redact, n), func(t *testing.T) {
+					a := xmlTestAdapter(t, keysDADL(resultPath, redact), http.StatusOK, keysListing(n))
+					result, err := a.Execute(context.Background(), "list_keys", nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					text := resultText(t, result)
+					if result.IsError {
+						t.Fatalf("error result: %s", text)
+					}
+					if strings.Contains(text, "EXAMPLE-secret") {
+						t.Errorf("a secret reached the caller: %s", text)
+					}
+					if strings.Count(text, "key-") != n || strings.Count(text, dadl.RedactedPlaceholder) != n {
+						t.Errorf("want %d Ids and %d placeholders: %s", n, n, text)
+					}
+					if resultPath != keys && !strings.HasPrefix(text, `[{"Id":`) {
+						t.Errorf("want a list of Key objects: %s", text)
+					}
+				})
+			}
 		}
 	}
 }
@@ -347,9 +354,10 @@ func TestRESTAdapter_XMLResponse_RedactWithAutoPagination(t *testing.T) {
 }
 
 // sigv4XMLDADL returns a DADL of an XML API signed with sigv4 and a session
-// token, with errorsBlock (YAML indented under defaults, or empty) as its
-// errors block.
-func sigv4XMLDADL(errorsBlock string) string {
+// token, with extra after the format of its defaults.response: YAML
+// indented under defaults (an errors block) or under defaults.response, or
+// empty.
+func sigv4XMLDADL(extra string) string {
 	return `
 spec: "https://dadl.ai/spec/dadl-spec-v0.2.md"
 requires:
@@ -368,12 +376,20 @@ backend:
   defaults:
     response:
       format: xml
-` + errorsBlock + `
+` + extra + `
   tools:
     list_buckets:
       method: GET
       path: /
 `
+}
+
+// sigv4XMLCreds returns the credential store of sigv4XMLDADL, with token
+// as the session token.
+func sigv4XMLCreds(token string) *testCredStore {
+	return &testCredStore{creds: map[string]string{
+		"objects_access_key": "AKIDEXAMPLE", "objects_secret_key": "example-secret-key", "objects_session_token": token,
+	}}
 }
 
 // A session token that an XML error answer quotes with character
@@ -394,9 +410,7 @@ func TestRESTAdapter_XMLResponse_EchoedTokenDecoded(t *testing.T) {
 			`</Message><Token-0>` + hidden + `</Token-0></Error>`))
 	}))
 	t.Cleanup(srv.Close)
-	creds := &testCredStore{creds: map[string]string{
-		"objects_access_key": "AKIDEXAMPLE", "objects_secret_key": "example-secret-key", "objects_session_token": token,
-	}}
+	creds := sigv4XMLCreds(token)
 	tests := []struct {
 		name, errors string
 		mapped       bool
@@ -433,6 +447,65 @@ func TestRESTAdapter_XMLResponse_EchoedTokenDecoded(t *testing.T) {
 					apiErr.Message != "The provided token is malformed: "+dadl.RedactedPlaceholder {
 					t.Errorf("error = %+v", apiErr)
 				}
+			}
+		})
+	}
+}
+
+// An answer with a 3xx status that the client does not follow reaches the
+// response pipeline of a tool without an errors block. When it quotes the
+// session token with character references, it has been replaced by its
+// converted form with the token redacted (see
+// dadl.RestAuth.RedactEchoedCredentialsXML). The pipeline cannot convert
+// that JSON form again: a tool with redact fails, and one without passes
+// it on. The token reaches the caller in neither case.
+func TestRESTAdapter_XMLResponse_EchoedTokenOnRedirectStatus(t *testing.T) {
+	const token = "EXAMPLE-session-token/of+the==trial54321" //nolint:gosec // test fixture, not a credential
+	hidden := strings.NewReplacer("+", "&#43;", "/", "&#x2F;").Replace(token)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(testHeaderContentType, "application/xml")
+		w.WriteHeader(http.StatusMultipleChoices)
+		_, _ = w.Write([]byte(`<ListAllMyBucketsResult><Owner><ID>owner-id</ID></Owner><Note>` + hidden +
+			`</Note></ListAllMyBucketsResult>`))
+	}))
+	t.Cleanup(srv.Close)
+	creds := sigv4XMLCreds(token)
+	tests := []struct {
+		name, extra string
+		wantError   bool
+	}{
+		{"with redact", `      redact: ["$.ListAllMyBucketsResult.Owner.ID"]`, true},
+		{"without redact", "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			spec, err := dadl.ParseBytes([]byte(fmt.Sprintf(sigv4XMLDADL(tt.extra), srv.URL)))
+			if err != nil {
+				t.Fatalf("ParseBytes: %v", err)
+			}
+			a, err := NewRESTAdapter(spec, creds, slog.Default(), testRESTOpts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := a.Execute(context.Background(), "list_buckets", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := resultText(t, result)
+			if strings.Contains(text, "trial54321") {
+				t.Fatalf("the token reached the caller: %s", text)
+			}
+			if result.IsError != tt.wantError {
+				t.Fatalf("error result = %v, want %v: %s", result.IsError, tt.wantError, text)
+			}
+			if tt.wantError {
+				if !strings.Contains(text, "refusing unredacted output") || strings.Contains(text, "owner-id") {
+					t.Errorf("want the refusal without the answer: %s", text)
+				}
+				return
+			}
+			if !strings.HasPrefix(text, `{"ListAllMyBucketsResult":`) || !strings.Contains(text, dadl.RedactedPlaceholder) {
+				t.Errorf("want the converted answer with the token replaced: %s", text)
 			}
 		})
 	}

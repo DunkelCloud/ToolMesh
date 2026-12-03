@@ -72,12 +72,23 @@ func RedactResult(body []byte, paths []string) ([]byte, error) {
 //
 // This holds wherever the selector stands: after a name, as in
 // $.R.Keys.Key[*].Secret or $.R.Keys.Key.*.Secret, and at the start of a
-// path that is applied after result_path or transform, as in $[*].Secret
-// or $[0].Secret. Likewise "#text" selects an element that is a plain
-// string: the converter keeps the text under "#text" only when the element
-// also has attributes or child elements. A path thus never fails to match
-// because of how often an element occurred, or whether it carried
-// attributes; it can only match more.
+// path that is applied after result_path, as in $[*].Secret or
+// $[0].Secret (ExtractXMLResult keeps the elements it selects whole, so
+// their members keep their names). Likewise "#text" selects an element
+// that is a plain string: the converter keeps the text under "#text" only
+// when the element also has attributes or child elements. And a name with
+// dots, which an XML name may have, is matched written as several name
+// steps: $.R.Secret.Key matches <Secret.Key> (see redactDottedMembers). A
+// path thus never fails to match because of how often an element
+// occurred, whether it carried attributes or how it is named; it can only
+// match more.
+//
+// A jq transform is not held to these rules: it sees the converted answer
+// as it is, and iterating an element that occurs once (.Key[], map(.))
+// yields the values of its members without their names, which no redact
+// path can then name. An element a transform iterates must be listed in
+// xml_arrays for a redact path after the transform to match its members
+// however often it occurs.
 func RedactXMLResult(body []byte, paths []string) ([]byte, error) {
 	return redactResult(body, paths, true)
 }
@@ -143,6 +154,9 @@ func redactValue(data any, segs []pathSegment, lists bool) any {
 		if !ok {
 			return data
 		}
+		if lists {
+			redactDottedMembers(m, segs)
+		}
 		val, exists := m[seg.field]
 		if !exists {
 			return data
@@ -155,6 +169,29 @@ func redactValue(data any, segs []pathSegment, lists bool) any {
 		return data
 	}
 	return redactSelected(current, seg, rest, lists)
+}
+
+// redactDottedMembers applies segs, whose first step is a name, to the
+// members of m whose names contain dots, as the names of XML elements and
+// attributes may. A path cannot write such a name as one step, since the
+// dot separates the steps; it writes it as several, $.R.Secret.Key for
+// <Secret.Key>. So each run of name steps at the start of segs is tried
+// joined with dots, up to the first step with a selector, whose selector
+// then applies to the member the joined name finds. The member Secret, if
+// any, is left to the caller; matching <Secret><Key> as well as
+// <Secret.Key> only redacts more.
+func redactDottedMembers(m map[string]any, segs []pathSegment) {
+	name := segs[0].field
+	for j := 1; j < len(segs); j++ {
+		if segs[j-1].index != nil || segs[j-1].wildcard || segs[j].field == "" {
+			return
+		}
+		name += "." + segs[j].field
+		if val, ok := m[name]; ok {
+			joined := pathSegment{field: name, index: segs[j].index, wildcard: segs[j].wildcard}
+			m[name] = redactSelected(val, joined, segs[j+1:], true)
+		}
+	}
 }
 
 // redactSelected applies a bracket selector (wildcard or index) of seg to

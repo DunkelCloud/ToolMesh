@@ -186,10 +186,14 @@ for the full narrative and details.
   names the elements that are always arrays, such as S3 `Contents` or IAM
   `member`. A redact path matches however often an element occurs, also
   with `[*]`, `[0]` or `.*` after a name or at the start of a path that
-  follows `result_path`, so an STS `GetSessionToken` or `AssumeRole` tool
-  with `redact` on `SecretAccessKey` and `SessionToken` returns neither,
-  and an answer that cannot be converted fails such a tool, with an error
-  that quotes nothing of it, instead of passing the XML on. With
+  follows `result_path`, and matches a name with a dot written with that
+  dot, so an STS `GetSessionToken` or `AssumeRole` tool with `redact` on
+  `SecretAccessKey` and `SessionToken` returns neither, and an answer that
+  cannot be converted fails such a tool, with an error that quotes nothing
+  of it, instead of passing the XML on. `result_path` reaches elements by
+  the same rules, its `[*]` and `.*` selecting whole elements, also one
+  that occurs once; a `transform` sees the answer as converted, so on a
+  tool with `redact` the elements it iterates belong in `xml_arrays`. With
   `auth.type: sigv4` the session token is also searched for in the
   converted error answer, where character references are decoded.
   Document type declarations are refused, so no entity is expanded;

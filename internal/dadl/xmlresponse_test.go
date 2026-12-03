@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -50,6 +51,18 @@ const (
 	testRedactAll         = "$[*]"
 	testGroupPath         = "$.R.Group"
 	testKeyPath           = "$.R.Group.Key"
+	testRedactAnySecret   = "$[*].Secret"
+	testRedactDottedPath  = "$.R.Secret.Key"
+	testDottedMember      = `{"R": {"Secret.Key": "s", "Other": "x"}}`
+	testPlainText         = `{"R": {"Secret": "s"}}`
+	testRedactSecret      = "$.Secret"
+	testRedactStarSecret  = "$.*.Secret"
+	testKeyAllPath        = "$.R.Group.Key[*]"
+	testOneKey            = `{"R": {"Keys": {"Key": {"Id": "a", "Secret": "s1"}}}}`
+	testTwoKeys           = `{"R": {"Keys": {"Key": [{"Id": "a", "Secret": "s1"}, {"Id": "b", "Secret": "s2"}]}}}`
+	testKeyListPath       = "$.R.Keys.Key"
+	testKeyListAll        = "$.R.Keys.Key[*]"
+	testOneKeyObject      = `{"Id": "a", "Secret": "s1"}`
 )
 
 // Example answers after the AWS API references, with example values only.
@@ -775,11 +788,26 @@ func TestRedactXMLResult(t *testing.T) {
 		{"[*] on a parent that repeats", twoWrappers, "$.R.Users[*].Password", wrappersDone},
 		{".* alone on an element that occurs once", oneMember, "$.R.Users.member.*", `{"R": {"Users": {"member": ` + redacted + `}}}`},
 		// #text, whether the element carries attributes or not.
-		{"#text of an element without attributes", `{"R": {"Secret": "s"}}`, testRedactTextPath, `{"R": {"Secret": ` + redacted + `}}`},
+		{"#text of an element without attributes", testPlainText, testRedactTextPath, `{"R": {"Secret": ` + redacted + `}}`},
 		{"#text of an element with attributes", `{"R": {"Secret": {"@enc": "b64", "#text": "s"}}}`, testRedactTextPath,
 			`{"R": {"Secret": {"@enc": "b64", "#text": ` + redacted + `}}}`},
 		{"#text of an element that repeats", `{"R": {"Secret": ["s", {"@enc": "b64", "#text": "t"}]}}`, testRedactTextPath,
 			`{"R": {"Secret": [` + redacted + `, {"@enc": "b64", "#text": ` + redacted + `}]}}`},
+		// Names with dots, written as several name steps.
+		{"a name with a dot", testDottedMember, testRedactDottedPath, `{"R": {"Secret.Key": ` + redacted + `, "Other": "x"}}`},
+		{"a name with a dot and the nested elements it also reads as",
+			`{"R": {"Secret": {"Key": "s"}, "Secret.Key": "t"}}`, testRedactDottedPath,
+			`{"R": {"Secret": {"Key": ` + redacted + `}, "Secret.Key": ` + redacted + `}}`},
+		{"a name with two dots and a wildcard", `{"R": {"Secret.Key.V2": ["s", "t"]}}`, "$.R.Secret.Key.V2[*]",
+			`{"R": {"Secret.Key.V2": [` + redacted + `, ` + redacted + `]}}`},
+		{"a name with a dot before an index", `{"R": {"a.b": [{"c": "s"}, {"c": "t"}]}}`, "$.R.a.b[0].c",
+			`{"R": {"a.b": [{"c": ` + redacted + `}, {"c": "t"}]}}`},
+		{"a name with a dot in an element that repeats", `{"R": {"Item": [{"Secret.Key": "s"}, {"Secret.Key": "t"}]}}`,
+			"$.R.Item.Secret.Key", `{"R": {"Item": [{"Secret.Key": ` + redacted + `}, {"Secret.Key": ` + redacted + `}]}}`},
+		{"an attribute name with a dot", `{"R": {"@enc.alg": "s", "#text": "v"}}`, "$.R.@enc.alg",
+			`{"R": {"@enc.alg": ` + redacted + `, "#text": "v"}}`},
+		{"a dot only within the steps after a wildcard", `{"R": {"Item": {"Secret.Key": "s"}}}`, "$.R.*.Secret.Key",
+			`{"R": {"Item": {"Secret.Key": ` + redacted + `}}}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -792,13 +820,15 @@ func TestRedactXMLResult(t *testing.T) {
 	}
 
 	// RedactResult keeps the JSON reading: a name does not reach into an
-	// array, and a selector without a name does not make a list of one.
+	// array, a selector without a name does not make a list of one, and a
+	// dot always separates two steps.
 	for _, c := range []struct{ body, path string }{
 		{twoMembers, testRedactMemberField},
 		{oneSelected, testRedactAnyPassword},
 		{oneSelected, "$[0].Password"},
 		{oneMember, testRedactMemberStar},
-		{`{"R": {"Secret": "s"}}`, testRedactTextPath},
+		{testPlainText, testRedactTextPath},
+		{testDottedMember, testRedactDottedPath},
 	} {
 		got, err := RedactResult([]byte(c.body), []string{c.path})
 		if err != nil {
@@ -812,14 +842,21 @@ func TestRedactXMLResult(t *testing.T) {
 // element on the way to a secret occurs one to three times, with and
 // without xml_arrays and attributes, and checks for each documented form
 // of a redact path that no secret is left: a path matches however often an
-// element occurs. The paths after result_path run on what ExtractResult
-// leaves, in the order of the response pipeline.
+// element occurs. The paths after result_path run on what ExtractXMLResult
+// leaves, in the order of the response pipeline; every result_path reaches
+// something in every document. A transform runs between them where it
+// iterates only elements listed in xml_arrays, as documented.
 func TestRedactXMLResult_SameForEveryCount(t *testing.T) {
 	const marker = "SECRET-"
 	type pathSet struct {
 		resultPath string
 		paths      []string
 		keepsIDs   bool // the Id elements are not selected and must stay
+	}
+	type transformSet struct {
+		resultPath, transform string
+		needs                 []string // the elements it iterates, which xml_arrays must list
+		paths                 []string
 	}
 	sets := []pathSet{
 		{"", []string{"$.R.Group.Key.Secret"}, true},
@@ -838,17 +875,49 @@ func TestRedactXMLResult_SameForEveryCount(t *testing.T) {
 		{testGroupPath, []string{"$.Key.Secret"}, true},
 		{testGroupPath, []string{"$[*].Key.Secret"}, true},
 		{testGroupPath, []string{"$[0].Key.Secret", "$[1].Key.Secret", "$[2].Key.Secret"}, true},
-		{testGroupPath, []string{"$.*.Secret"}, true},
+		{testGroupPath, []string{testRedactStarSecret}, true},
 		{testGroupPath, []string{"$[*].Key[*].Secret"}, true},
 		{testGroupPath, []string{"$[*].*"}, false},
-		{testKeyPath, []string{"$.Secret"}, true},
+		{testKeyPath, []string{testRedactSecret}, true},
 		{testKeyPath, []string{"$[*].Secret"}, true},
 		{testKeyPath, []string{"$[0].Secret", "$[1].Secret", "$[2].Secret"}, true},
-		{testKeyPath, []string{"$.*.Secret"}, true},
+		{testKeyPath, []string{testRedactStarSecret}, true},
 		{testKeyPath, []string{"$[*].Secret.#text"}, true},
 		{testKeyPath, []string{testRedactAll}, false},
+		// Wildcards and indexes in result_path select whole elements.
+		{testKeyAllPath, []string{testRedactAnySecret}, true},
+		{"$.R.Group.Key.*", []string{testRedactAnySecret}, true},
+		{testKeyAllPath, []string{testRedactSecret}, true},
+		{"$.R.Group[*].Key[*]", []string{testRedactStarSecret}, true},
+		{"$.R.Group[*]", []string{"$[*].Key.Secret"}, true},
+		{"$.R.Group.*", []string{"$.Key[*].Secret"}, true},
+		{"$.R.Group[0].Key", []string{testRedactAnySecret}, true},
+		{"$.R.Group.Key[-1]", []string{testRedactSecret}, true},
+		{"$.R.Group.Key.Secret", []string{testRedactAll}, true},
+		{"$.R.Group.Key.Secret[*]", []string{"$[0]", "$[-1]", testRedactAll}, true},
 	}
-	arrayChoices := [][]string{nil, {"Key"}, {"Group", "Key", "Secret"}}
+	iterated := []string{"Group", "Key"}
+	transformSets := []transformSet{
+		{"", "[.R.Group[].Key[]]", iterated, []string{testRedactAnySecret}},
+		{"", ".R.Group | map(.Key[])", iterated, []string{testRedactSecret}},
+		{"", ".R.Group[].Key[]", iterated, []string{testRedactAnySecret}},
+		{testGroupPath, "map(.Key | map(.))", iterated, []string{testRedactAnySecret}},
+		{testKeyPath, ".", nil, []string{testRedactAnySecret}},
+	}
+	arrayChoices := [][]string{nil, {"Key"}, slices.Concat(iterated, []string{"Secret"})}
+	check := func(name string, body []byte, paths []string, keepsIDs bool) {
+		t.Helper()
+		got, err := RedactXMLResult(body, paths)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if strings.Contains(string(got), marker) {
+			t.Errorf("%s: a secret is left: %s", name, got)
+		}
+		if keepsIDs && strings.Count(string(got), "ID-") != strings.Count(string(body), "ID-") {
+			t.Errorf("%s: an Id was redacted too: %s", name, got)
+		}
+	}
 	for groups := 1; groups <= 3; groups++ {
 		for keys := 1; keys <= 3; keys++ {
 			for secrets := 1; secrets <= 2; secrets++ {
@@ -859,34 +928,115 @@ func TestRedactXMLResult_SameForEveryCount(t *testing.T) {
 						if err != nil {
 							t.Fatalf("convert: %v\n%s", err, doc)
 						}
+						docName := fmt.Sprintf("groups=%d keys=%d secrets=%d attributes=%v xml_arrays=%v", groups, keys, secrets, attr, arrays)
 						for _, set := range sets {
-							body := converted
-							if set.resultPath != "" {
-								body, err = ExtractResult(converted, set.resultPath)
-								if err != nil {
-									// The pipeline fails here, and a tool with
-									// redact fails closed: nothing to check.
-									continue
-								}
-							}
-							got, err := RedactXMLResult(body, set.paths)
+							name := fmt.Sprintf("%s result_path=%q redact=%v", docName, set.resultPath, set.paths)
+							body, err := ExtractXMLResult(converted, set.resultPath)
 							if err != nil {
-								t.Fatal(err)
+								t.Errorf("%s: %v", name, err)
+								continue
 							}
-							name := fmt.Sprintf("groups=%d keys=%d secrets=%d attributes=%v xml_arrays=%v result_path=%q redact=%v",
-								groups, keys, secrets, attr, arrays, set.resultPath, set.paths)
-							if strings.Contains(string(got), marker) {
-								t.Errorf("%s: a secret is left: %s", name, got)
+							check(name, body, set.paths, set.keepsIDs)
+						}
+						for _, set := range transformSets {
+							if !containsAll(arrays, set.needs) {
+								continue
 							}
-							if set.keepsIDs && strings.Count(string(got), "ID-") != groups*keys {
-								t.Errorf("%s: an Id was redacted too: %s", name, got)
+							name := fmt.Sprintf("%s result_path=%q transform=%q redact=%v", docName, set.resultPath, set.transform, set.paths)
+							body, err := ExtractXMLResult(converted, set.resultPath)
+							if err == nil {
+								body, err = ApplyTransform(body, set.transform)
 							}
+							if err != nil {
+								t.Errorf("%s: %v", name, err)
+								continue
+							}
+							check(name, body, set.paths, true)
 						}
 					}
 				}
 			}
 		}
 	}
+}
+
+// containsAll reports whether list has every name of names.
+func containsAll(list, names []string) bool {
+	for _, name := range names {
+		if !slices.Contains(list, name) {
+			return false
+		}
+	}
+	return true
+}
+
+// ExtractXMLResult selects whole elements with a wildcard or index, maps a
+// name over an element that repeats, and otherwise extracts as
+// ExtractResult does.
+func TestExtractXMLResult(t *testing.T) {
+	const groups = `{"R": {"Group": [{"Key": {"Id": "a"}}, {"Key": [{"Id": "b"}, {"Id": "c"}]}]}}`
+	tests := []struct {
+		name, body, path, want string
+		wantErr                bool
+	}{
+		{"[*] on an element that occurs once", testOneKey, testKeyListAll, `[` + testOneKeyObject + `]`, false},
+		{"[*] on an element that repeats", testTwoKeys, testKeyListAll, `[{"Id": "a", "Secret": "s1"}, {"Id": "b", "Secret": "s2"}]`, false},
+		{".* on an element that occurs once", testOneKey, "$.R.Keys.Key.*", `[` + testOneKeyObject + `]`, false},
+		{".* on a plain string", `{"R": {"Name": "n"}}`, "$.R.Name.*", `["n"]`, false},
+		{"[0] on an element that occurs once", testOneKey, "$.R.Keys.Key[0]", testOneKeyObject, false},
+		{"[-1] on an element that repeats", testTwoKeys, "$.R.Keys.Key[-1]", `{"Id": "b", "Secret": "s2"}`, false},
+		{"[1] on an element that occurs once", testOneKey, "$.R.Keys.Key[1]", "", true},
+		{"a name past an element that occurs once", testOneKey, "$.R.Keys.Key.Id", `"a"`, false},
+		{"a name past an element that repeats", testTwoKeys, "$.R.Keys.Key.Id", `["a", "b"]`, false},
+		{"a name past a parent that repeats", groups, "$.R.Group.Key", `[{"Id": "a"}, [{"Id": "b"}, {"Id": "c"}]]`, false},
+		{"[*] past a parent that repeats", groups, testKeyAllPath, `[{"Id": "a"}, {"Id": "b"}, {"Id": "c"}]`, false},
+		{"#text of a plain string", testPlainText, "$.R.Secret.#text", `"s"`, false},
+		{"a path ending on an element that repeats", testTwoKeys, testKeyListPath, `[{"Id": "a", "Secret": "s1"}, {"Id": "b", "Secret": "s2"}]`, false},
+		{"a path without a wildcard that reaches nothing", testOneKey, "$.R.Keys.Lock", "", true},
+		{"a wildcard that reaches nothing", testOneKey, "$.R.Locks[*]", `[]`, false},
+		{"the whole answer", testOneKey, "$", testOneKey, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ExtractXMLResult([]byte(tt.body), tt.path)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("want an error, got %s", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertJSONEqual(t, got, tt.want)
+		})
+	}
+
+	var exprErr *ExpressionError
+	if _, err := ExtractXMLResult([]byte(testOneKey), "$.R..Key"); !errors.As(err, &exprErr) {
+		t.Errorf("a path that cannot be parsed: got %v, want an ExpressionError", err)
+	}
+	// ExtractResult keeps the JSON reading: a wildcard selects the members
+	// of an object.
+	got, err := ExtractResult([]byte(testOneKey), testKeyListAll)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertJSONEqual(t, got, `["a", "s1"]`)
+}
+
+// The probe of an element with a dot in its name: the redact path that
+// names it with its dot replaces it.
+func TestRedactXMLResult_DottedName(t *testing.T) {
+	converted, err := XMLToJSON([]byte(`<R><Secret.Key>TOPSECRET</Secret.Key><Other a.b="TOPSECRET">x</Other></R>`), XMLOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := RedactXMLResult(converted, []string{testRedactDottedPath, "$.R.Other.@a.b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertJSONEqual(t, got, `{"R": {"Secret.Key": "[REDACTED]", "Other": {"@a.b": "[REDACTED]", "#text": "x"}}}`)
 }
 
 // countDocument returns <R> with groups <Group> elements of keys <Key>

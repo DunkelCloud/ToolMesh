@@ -2551,18 +2551,22 @@ func (a *RESTAdapter) transformResponse(tool *dadl.ToolDef, body []byte) ([]byte
 	}
 
 	// An API that answers in XML: convert first, so that the rest of the
-	// pipeline, and redact after it, read JSON.
+	// pipeline, and redact after it, read JSON. result_path then reaches
+	// the same elements however often one occurs (see
+	// dadl.ExtractXMLResult).
+	extract := dadl.ExtractResult
 	if opts, isXML := a.xmlOptions(tool); isXML {
 		converted, err := dadl.XMLToJSON(body, opts)
 		if err != nil {
 			return body, fmt.Errorf("convert XML answer: %w", err)
 		}
 		body = converted
+		extract = dadl.ExtractXMLResult
 	}
 
 	// Extract via result_path
 	if respConfig.ResultPath != "" {
-		extracted, err := dadl.ExtractResult(body, respConfig.ResultPath)
+		extracted, err := extract(body, respConfig.ResultPath)
 		if err != nil {
 			return body, fmt.Errorf("extract result_path: %w", err)
 		}

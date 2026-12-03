@@ -319,6 +319,125 @@ func notWellFormed(err error) error {
 	return errors.New("the answer is not well-formed XML, or its XML declaration names a version other than 1.0 or an encoding other than UTF-8")
 }
 
+// ExtractXMLResult applies result_path to the converted answer of a tool
+// whose answers are XML (response.format: xml). It works as ExtractResult,
+// except that the path reaches the same elements whether an element occurs
+// once or several times, by the rules of RedactXMLResult, so that a redact
+// path after it does too:
+//
+//   - a name selector that meets an array applies to each of its items,
+//     and "#text" selects an element that is a plain string;
+//   - [0] and [-1] select a value that is not an array as a list of one;
+//   - [*] and .* select the occurrences of an element: the items of an
+//     array, or the value itself when it is not an array. Unlike in a
+//     redact path, they do not select the members of an object. Those
+//     would come out without their names: the members of an element that
+//     occurs once would be a list of bare values, where several elements
+//     are a list of objects, and no redact path after result_path could
+//     name the secret among them.
+//
+// The result is the value the path reaches when the path has no wildcard
+// and meets no array on the way; otherwise it is the list of the values it
+// reaches. A path without a wildcard that reaches nothing is an error, as
+// in ExtractResult; one with a wildcard gives an empty list.
+func ExtractXMLResult(body []byte, resultPath string) ([]byte, error) {
+	if resultPath == "" {
+		return body, nil
+	}
+	jp, err := NewJSONPath(resultPath)
+	if err != nil {
+		return nil, &ExpressionError{Field: FieldResultPath, Err: fmt.Errorf("parse %q: %w", resultPath, err)}
+	}
+	var data any
+	if err := jsonUnmarshal(body, &data); err != nil {
+		return nil, fmt.Errorf("parse json: %w", err)
+	}
+	values, many := selectXMLValues(data, jp.segments)
+	switch {
+	case jp.hasWildcard():
+		if values == nil {
+			values = []any{}
+		}
+		return jsonMarshal(values)
+	case len(values) == 0:
+		return nil, fmt.Errorf("extract result_path %q: the answer has no value at this path", resultPath)
+	case many:
+		return jsonMarshal(values)
+	default:
+		return jsonMarshal(values[0])
+	}
+}
+
+// selectXMLValues returns the values segs reach from data by the rules of
+// ExtractXMLResult, and whether a name selector met an array on the way.
+func selectXMLValues(data any, segs []pathSegment) (values []any, many bool) {
+	values = []any{data}
+	for _, seg := range segs {
+		named := values
+		if seg.field != "" {
+			named = nil
+			for _, v := range values {
+				items, isArray := v.([]any)
+				if !isArray {
+					named = appendXMLMember(named, v, seg.field)
+					continue
+				}
+				many = true
+				for _, item := range items {
+					named = appendXMLMember(named, item, seg.field)
+				}
+			}
+		}
+		var selected []any
+		for _, v := range named {
+			selected = appendXMLSelected(selected, v, seg)
+		}
+		values = selected
+	}
+	return values, many
+}
+
+// appendXMLMember appends to out the member name of v: of an object its
+// member, of a string, which is an element with nothing but text, the
+// string itself for "#text".
+func appendXMLMember(out []any, v any, name string) []any {
+	switch t := v.(type) {
+	case map[string]any:
+		if member, ok := t[name]; ok {
+			out = append(out, member)
+		}
+	case string:
+		if name == XMLTextKey {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// appendXMLSelected appends to out what the index or wildcard of seg
+// selects in v, or v itself when seg has neither; v stands for the
+// occurrences of an element (see ExtractXMLResult).
+func appendXMLSelected(out []any, v any, seg pathSegment) []any {
+	items, isArray := v.([]any)
+	switch {
+	case seg.wildcard && isArray:
+		return append(out, items...)
+	case seg.index != nil && isArray:
+		idx := *seg.index
+		if idx < 0 {
+			idx += len(items)
+		}
+		if idx < 0 || idx >= len(items) {
+			return out
+		}
+		return append(out, items[idx])
+	case seg.index != nil && *seg.index != 0 && *seg.index != -1:
+		return out
+	default:
+		return append(out, v)
+	}
+}
+
 // validXMLArrayName reports whether name can stand in response.xml_arrays:
 // the local name of an element, without a namespace prefix, white space or
 // a character that cannot occur in an XML name.

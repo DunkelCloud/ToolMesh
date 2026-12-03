@@ -66,7 +66,7 @@ func TestBuildQuery_ArrayValues(t *testing.T) {
 		args map[string]any
 		want string
 	}{
-		{"scalar unchanged", map[string]any{aqParamQ: "a b"}, "q=a+b"},
+		{"scalar unchanged", map[string]any{aqParamQ: "x y"}, "q=x+y"},
 		{"array under a plain name", map[string]any{aqParamIDs: []any{aqCodeA, aqCodeB}}, aqWantIDsAB},
 		{"array under a name with brackets", map[string]any{aqParamCodes: []any{aqCodeA, aqCodeB}}, aqWantCodesAB},
 		{"element order kept", map[string]any{aqParamIDs: []any{aqCodeB, aqCodeA}}, "ids=y2&ids=x1"},

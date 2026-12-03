@@ -293,7 +293,7 @@ func TestExecute_ArrayQueryParamSigV4(t *testing.T) {
 			Params: map[string]dadl.ParamDef{aqParamCodes: {Type: aqTypeArray, In: paramInQuery}},
 		}},
 	}}
-	creds := &testCredStore{creds: map[string]string{glAccessKey: "AKIDEXAMPLE", glSecretKey: aqSigV4Secret}}
+	creds := &testCredStore{creds: map[string]string{glAccessKey: "AKIDARRAYEXAMPLE", glSecretKey: aqSigV4Secret}}
 	a, err := NewRESTAdapter(spec, creds, slog.New(slog.NewTextHandler(io.Discard, nil)), testRESTOpts)
 	if err != nil {
 		t.Fatal(err)

@@ -483,6 +483,9 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 	rt.SetMaxCallStackSize(maxJSCallStackDepth)
 	composite.LockdownRuntime(rt)
 	composite.InstallTextCodecs(rt)
+	// What argument and return values are read with, taken before the
+	// script runs: the script can change the intrinsics.
+	sandbox := newScriptSandbox(rt)
 
 	// Set up console.log
 	consoleObj := rt.NewObject()
@@ -523,7 +526,7 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 
 			// Extract params from the JS call, as JSON values: the gate, the
 			// backend and the audit trail see the same arguments.
-			toolParams, err := scriptArgs(ctx, rt, call)
+			toolParams, err := scriptArgs(ctx, sandbox, call)
 			if err != nil {
 				panic(rt.NewGoError(argumentRefused(sn, err)))
 			}
@@ -672,7 +675,7 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 			if ctx.Err() != nil {
 				panic(rt.NewGoError(fmt.Errorf("execute_code: %w", ctx.Err())))
 			}
-			params, err := scriptArgs(ctx, rt, call)
+			params, err := scriptArgs(ctx, sandbox, call)
 			if err != nil {
 				panic(rt.NewGoError(argumentRefused(mn, err)))
 			}
@@ -743,11 +746,7 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 		outcome = failedOutcome(ctx)
 		var interrupt *goja.InterruptedError
 		if errors.As(err, &interrupt) {
-			if stop, ok := interrupt.Value().(*hintStop); ok {
-				return r.errorResult(results, console), errors.New(stop.text)
-			}
-			return r.errorResult(results, console),
-				fmt.Errorf("execute_code: interrupted: %s", interrupt.Value())
+			return r.errorResult(results, console), interruptedRun(interrupt)
 		}
 		return r.errorResult(results, console),
 			fmt.Errorf("execute_code: %w", err)
@@ -763,7 +762,7 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 	// The return value as JSON. One without a JSON form, such as NaN, ends
 	// the run with an error that names the path to it; the calls the
 	// script made are listed in full, since their projection is missing.
-	retVal, err := scriptReturn(ctx, rt, settled)
+	retVal, err := scriptReturn(ctx, sandbox, settled)
 	if err != nil {
 		outcome = failedOutcome(ctx)
 		return r.errorResult(results, console), err
@@ -858,7 +857,7 @@ func (r *CodeRunner) installDiscovery(ctx context.Context, rt *goja.Runtime, tmO
 					out[i][jsonKeyGrantRequired] = kits
 				}
 			}
-			return rt.ToValue(out)
+			return sandboxValue(rt, out)
 		})
 	}
 
@@ -893,7 +892,7 @@ func (r *CodeRunner) installDiscovery(ctx context.Context, rt *goja.Runtime, tmO
 			if len(kits) > 0 {
 				desc[jsonKeyGrantRequired] = kits
 			}
-			return rt.ToValue(desc)
+			return sandboxValue(rt, desc)
 		})
 	}
 }
@@ -919,6 +918,16 @@ func (v *toolView) namedTools(code string) []string {
 // refused for want of a hint proof: the text the caller gets.
 type hintStop struct {
 	text string
+}
+
+// interruptedRun is the error a run ends with when it was interrupted: the
+// text of a hint stop, or the reason the run was interrupted for, such as
+// the end of its time.
+func interruptedRun(interrupt *goja.InterruptedError) error {
+	if stop, ok := interrupt.Value().(*hintStop); ok {
+		return errors.New(stop.text)
+	}
+	return fmt.Errorf("execute_code: interrupted: %s", interrupt.Value())
 }
 
 // hintRefused reports whether a result is the refusal of a call that lacked
@@ -1175,7 +1184,8 @@ func contentBytes(tr *backend.ToolResult) int {
 // for use inside JavaScript. It finds the first text content block, attempts
 // to parse it as JSON, and returns the parsed value. If parsing fails, it
 // returns the raw string. This lets JS code access response fields directly
-// (e.g. result.id) instead of navigating the ToolMesh envelope.
+// (e.g. result.id) instead of navigating the ToolMesh envelope. Objects and
+// arrays reach the script as its own values (see sandboxValue).
 func extractJSValue(rt *goja.Runtime, result *backend.ToolResult) goja.Value {
 	if result == nil || len(result.Content) == 0 {
 		return goja.Undefined()
@@ -1198,13 +1208,18 @@ func extractJSValue(rt *goja.Runtime, result *backend.ToolResult) goja.Value {
 		// Try to parse as JSON — most API responses are JSON
 		var parsed any
 		if err := json.Unmarshal([]byte(text), &parsed); err == nil {
-			return rt.ToValue(parsed)
+			return sandboxValue(rt, parsed)
 		}
 
 		// Not JSON — return the raw string
 		return rt.ToValue(text)
 	}
 
-	// No text content found — return the raw result
-	return rt.ToValue(result)
+	// No text content found — return the raw result, under the names of its
+	// fields
+	return sandboxValue(rt, map[string]any{
+		"Content":  result.Content,
+		"IsError":  result.IsError,
+		"Metadata": result.Metadata,
+	})
 }

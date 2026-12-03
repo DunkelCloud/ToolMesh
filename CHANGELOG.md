@@ -430,8 +430,18 @@ for the full narrative and details.
   as the text its `toJSON` gives. A script's return value without a JSON
   form ends the run with an error that names the path to the value, and the
   calls the script made are still listed; until now the whole response was
-  the error `marshal results: json: unsupported value: NaN`. See
-  [Code Mode](docs/architecture.md#1-code-mode).
+  the error `marshal results: json: unsupported value: NaN`. A getter of the
+  return value that still runs when the run's time is up ends the run like
+  any timeout, with the calls listed; until now the request ended with an
+  internal error. See [Code Mode](docs/architecture.md#1-code-mode).
+- In `execute_code`, a tool's result and what `toolmesh.discover()` and
+  `toolmesh.describe()` return reach the script as its own objects and
+  arrays, the members of an object in the order of their names. Until now
+  they were Go maps and slices: a value the script stored into one was
+  converted on the spot, which did not end for a `Map` or `Set` that
+  contains itself, and the members came in no fixed order. `TextDecoder`
+  no longer converts the argument of `decode` before it knows that it is an
+  `ArrayBuffer` or a view onto one, for the same reason.
 - The type coercion of a tool with a TypeScript definition refuses a text
   that reads as `NaN` or an infinite number, such as `"NaN"` or
   `"Infinity"`, for a number parameter, in `execute_code` and in a direct

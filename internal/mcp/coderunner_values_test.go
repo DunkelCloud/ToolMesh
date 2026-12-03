@@ -27,6 +27,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/DunkelCloud/ToolMesh/internal/audit"
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
@@ -308,6 +309,88 @@ func TestCodeMode_ReturnValueWithoutJSONForm(t *testing.T) {
 	}
 }
 
+// TestCodeMode_ReturnValueGetterStops pins that a getter of the return
+// value that still runs when the run is interrupted, or that calls too
+// deeply, ends the run as such a run ends anywhere in the script, with the
+// calls the script made listed. Before, goja handed the interrupt over as a
+// panic, which left ExecuteWithOptions.
+func TestCodeMode_ReturnValueGetterStops(t *testing.T) {
+	t.Run("end of the run's time", func(t *testing.T) {
+		f := newAVFixture(t, false)
+		f.runner.timeout = 300 * time.Millisecond
+		res, err := f.runner.Execute(f.ctx, `await toolmesh.valuesvc_lookup({term: "before-timeout"}); return {get endless() { for (;;) {} }};`)
+		if err == nil || !strings.Contains(err.Error(), "execute_code: interrupted: ") || !strings.Contains(err.Error(), "deadline exceeded") {
+			t.Fatalf("error = %v, want the run interrupted at its deadline", err)
+		}
+		if res == nil || !strings.Contains(ecResultText(t, res), `"tool":"`+avLookup+`"`) {
+			t.Errorf("result = %v, want the call the script made listed", res)
+		}
+	})
+
+	t.Run("call stack too deep", func(t *testing.T) {
+		f := newAVFixture(t, false)
+		_, err := f.runner.Execute(f.ctx, `const down = (n) => down(n + 1) + 1; return {get deep() { return down(0); }};`)
+		if err == nil || !strings.Contains(err.Error(), "execute_code: return value: ") {
+			t.Fatalf("error = %v, want the return value named", err)
+		}
+	})
+
+	t.Run("hint stop", func(t *testing.T) {
+		runner, b := newProofRunner(t, time.Date(2026, 3, 14, 10, 0, 0, 0, time.UTC))
+		res, err := runner.Execute(ctxForUser("alice"), `await toolmesh.test_bar({});
+return {get late() { toolmesh["test_" + "foo"]({title: "From a getter"}); return 1; }};`)
+		if err == nil || !strings.Contains(err.Error(), "The script stopped at this call. The 1 call(s) before it were executed") {
+			t.Fatalf("error = %v, want the hint stop after one call", err)
+		}
+		if got := calledTools(b); len(got) != 1 || got[0] != testToolBar {
+			t.Errorf("backend calls = %v, want only the call before the getter", got)
+		}
+		if res == nil {
+			t.Error("no partial result, want the call before the getter listed")
+		}
+	})
+}
+
+// TestCodeMode_ResultsAreScriptValues pins that what a tool,
+// toolmesh.describe and toolmesh.discover return reaches the script as its
+// own objects and arrays: a value it stores into them stays what it is,
+// also a Map that contains itself. Before, they were Go maps and slices,
+// and goja exported a value stored into one, an export that did not end
+// for such a Map. TextDecoder.decode exported its argument the same way.
+func TestCodeMode_ResultsAreScriptValues(t *testing.T) {
+	f := newAVFixture(t, false)
+	res, err := f.runner.Execute(f.ctx, `const r = await toolmesh.valuesvc_lookup({term: "stores"});
+const loop = new Map(); loop.set("me", loop);
+r.loop = loop;
+const d = toolmesh.describe("valuesvc_lookup"); d.loop = loop;
+const found = toolmesh.discover("lookup"); found.push(loop);
+let decoded = "";
+try { new TextDecoder().decode(loop); } catch (e) { decoded = "refused"; }
+return {stored: r.stored, kept: r.loop === loop && d.loop === loop, list: Array.isArray(found), decoded};`)
+	if err != nil {
+		t.Fatalf("execute_code: %v", err)
+	}
+	if got := ecResultText(t, res); !strings.Contains(got, `"return":{"decoded":"refused","kept":true,"list":true,"stored":true}`) {
+		t.Errorf("result = %s, want the stored values kept", got)
+	}
+}
+
+// TestPathText_CutShort pins that the path an error names stays short,
+// however long the keys on it.
+func TestPathText_CutShort(t *testing.T) {
+	steps := make([]pathStep, 0, 200)
+	for range 200 {
+		steps = append(steps, keyStep("nested"))
+	}
+	got := pathText(steps)
+	if n := utf8.RuneCountInString(got); n != maxPathText+1 || !strings.HasSuffix(got, "…") {
+		t.Errorf("path of 200 members has %d characters (%q), want %d and an ellipsis", n, got, maxPathText+1)
+	}
+	if got := pathText([]pathStep{indexStep(2), keyStep("short")}); got != "[2].short" {
+		t.Errorf("short path = %q", got)
+	}
+}
+
 // TestCodeMode_ArgumentValues pins how values of a script reach a tool, for
 // backend tools and built-in tools alike: as JSON values, or refused with
 // the path to the value.
@@ -350,6 +433,12 @@ func TestCodeMode_ArgumentValues(t *testing.T) {
 		{name: "Set that contains itself", prelude: "const s = new Set(); s.add(s);", args: "{s}", refused: `argument "s[0]" contains itself`},
 		{name: "Map in a Map that holds it", prelude: `const outer = new Map(); outer.set("in", new Map([["out", outer]]));`, args: "{outer}", refused: `argument "outer[0][1][0][1]" contains itself`},
 		{name: "Symbol", args: `{s: Symbol("tag")}`, refused: `argument "s" is a Symbol`},
+		{name: "Symbol object", args: `{sym: Object(Symbol("tag"))}`, refused: `argument "sym" is a Symbol`},
+		{name: "member key with a lone surrogate", args: `{filter: {"\uD800": 1}}`, refused: `argument "filter" has a member key with a lone surrogate`},
+		{name: "member keys that read alike", args: `{"\uD800": 1, "\uD801": 2}`, refused: "argument has a member key with a lone surrogate, which is not valid text"},
+		{name: "long member key", prelude: `const long = "k".repeat(5000000);`, args: "{[long]: NaN}", refused: `argument "['` + strings.Repeat("k", maxPathKey) + `…']" is NaN`},
+		{name: "Map with an endless iterator of its own", prelude: "const own = new Map([[\"k\", 1]]); own[Symbol.iterator] = function* () { for (;;) yield 0; };", args: "{own}", want: `{"own":[["k",1]]}`},
+		{name: "Map after Map.prototype changed", prelude: `Map.prototype.forEach = function () {}; Map.prototype[Symbol.iterator] = function* () { yield ["forged", 0]; };`, args: `{changed: new Map([["k", 2]])}`, want: `{"changed":[["k",2]]}`},
 		{name: "nested too deeply", prelude: "let deep = [1]; for (let i = 0; i < 1500; i++) deep = [deep];", args: "{deep}", refused: `argument "deep" is nested more than 1000 levels deep`},
 		{name: "parts shared many times over", prelude: "let dag = [1]; for (let i = 0; i < 30; i++) dag = [dag, dag];", args: "{dag}", refused: "argument is too large: more than 1000000 values"},
 		{name: "array of length 2**32-1", prelude: "const sparse = []; sparse.length = 2 ** 32 - 1;", args: "{sparse}", refused: "argument is too large"},

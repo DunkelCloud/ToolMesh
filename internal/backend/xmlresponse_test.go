@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -622,9 +623,11 @@ func TestRESTAdapter_XMLResponse_EchoedTokenErrorRedacted(t *testing.T) {
 // A streamed binary or file_url tool reads its error answers as XML like a
 // buffered one, so a session token they quote in a form only the
 // conversion decodes is redacted on either path. An XML error answer longer
-// than the streamed path reads cannot be converted, and a token hidden in
-// it could not be found: its quote is left out. Without a session token
-// nothing is searched for, and such an answer is quoted as before.
+// than the streamed path reads, or one whose read breaks off, is not read
+// whole and cannot be converted, and a token hidden in it could not be
+// found: its quote is left out. Without a session token nothing is searched
+// for, and such an answer is quoted as before. The buffered path fails a
+// call whose read breaks off and quotes nothing.
 func TestRESTAdapter_XMLResponse_EchoedTokenStreamedError(t *testing.T) {
 	const token = "EXAMPLE-session-token/of+the==trial13579" //nolint:gosec // test fixture, not a credential
 	hidden := strings.NewReplacer("+", "&#43;", "/", "&#x2F;").Replace(token)
@@ -633,6 +636,10 @@ func TestRESTAdapter_XMLResponse_EchoedTokenStreamedError(t *testing.T) {
 	// Longer than the 64 KiB a streamed call reads of an error answer.
 	long := `<Error><Code>InvalidToken</Code><Message>The provided token is malformed.</Message><Token-0>` +
 		hidden + `</Token-0><Padding>` + strings.Repeat("x", 80<<10) + `</Padding></Error>`
+	// The answer up to the hidden token, of which the server announces more
+	// than it sends before it closes the connection.
+	broken := `<Error><Code>InvalidToken</Code><Message>The provided token is malformed.</Message><Token-0>` +
+		hidden + `</Token-0>`
 	const doc = `
 spec: "https://dadl.ai/spec/dadl-spec-v0.2.md"
 requires:
@@ -674,10 +681,16 @@ backend:
 		for _, streaming := range []bool{false, true} {
 			for _, tc := range []struct {
 				name, body, token string
+				// aborted makes the server announce more than body and
+				// close the connection after it; withheld is whether the
+				// streamed path leaves the answer out.
+				aborted, withheld bool
 			}{
-				{"short answer", short, token},
-				{"answer longer than the read limit", long, token},
-				{"long answer without a session token", long, ""},
+				{"short answer", short, token, false, false},
+				{"answer longer than the read limit", long, token, false, true},
+				{"long answer without a session token", long, "", false, false},
+				{"answer whose read breaks off", broken, token, true, true},
+				{"broken off answer without a session token", broken, "", true, false},
 			} {
 				t.Run(fmt.Sprintf("%s/streaming=%t/%s", tool.name, streaming, tc.name), func(t *testing.T) {
 					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -686,6 +699,9 @@ backend:
 							return
 						}
 						w.Header().Set(testHeaderContentType, "application/xml")
+						if tc.aborted {
+							w.Header().Set("Content-Length", strconv.Itoa(len(tc.body)+512))
+						}
 						w.WriteHeader(http.StatusBadRequest)
 						_, _ = w.Write([]byte(tc.body))
 					}))
@@ -701,7 +717,13 @@ backend:
 					a.SetFileBroker(&FileBrokerClient{BaseURL: srv.URL, HTTPClient: srv.Client()})
 					result, err := a.Execute(context.Background(), "get_object", nil)
 					if err != nil {
-						t.Fatal(err)
+						if !tc.aborted || streaming {
+							t.Fatal(err)
+						}
+						if strings.Contains(err.Error(), "trial13579") {
+							t.Fatalf("the session token reached the caller: %v", err)
+						}
+						return
 					}
 					text := resultText(t, result)
 					if !result.IsError {
@@ -710,6 +732,9 @@ backend:
 					decoded := strings.NewReplacer("&#43;", "+", "&#x2F;", "/").Replace(text)
 					if tc.token != "" && (strings.Contains(text, "trial13579") || strings.Contains(decoded, token)) {
 						t.Fatalf("the session token reached the caller: %.300s", text)
+					}
+					if withheld := strings.Contains(text, streamErrorBodyCut); withheld != (streaming && tc.withheld) {
+						t.Errorf("answer left out = %t, want %t: %.300s", withheld, streaming && tc.withheld, text)
 					}
 					if tc.token == "" && !strings.Contains(text, "InvalidToken") {
 						t.Errorf("without a session token the answer is quoted as before: %.300s", text)

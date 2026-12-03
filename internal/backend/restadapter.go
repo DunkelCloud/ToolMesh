@@ -2444,15 +2444,16 @@ func (a *RESTAdapter) doRequestRaw(ctx context.Context, tool *dadl.ToolDef, para
 
 // readStreamErrorBody reads at most limit bytes of resp, the error answer
 // to a streamed call of tool, and replaces the credentials of the request
-// it quotes, as doRequest does for a buffered call (see redactEchoed). An
-// answer read as XML that is longer than limit cannot be converted, so a
-// credential it quotes in a form only the conversion decodes cannot be
-// found in it; when one is searched for, streamErrorBodyCut takes the
-// place of such an answer.
+// it quotes, as doRequest does for a buffered call (see redactEchoed). When
+// the tool's error answers are read as XML, an answer longer than limit, or
+// one whose read breaks off, is not read whole and cannot be converted, so
+// a credential it quotes in a form only the conversion decodes cannot be
+// found in it; when one is searched for, streamErrorBodyCut takes the place
+// of such an answer.
 func (a *RESTAdapter) readStreamErrorBody(tool *dadl.ToolDef, resp *http.Response, limit int64) []byte {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	cut := int64(len(body)) > limit
-	if cut {
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	cut := readErr != nil || int64(len(body)) > limit
+	if int64(len(body)) > limit {
 		body = body[:limit]
 	}
 	body, err := a.redactEchoedXML(tool, resp, body)
@@ -2470,10 +2471,12 @@ const (
 	streamErrorReadLimit = 64 << 10
 )
 
-// streamErrorBodyCut stands for an error answer of a streamed call that is
-// read as XML, is longer than ToolMesh reads of it and was searched for a
-// credential (see readStreamErrorBody).
-const streamErrorBodyCut = "(body not shown: the XML error answer is too long to search for the credentials it may quote)"
+// streamErrorBodyCut stands for an error answer of a streamed call that was
+// not read whole, because it is longer than ToolMesh reads of it or its
+// read broke off, and that could not be converted when it was searched for
+// a credential (see readStreamErrorBody). That holds for any such answer of
+// a tool whose error answers are read as XML, whatever its format.
+const streamErrorBodyCut = "(body not shown: the error answer was not read whole, so it could not be searched for the credentials it may quote)"
 
 // byteCounter wraps an io.Reader and counts bytes read through it.
 type byteCounter struct {

@@ -41,7 +41,14 @@ import (
 //   - reads it again at an interval all the same, because not every change
 //     is announced: a server may not send the notification at all, the
 //     stream it would arrive on may be down, and a server of the stateless
-//     revision that restarts looks, call by call, like the one before.
+//     revision that restarts looks, call by call, like the one before;
+//   - asks the session of an HTTP backend of the older revision, before each
+//     reading, whether it still answers (ping), and connects the backend
+//     again when it does not. A session can stop answering without ending: a
+//     server that serves all of its sessions over one connection sends every
+//     answer to the session opened last, and none at all once any one of
+//     them has ended. A reload of backends.yaml, which opens a session before
+//     it closes the one it replaces, leaves such a server answering no one.
 //
 // Every reading goes through the checks of the first (include_tools,
 // shadowed names) and is reported by name when it changed something.
@@ -62,6 +69,10 @@ const (
 	mcpRefreshMinGap = 5 * time.Second
 	// mcpListTimeout bounds one reading of a tool list, all pages of it.
 	mcpListTimeout = 60 * time.Second
+	// mcpPingTimeout is how long a session has to answer a ping before it is
+	// taken for one that no longer answers. A server answers a ping at once;
+	// this leaves room for a slow link.
+	mcpPingTimeout = 10 * time.Second
 	// mcpRetryMin and mcpRetryMax bound the wait before the next attempt to
 	// connect a backend that is not connected. It starts at the lower value
 	// and doubles with every attempt, and with every session that did not
@@ -105,6 +116,8 @@ type mcpPace struct {
 	refresh        time.Duration // interval of the periodic reading; 0 turns it off
 	minGap         time.Duration
 	list           time.Duration
+	ping           time.Duration // how long a session has to answer a ping; 0 sends none
+	drain          time.Duration // bound of the wait for a silent session to be closed
 	handshake      time.Duration // bound of one attempt to connect
 	retryMin       time.Duration
 	retryMax       time.Duration
@@ -123,6 +136,8 @@ func (a *MCPAdapter) currentPace() mcpPace {
 		refresh:        refreshIntervalFromEnv(),
 		minGap:         mcpRefreshMinGap,
 		list:           mcpListTimeout,
+		ping:           mcpPingTimeout,
+		drain:          mcpRequestTimeout() + mcpCloseGrace,
 		handshake:      mcpHandshakeTimeout,
 		retryMin:       mcpRetryMin,
 		retryMax:       mcpRetryMax,
@@ -257,6 +272,17 @@ func (a *MCPAdapter) wakeWatcher(conn *backendConn) {
 	signal(conn.wake)
 }
 
+// CheckSessions has the watcher of every backend ask its session now
+// whether it still answers, and read the tool list, instead of at the next
+// interval (see sessionAnswers). A reload of backends.yaml calls it once it
+// has closed the sessions it replaced: closing them can leave a server that
+// serves all of its sessions over one connection answering none of them.
+func (a *MCPAdapter) CheckSessions() {
+	for _, conn := range a.backends {
+		a.wakeWatcher(conn)
+	}
+}
+
 // signal leaves a note in a channel that holds one. It never blocks: a note
 // that is already there covers this one.
 func signal(ch chan struct{}) {
@@ -320,8 +346,9 @@ func (a *MCPAdapter) renewSession(ctx context.Context, name string, conn *backen
 // It is the only place that reads a tool list unasked, and it reads for one
 // backend at a time, so what a backend can make ToolMesh do by announcing
 // changes is one listing per mcpRefreshMinGap, on top of the periodic one.
-// A session is taken for lost only when it has ended, never for what an
-// error says: a backend chooses the text of its errors.
+// A session is taken for lost only when it has ended or says nothing at all
+// to a ping, never for what an error says: a backend chooses the text of its
+// errors.
 func (a *MCPAdapter) watchBackend(ctx context.Context, name string, conn *backendConn) {
 	pace := a.currentPace()
 	var (
@@ -395,6 +422,9 @@ func (a *MCPAdapter) watchBackend(ctx context.Context, name string, conn *backen
 			}
 			lastAsked = time.Now()
 		}
+		if !a.sessionAnswers(ctx, name, conn, pace) {
+			continue
+		}
 
 		err := a.discoverTools(ctx, name, conn)
 		switch {
@@ -418,6 +448,9 @@ func (a *MCPAdapter) watchBackend(ctx context.Context, name string, conn *backen
 					"name", name, "error", loggableError(err))
 			}
 			failing = true
+			// The session may have stopped answering since the ping of this
+			// round; it is asked again now rather than at the next round.
+			a.sessionAnswers(ctx, name, conn, pace)
 		}
 	}
 }
@@ -470,6 +503,79 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 		return false
 	case <-timer.C:
 		return true
+	}
+}
+
+// sessionAnswers asks the session of a backend whether it still answers,
+// with a ping, and reports false when it said nothing within the time the
+// pace gives it. Such a session is replaced (see dropSilentSession), and the
+// watcher skips the reading of the tool list, which would get no answer
+// either. Any answer keeps the session, an error included, and so does a
+// ping that fails before that time is up: only silence counts.
+//
+// Only the sessions of HTTP backends of the older revision are asked. The
+// stateless revision has no ping, and its server keeps no session that could
+// stop answering. A stdio backend is a process of its own for every session,
+// so no other session can take its answers; and a server that handles one
+// request at a time, as many stdio servers do, says nothing to a ping while
+// it works on a long call, which would have its process started anew for
+// nothing.
+func (a *MCPAdapter) sessionAnswers(ctx context.Context, name string, conn *backendConn, pace mcpPace) bool {
+	session, ended := a.sessionState(conn)
+	if pace.ping <= 0 || session == nil || ended || conn.entry.Transport != transportTypeHTTP ||
+		sessionRevision(session) >= mcpRevisionStateless {
+		return true
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, pace.ping)
+	err := session.Ping(pingCtx, nil)
+	silent := err != nil && pingCtx.Err() != nil && ctx.Err() == nil
+	cancel()
+	if silent {
+		a.dropSilentSession(ctx, name, conn, session, pace)
+	}
+	return !silent
+}
+
+// dropSilentSession takes a session that did not answer a ping away from its
+// backend and closes it; the watcher then connects the backend again. A
+// session that is no longer the backend's is left alone.
+//
+// New calls no longer reach the session, and those that run on it are left
+// to finish: a server that handles one request at a time says nothing to a
+// ping while it works on a long call, and that call still returns. Closing
+// the session waits for them, and the watcher waits for the close, bounded
+// by how long a request may take plus the grace period, before it connects
+// the backend again. Until then a call finds the backend not connected. The
+// order matters for a server that serves all of its sessions over one
+// connection and lets go of it when any one session ends: it answers the
+// new session only if the old one has ended first.
+func (a *MCPAdapter) dropSilentSession(ctx context.Context, name string, conn *backendConn, session *mcp.ClientSession, pace mcpPace) {
+	conn.op.Lock()
+	defer conn.op.Unlock()
+
+	a.mu.Lock()
+	if a.closed || conn.session != session {
+		a.mu.Unlock()
+		return
+	}
+	conn.session, conn.ended = nil, false
+	done := make(chan struct{})
+	a.watchers.Go(func() {
+		defer close(done)
+		_ = session.Close()
+	})
+	a.mu.Unlock()
+
+	a.logger.Warn("backend did not answer on its session, connecting it again once that session is closed",
+		"name", name, "waited", pace.ping.String())
+	timer := time.NewTimer(pace.drain)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		a.logger.Warn("the session of backend that did not answer is not closed yet, connecting it again all the same",
+			"name", name, "waited", pace.drain.String())
+	case <-ctx.Done():
 	}
 }
 

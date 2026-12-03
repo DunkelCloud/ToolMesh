@@ -567,7 +567,7 @@ func (a *MCPAdapter) createHTTPTransport(ctx context.Context, entry BackendEntry
 	httpClient.Transport = &sessionTransport{
 		base:    httpClient.Transport,
 		scope:   ctx,
-		timeout: envDuration("TOOLMESH_MCP_TIMEOUT", 120*time.Second),
+		timeout: mcpRequestTimeout(),
 	}
 
 	// Try SSE transport first (for legacy servers like mcp/everything),

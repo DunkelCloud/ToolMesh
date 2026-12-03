@@ -410,6 +410,21 @@ for the full narrative and details.
 
 ### Fixed
 
+- An MCP server backend over HTTP that stops answering on its session
+  without ending it is connected again. Before each reading of its tool
+  list ToolMesh asks the session with a `ping`; a session that says nothing
+  for 10 seconds is closed, after the calls running on it have returned,
+  and the backend is connected anew. A reload of `backends.yaml` asks at
+  once, after it has closed the sessions it replaced. Until now such a
+  backend stayed silent until it was restarted: every call ran into
+  `TOOLMESH_MCP_TIMEOUT` (by default 120 seconds) while the server ran the
+  tool. This happened after a reload with servers that serve all of their
+  sessions over one connection: they answer only the session opened last,
+  and none once any session has been closed, and a reload opens the new
+  session before it closes the old one. The log line `backend did not
+  answer on its session` names the backend. See
+  [Tools that change while ToolMesh runs](docs/configuration.md#tools-that-change-while-toolmesh-runs).
+
 - A policy's refusal in a preflight is no longer logged as the warning
   `policy rejected request`, only at debug level as `policy rejected
   preflight`. Until now one overview of `tell_me_my_rights` wrote a warning

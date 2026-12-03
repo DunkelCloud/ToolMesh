@@ -16,9 +16,7 @@ package composite
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"runtime"
 	"sync"
 	"time"
 
@@ -93,10 +91,12 @@ func Execute(
 	// so the Promise will be resolved by the time we inspect it.
 	wrappedCode := fmt.Sprintf("(async function() {\n\"use strict\";\n%s\n})()", comp.Code)
 
-	val, err := rt.RunString(wrappedCode)
+	val, err := RunString(rt, wrappedCode)
 	if err != nil {
-		var interrupt *goja.InterruptedError
-		if errors.As(err, &interrupt) {
+		// Detached first: taking the text of the error can be interrupted
+		// in turn.
+		err = Detached(err)
+		if interrupt := InterruptOf(err); interrupt != nil {
 			// The run is interrupted with the error of its context. Keep
 			// it in the chain: a caller tells a deadline that passed from
 			// any other failure by it.
@@ -144,7 +144,7 @@ func Execute(
 // interrupt that ends a getter which does not return. ResolvePromise
 // returns both as an error. An interrupt stays in the chain as a
 // *goja.InterruptedError, so that a caller tells a deadline or a stop of
-// its own from a failure of the script.
+// its own from a failure of the script (see InterruptOf).
 func ResolvePromise(val goja.Value) (result any, err error) {
 	defer func() {
 		if p := recover(); p != nil {
@@ -156,7 +156,7 @@ func ResolvePromise(val goja.Value) (result any, err error) {
 		return nil, nil
 	}
 
-	promise, ok := val.Export().(*goja.Promise)
+	promise, ok := PromiseOf(val)
 	if !ok {
 		return val.Export(), nil
 	}
@@ -180,44 +180,11 @@ func ResolvePromise(val goja.Value) (result any, err error) {
 }
 
 // unreadable is the error for what goja raised while the value a script
-// ended with was read. A fault of the Go runtime is not the script's doing
-// and goes on as the panic it is.
+// ended with was read.
 func unreadable(p any) error {
-	switch v := p.(type) {
-	case runtime.Error:
-		panic(v)
-	case *goja.InterruptedError:
-		return fmt.Errorf("interrupted: %w", v)
-	case error:
-		return fmt.Errorf("the script ended with a value that could not be read: %s", ErrorText(v))
-	case goja.Value:
-		return fmt.Errorf("the script ended with a value that could not be read: %s", valueText(v))
+	err := raised(p)
+	if interrupt, ok := err.(*goja.InterruptedError); ok { //nolint:errorlint // raised returns the interrupt itself
+		return fmt.Errorf("interrupted: %w", interrupt)
 	}
-	return fmt.Errorf("the script ended with a value that could not be read: %v", p)
-}
-
-// unreadableText stands for the text of a thrown value that has none.
-const unreadableText = "an exception whose text could not be read"
-
-// ErrorText is err.Error() for an error goja returned or raised for a
-// script. The text of a *goja.Exception is made by the toString of the
-// thrown value: code of the script, which can throw in turn or be
-// interrupted. ErrorText then says so instead of panicking.
-func ErrorText(err error) (text string) {
-	defer func() {
-		if recover() != nil {
-			text = unreadableText
-		}
-	}()
-	return err.Error()
-}
-
-// valueText is the text of a value goja raised, with the care of ErrorText.
-func valueText(v goja.Value) (text string) {
-	defer func() {
-		if recover() != nil {
-			text = unreadableText
-		}
-	}()
-	return v.String()
+	return fmt.Errorf("the script ended with a value that could not be read: %w", err)
 }

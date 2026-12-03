@@ -134,6 +134,65 @@ func TestServer_MCP_ToolsCall_SSE_PanicIsRecovered(t *testing.T) {
 	}
 }
 
+// A streamed execute_code whose script leaves a value the gateway cannot
+// read, or makes the JavaScript engine fail outside of a running script,
+// ends as a failed run with its reason. Before, such a script ended the
+// process.
+func TestServer_MCP_ExecuteCode_SSE_HostileScript(t *testing.T) {
+	cases := []struct {
+		name string
+		code string
+		want string
+	}{
+		{
+			name: "getter of the returned object throws",
+			code: `return {get x() { throw new Error("boom") }};`,
+			want: "the script ended with a value that could not be read: Error: boom",
+		},
+		{
+			name: "throw of an object without prototype",
+			code: `throw Object.create(null);`,
+			want: "the script ended with a value that could not be read: TypeError",
+		},
+		{
+			name: "promise settled by a function of the script that throws",
+			code: `class P extends Promise { static get [Symbol.species]() {
+				return function(executor) { executor(() => { throw new Error("settled") }, () => {}) } } }
+				P.resolve(1).then(x => x); return 1;`,
+			want: "execute_code: Error: settled",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, mux := newTestServer(t, &config.Config{APIKey: testAPIKey})
+
+			code, err := json.Marshal(tc.code)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			body := `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"execute_code","arguments":{"code":` + string(code) + `}}}`
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/mcp", strings.NewReader(body))
+			authorize(req)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, req)
+
+			resp := decodeJSONMap(t, extractSSEData(t, w.Body.String()))
+			result, ok := resp["result"].(map[string]any)
+			if !ok {
+				t.Fatalf("no result in the response: %v", resp)
+			}
+			if result["isError"] != true {
+				t.Errorf("isError = %v, want true", result["isError"])
+			}
+			if text := w.Body.String(); !strings.Contains(text, tc.want) {
+				t.Errorf("the response lacks %q: %s", tc.want, text)
+			}
+		})
+	}
+}
+
 // A client that does not advertise SSE gets a buffered JSON response.
 func TestServer_MCP_ToolsCall_JSONFallback(t *testing.T) {
 	_, mux := newTestServer(t, &config.Config{APIKey: testAPIKey})

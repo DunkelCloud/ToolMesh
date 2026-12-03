@@ -14,18 +14,22 @@
 
 package mcp
 
-// Tests of what happens after a script has ended: the gateway reads the
-// value the script ended with, and reading it runs code of the script once
-// more, its getters and the toString of a thrown value. That code can
-// throw, call tools or never return. The run must fail with an error then;
-// goja raises such a failure as a panic, which ended the process when the
-// call was streamed.
+// Tests of code of a script that runs where goja has no guard around it.
+// After a script has ended, the gateway reads the value it ended with or
+// the error it ended on, and reading runs code of the script once more:
+// its getters, and the toString of a thrown value. goja also calls
+// functions of the script while it works off the jobs of a run. That code
+// can throw, call tools or never return. The run must fail with an error
+// then; goja raises such a failure as a panic, which ended the process when
+// the call was streamed.
 
 import (
 	"context"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/DunkelCloud/ToolMesh/internal/backend"
 )
 
 // Parts of the errors of a run whose end value cannot be read.
@@ -38,6 +42,7 @@ const (
 	// of the wrapper.
 	evLeaveWrapper = `})(); `
 	evEnterWrapper = ` (function(){`
+	evCallLimit    = "execute_code: interrupted: exceeded maximum 50 tool calls"
 )
 
 func TestCodeRunner_EndValueThatCannotBeRead(t *testing.T) {
@@ -102,9 +107,37 @@ func TestCodeRunner_EndValueThatCannotBeRead(t *testing.T) {
 			want: evNoText,
 		},
 		{
+			name: "outside the wrapper: toString that does not return",
+			code: evLeaveWrapper + `throw {toString() { for (;;) {} }};` + evEnterWrapper,
+			want: evDeadline,
+		},
+		{
+			// goja finds the next error in a chain by reading the property
+			// value of a thrown error of its own kind.
+			name: "outside the wrapper: error whose value is a getter that throws",
+			code: evLeaveWrapper + `let e; try { toolmesh.describe("nope") } catch (x) { e = x }
+				Object.defineProperty(e, "value", {get() { throw new Error("read by the gateway") }}); throw e;` + evEnterWrapper,
+			want: "execute_code: GoError: toolmesh.describe: unknown tool",
+		},
+		{
+			name: "outside the wrapper: error whose value is a getter that does not return",
+			code: evLeaveWrapper + `let e; try { toolmesh.describe("nope") } catch (x) { e = x }
+				Object.defineProperty(e, "value", {get() { for (;;) {} }}); throw e;` + evEnterWrapper,
+			want: "execute_code: GoError: toolmesh.describe: unknown tool",
+		},
+		{
+			// goja settles a promise through functions the script can
+			// supply, and calls them outside of its guard.
+			name: "promise settled by a function of the script that throws",
+			code: `class P extends Promise { static get [Symbol.species]() {
+					return function(executor) { executor(() => { throw new Error("settled") }, () => {}) } } }
+				P.resolve(1).then(x => x); return 1;`,
+			want: "execute_code: Error: settled",
+		},
+		{
 			name: "getter that makes more calls than a run may make",
 			code: `return {get x() { for (let i = 0; i < 60; i++) { toolmesh.test_foo({}); } return 1; }};`,
-			want: "execute_code: interrupted: exceeded maximum 50 tool calls",
+			want: evCallLimit,
 		},
 	}
 	for _, tc := range cases {
@@ -139,5 +172,108 @@ func TestCodeRunner_CallInAGetterIsListed(t *testing.T) {
 	}
 	if text := resultText(t, result); !strings.Contains(text, testToolBar) {
 		t.Errorf("the response does not list the call: %s", text)
+	}
+}
+
+// TestCodeRunner_EndValueIsReadOnce: a value that is no promise was
+// exported twice, so its getters and their tool calls ran twice.
+func TestCodeRunner_EndValueIsReadOnce(t *testing.T) {
+	mb := &codeRunnerTestBackend{}
+	runner := newTestCodeRunner(t, mb)
+
+	code := evLeaveWrapper + `(function(){ return {get x() { toolmesh.test_bar({}); return 1; }};`
+	if _, err := runner.ExecuteWithOptions(testCtx(), code, ExecuteOptions{}); err != nil {
+		t.Fatalf("ExecuteWithOptions: %v", err)
+	}
+	if len(mb.calls) != 1 {
+		t.Errorf("backend calls = %d, want 1", len(mb.calls))
+	}
+}
+
+// TestCodeRunner_CallWhileTheErrorIsReadIsListed: the text of the error a
+// run ended on is made by code of the script, which can call a tool. That
+// call is listed like any other.
+func TestCodeRunner_CallWhileTheErrorIsReadIsListed(t *testing.T) {
+	mb := &codeRunnerTestBackend{}
+	runner := newTestCodeRunner(t, mb)
+
+	code := evLeaveWrapper + `throw {toString() { toolmesh.test_bar({}); return "thrown" }};` + evEnterWrapper
+	result, err := runner.ExecuteWithOptions(testCtx(), code, ExecuteOptions{})
+	if err == nil || !strings.HasPrefix(err.Error(), "execute_code: thrown") {
+		t.Fatalf("error = %v, want the text of the thrown value", err)
+	}
+	if len(mb.calls) != 1 {
+		t.Fatalf("backend calls = %d, want 1", len(mb.calls))
+	}
+	if result == nil || !strings.Contains(resultText(t, result), testToolBar) {
+		t.Errorf("the response does not list the call: %+v", result)
+	}
+}
+
+// TestCodeRunner_CallLimitWithoutScriptCode: goja delivers an interrupt
+// when code of the script runs next. A tool function that goja calls
+// itself, here as the getter of 60 properties, returns to no such code. The
+// limit must end the run all the same.
+func TestCodeRunner_CallLimitWithoutScriptCode(t *testing.T) {
+	mb := &codeRunnerTestBackend{}
+	runner := newTestCodeRunner(t, mb)
+
+	_, err := runner.ExecuteWithOptions(testCtx(), `
+		const o = {};
+		for (let i = 0; i < 60; i++) {
+			Object.defineProperty(o, "k" + i, {get: toolmesh.test_foo, enumerable: true});
+		}
+		return o;`, ExecuteOptions{})
+	if err == nil || err.Error() != evCallLimit {
+		t.Errorf("error = %v, want %q", err, evCallLimit)
+	}
+	if len(mb.calls) != maxCodeCalls {
+		t.Errorf("backend calls = %d, want %d", len(mb.calls), maxCodeCalls)
+	}
+}
+
+// TestCodeRunner_HintStopWithoutScriptCode: a call that is refused for a
+// missing hint proof stops the run. When goja calls the tool functions
+// itself, as the handlers of a promise or as a getter, the stop must still
+// end the run, the caller must get the hint, and no call may follow.
+func TestCodeRunner_HintStopWithoutScriptCode(t *testing.T) {
+	cases := []struct {
+		name string
+		code string
+	}{
+		{
+			name: "handlers of a promise",
+			code: `return Promise.resolve({title: "New page"}).then(toolmesh["test_" + "foo"]).then(toolmesh.test_bar);`,
+		},
+		{
+			name: "getters of the returned object",
+			code: `
+				const o = {};
+				Object.defineProperty(o, "a", {get: toolmesh["test_" + "foo"], enumerable: true});
+				Object.defineProperty(o, "b", {get: toolmesh.test_bar, enumerable: true});
+				return o;`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			day := time.Date(2026, 3, 14, 10, 0, 0, 0, time.UTC)
+			runner, b := newProofRunner(t, day)
+
+			_, err := runner.Execute(ctxForUser("alice"), tc.code)
+			if err == nil {
+				t.Fatal("the run did not stop at the refused call")
+			}
+			for _, want := range []string{
+				"[ToolMesh note: " + testHintBackend + "] " + proofTestHint,
+				proofsArg(backend.HintProof(testHintBackend, proofTestHint, day)),
+			} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error lacks %q:\n%v", want, err)
+				}
+			}
+			if got := calledTools(b); len(got) != 0 {
+				t.Errorf("backend calls = %v, want none", got)
+			}
+		})
 	}
 }

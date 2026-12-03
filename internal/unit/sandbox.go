@@ -17,7 +17,6 @@ package unit
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"regexp"
 	"sync"
@@ -54,8 +53,8 @@ func callDescribe(ctx context.Context, unitName, source, sourcePath string, subB
 		}
 	}()
 
-	if _, err := rt.RunString(source); err != nil {
-		return nil, fmt.Errorf("load %s: %w", sourcePath, err)
+	if _, err := composite.RunString(rt, source); err != nil {
+		return nil, fmt.Errorf("load %s: %w", sourcePath, composite.Detached(err))
 	}
 
 	describeVal := rt.Get("describe")
@@ -67,9 +66,9 @@ func callDescribe(ctx context.Context, unitName, source, sourcePath string, subB
 		return nil, fmt.Errorf("unit %s: describe is not callable", unitName)
 	}
 
-	result, err := describeFn(goja.Undefined())
+	result, err := composite.Call(describeFn, goja.Undefined())
 	if err != nil {
-		return nil, fmt.Errorf("unit %s: describe() threw: %w", unitName, err)
+		return nil, fmt.Errorf("unit %s: describe() threw: %w", unitName, composite.Detached(err))
 	}
 	resolved, err := composite.ResolvePromise(result)
 	if err != nil {
@@ -138,8 +137,8 @@ func callExportedFunction(
 		}
 	}()
 
-	if _, err := rt.RunString(source); err != nil {
-		return nil, fmt.Errorf("unit %s: load %s: %w", unitName, sourcePath, err)
+	if _, err := composite.RunString(rt, source); err != nil {
+		return nil, fmt.Errorf("unit %s: load %s: %w", unitName, sourcePath, composite.Detached(err))
 	}
 
 	fnVal := rt.Get(toolName)
@@ -154,10 +153,12 @@ func callExportedFunction(
 	// the exported function is async, and so the microtask queue drains
 	// before RunString returns.
 	wrap := fmt.Sprintf(`(async function(){ "use strict"; return await %s(__toolmesh_params); })()`, toolName)
-	val, err := rt.RunString(wrap)
+	val, err := composite.RunString(rt, wrap)
 	if err != nil {
-		var interrupt *goja.InterruptedError
-		if errors.As(err, &interrupt) {
+		// Detached first: taking the text of the error can be interrupted
+		// in turn.
+		err = composite.Detached(err)
+		if interrupt := composite.InterruptOf(err); interrupt != nil {
 			return nil, fmt.Errorf("unit %s: interrupted: %s", unitName, interrupt.Value())
 		}
 		return nil, fmt.Errorf("unit %s: %s threw: %w", unitName, toolName, err)

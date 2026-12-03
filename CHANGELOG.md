@@ -64,18 +64,21 @@ for the full narrative and details.
 
 ### Security
 
-- A script in `execute_code` could end the ToolMesh process. After a script
-  has ended, ToolMesh reads the value it ended with, which runs the
-  script's code once more: the getters of a returned object and the
-  `toString` of a thrown value. A failure in that code was not caught, and
-  when the client had asked for a streamed response (`Accept:
-  text/event-stream`) it ended the process; without streaming the call was
-  answered with status 500. Such a run now fails with an error like any
-  other, and a getter that does not return ends at the deadline of the
-  run. A panic in a streamed tool call no longer ends the process either:
-  the client gets an internal error, and the log has the panic with its
-  stack. Composites read their result the same way and fail with an error
-  as well. Running `execute_code` requires a caller that is signed in.
+- A script in `execute_code` could end the ToolMesh process with code that
+  runs where the JavaScript engine does not catch a failure. After a script
+  has ended, ToolMesh reads the value it ended with or the error it ended
+  on, which runs the script's code once more: the getters of a returned
+  object and the `toString` of a thrown value. The engine also calls
+  functions of a script while it settles promises. A failure in such code
+  was not caught, and when the client had asked for a streamed response
+  (`Accept: text/event-stream`) it ended the process; without streaming the
+  call was answered with status 500. Such a run now fails with an error
+  like any other, and code that does not return ends at the deadline of
+  the run. A panic in a streamed tool call no longer ends the process
+  either: the client gets an internal error, and the log has the panic
+  with its stack. Composites and units read their result the same way and
+  fail with an error as well. Running `execute_code` requires a caller
+  that is signed in.
 - A URL in the metadata of an error result, such as the message an API gave
   or the audit events of a composite, loses its userinfo, query and
   fragment, as the URLs in the result's text already did. `execute_code`
@@ -477,6 +480,16 @@ for the full narrative and details.
 
 ### Fixed
 
+- `execute_code`: a stop ends the run also when the JavaScript engine calls
+  the tool functions itself, as getters of the returned object or as
+  handlers of a promise (`promise.then(toolmesh.some_tool)`). Until now the
+  script was not stopped there: past the limit of 50 calls the run ended as
+  if it had succeeded, and after a call that was refused for a missing
+  proof the calls that followed were still made. No call follows a stop
+  now, and the run ends with the reason of the stop.
+- `execute_code`: a tool call a script makes while ToolMesh reads the value
+  or the error the script ended on is listed in the response like any
+  other, and a value that is no promise is read once, not twice.
 - A policy's refusal in a preflight is no longer logged as the warning
   `policy rejected request`, only at debug level as `policy rejected
   preflight`. Until now one overview of `tell_me_my_rights` wrote a warning

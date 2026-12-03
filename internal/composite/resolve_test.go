@@ -119,24 +119,165 @@ func TestResolvePromise_InterruptStaysInTheChain(t *testing.T) {
 	}
 }
 
-// TestErrorText_ThrownValueWithoutText: the text of an exception is made by
-// the toString of the thrown value, which can throw in turn.
-func TestErrorText_ThrownValueWithoutText(t *testing.T) {
+// TestResolvePromise_ReadsTheValueOnce: a value that is no promise was
+// exported twice, and its getters ran twice.
+func TestResolvePromise_ReadsTheValueOnce(t *testing.T) {
 	rt := goja.New()
-	_, err := rt.RunString(`throw {toString() { throw new Error("nested") }}`)
-	if err == nil {
-		t.Fatal("RunString returned no error")
+	reads := 0
+	if err := rt.Set("read", func() int { reads++; return reads }); err != nil {
+		t.Fatalf("Set: %v", err)
 	}
-	if got := ErrorText(err); got != unreadableText {
-		t.Errorf("ErrorText = %q, want %q", got, unreadableText)
+	val, err := rt.RunString(`({get x() { return read() }})`)
+	if err != nil {
+		t.Fatalf("RunString: %v", err)
+	}
+	if _, err := ResolvePromise(val); err != nil {
+		t.Fatalf("ResolvePromise: %v", err)
+	}
+	if reads != 1 {
+		t.Errorf("the getter ran %d times, want once", reads)
+	}
+}
+
+// TestDetached: the error goja returns for an exception is tied to the
+// script. Its text is made by the toString of the thrown value, and its
+// place in a chain by reading a property of that value. Detached takes the
+// text once and returns an error that runs no code of the script.
+func TestDetached(t *testing.T) {
+	t.Run("text of an exception", func(t *testing.T) {
+		_, err := goja.New().RunString(`throw new Error("plain")`)
+		if got := Detached(err); got == nil || !strings.HasPrefix(got.Error(), "Error: plain") {
+			t.Errorf("Detached = %v, want the text of the exception", got)
+		}
+	})
+
+	t.Run("thrown value whose toString throws", func(t *testing.T) {
+		_, err := goja.New().RunString(`throw {toString() { throw new Error("nested") }}`)
+		if got := Detached(err); got == nil || got.Error() != unreadableText {
+			t.Errorf("Detached = %v, want %q", got, unreadableText)
+		}
+	})
+
+	t.Run("thrown value whose toString does not return", func(t *testing.T) {
+		rt := goja.New()
+		_, err := rt.RunString(`throw {toString() { for (;;) {} }}`)
+		timer := time.AfterFunc(50*time.Millisecond, func() { rt.Interrupt(context.DeadlineExceeded) })
+		defer timer.Stop()
+		got := Detached(err)
+		if InterruptOf(got) == nil || !errors.Is(got, context.DeadlineExceeded) {
+			t.Errorf("Detached = %v, want the interrupt", got)
+		}
+	})
+
+	t.Run("no code of the script runs for the chain", func(t *testing.T) {
+		rt := goja.New()
+		reads := 0
+		if err := rt.Set("read", func() { reads++ }); err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		if err := rt.Set("goError", rt.NewGoError(errors.New("from Go"))); err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		// goja answers Unwrap of an exception by reading the property
+		// value of a thrown error of its own kind.
+		_, err := rt.RunString(`Object.defineProperty(goError, "value", {get() { read(); throw new Error("ran") }}); throw goError`)
+		if err == nil {
+			t.Fatal("RunString returned no error")
+		}
+		if InterruptOf(err) != nil {
+			t.Error("InterruptOf found an interrupt in an exception")
+		}
+		got := Detached(err)
+		if got == nil || !strings.Contains(got.Error(), "from Go") {
+			t.Errorf("Detached = %v, want the text of the thrown error", got)
+		}
+		if errors.Is(got, context.DeadlineExceeded) {
+			t.Error("the detached error matches a deadline")
+		}
+		if reads != 0 {
+			t.Errorf("the getter of the thrown error ran %d times", reads)
+		}
+	})
+
+	t.Run("call stack that grew too deep", func(t *testing.T) {
+		// The sandboxes limit the depth of calls; without a limit this
+		// script would run until the memory is used up.
+		rt := goja.New()
+		rt.SetMaxCallStackSize(64)
+		_, err := rt.RunString(`function f() { return f() } f()`)
+		if got := Detached(err); got == nil || !strings.HasPrefix(got.Error(), "stack overflow at f ") {
+			t.Errorf("Detached = %v, want it to name the stack overflow", got)
+		}
+	})
+
+	t.Run("an interrupt stays what it is", func(t *testing.T) {
+		rt := goja.New()
+		rt.Interrupt(context.DeadlineExceeded)
+		_, err := rt.RunString(`for (;;) {}`)
+		if got := Detached(err); got != err { //nolint:errorlint // identity is the point
+			t.Errorf("Detached = %v, want the interrupt itself", got)
+		}
+		if nil != Detached(nil) {
+			t.Error("Detached(nil) is not nil")
+		}
+	})
+}
+
+// TestRunString_PanicOfTheEngine: goja settles a promise through functions
+// a script can supply, and calls them while it works off the jobs of a
+// run, outside of the guard that catches what a script throws. What they
+// throw comes back as an error.
+func TestRunString_PanicOfTheEngine(t *testing.T) {
+	const species = `class P extends Promise { static get [Symbol.species]() {
+		return function(executor) { executor(%s, () => {}) } } }
+		P.resolve(1).then(x => x); 1`
+
+	_, err := RunString(goja.New(), strings.Replace(species, "%s", `() => { throw new Error("settled") }`, 1))
+	if err == nil || !strings.HasPrefix(err.Error(), "Error: settled") {
+		t.Errorf("function that throws: error = %v", err)
 	}
 
-	_, err = rt.RunString(`throw new Error("plain")`)
-	if err == nil {
-		t.Fatal("RunString returned no error")
+	rt := goja.New()
+	timer := time.AfterFunc(50*time.Millisecond, func() { rt.Interrupt(context.DeadlineExceeded) })
+	defer timer.Stop()
+	_, err = RunString(rt, strings.Replace(species, "%s", `() => { for (;;) {} }`, 1))
+	if InterruptOf(err) == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("function that does not return: error = %v, want the interrupt", err)
 	}
-	if got := ErrorText(err); !strings.HasPrefix(got, "Error: plain") {
-		t.Errorf("ErrorText = %q, want the text of the exception", got)
+
+	val, err := RunString(goja.New(), `1 + 1`)
+	if err != nil || val.ToInteger() != 2 {
+		t.Errorf("plain code: %v, %v", val, err)
+	}
+
+	// The same for a function called from Go.
+	rt = goja.New()
+	if _, err := rt.RunString(strings.Replace("function settle() { "+species+" }", "%s", `() => { throw new Error("settled") }`, 1)); err != nil {
+		t.Fatalf("RunString: %v", err)
+	}
+	settle, ok := goja.AssertFunction(rt.Get("settle"))
+	if !ok {
+		t.Fatal("settle is not a function")
+	}
+	if _, err := Call(settle, goja.Undefined()); err == nil || !strings.HasPrefix(err.Error(), "Error: settled") {
+		t.Errorf("Call: error = %v", err)
+	}
+}
+
+// TestExecute_ErrorTextThatDoesNotReturn: a composite that leaves its
+// wrapper and throws a value whose toString does not return ends at its
+// timeout, and the error says that it was interrupted.
+func TestExecute_ErrorTextThatDoesNotReturn(t *testing.T) {
+	noCalls := func(context.Context, string, map[string]any) (any, error) { return nil, nil }
+	_, err := Execute(context.Background(), &dadl.CompositeDef{
+		Code:    `})(); throw {toString() { for (;;) {} }}; (function(){`,
+		Timeout: "200ms",
+	}, "probe", nil, noCalls, nil)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error = %v, want the deadline", err)
+	}
+	if !strings.HasPrefix(err.Error(), "composite probe: interrupted: ") {
+		t.Errorf("error = %q, want it to say that the composite was interrupted", err)
 	}
 }
 

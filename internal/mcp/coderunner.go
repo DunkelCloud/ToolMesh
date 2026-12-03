@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -617,6 +616,22 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 		panic(jsErr)
 	}
 
+	// stop ends the run on reason with an interrupt, which a script cannot
+	// catch. goja delivers an interrupt when code of the script runs next.
+	// A tool function that goja calls itself, as a getter or as the handler
+	// of a promise, does not return to such code, so the reason is kept as
+	// well: no further call is made, and the run ends on it at the latest
+	// when the script has ended. Everything here runs on the goroutine of
+	// the run.
+	var stopped any
+	stop := func(reason any) goja.Value {
+		if stopped == nil {
+			stopped = reason
+		}
+		rt.Interrupt(reason)
+		return goja.Undefined()
+	}
+
 	// Register toolmesh object with one method per tool
 	tmObj := rt.NewObject()
 	// The class of the errors, also under the name the TypeScript
@@ -631,6 +646,10 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 		sn := sanitized // capture for closure
 		cn := canonical // capture for closure
 		_ = tmObj.Set(sn, func(call goja.FunctionCall) goja.Value {
+			if stopped != nil {
+				return goja.Undefined()
+			}
+
 			// Check call count limit
 			mu.Lock()
 			callCount++
@@ -641,8 +660,7 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 				// An interrupt, not an exception: a script that catches the
 				// failure of every call would catch this one too, and run on
 				// reporting calls that were never made as failed ones.
-				rt.Interrupt(errCallLimit)
-				return goja.Undefined()
+				return stop(errCallLimit)
 			}
 
 			// Check context cancellation
@@ -748,8 +766,7 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 				// An interrupt, not an exception: a script cannot catch it,
 				// so the run ends here whatever the script does with errors,
 				// and the refusal reaches the caller.
-				rt.Interrupt(&hintStop{text: hintStopText(result, ran, cut)})
-				return goja.Undefined()
+				return stop(&hintStop{text: hintStopText(result, ran, cut)})
 			}
 
 			// Log result
@@ -803,13 +820,15 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 		}
 		mn, mfn := name, fn
 		_ = tmObj.Set(mn, func(call goja.FunctionCall) goja.Value {
+			if stopped != nil {
+				return goja.Undefined()
+			}
 			mu.Lock()
 			callCount++
 			count := callCount
 			mu.Unlock()
 			if count > maxCodeCalls {
-				rt.Interrupt(errCallLimit)
-				return goja.Undefined()
+				return stop(errCallLimit)
 			}
 			if ctx.Err() != nil {
 				panic(rt.NewGoError(fmt.Errorf("execute_code: %w", ctx.Err())))
@@ -893,10 +912,30 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 	// Wrap code in async IIFE so `await` works on toolmesh.* calls
 	wrappedCode := fmt.Sprintf("(async function() {\n\"use strict\";\n%s\n})()", code)
 
-	val, err := rt.RunString(wrappedCode)
-	if err != nil {
+	// endOn ends the run on err, the error goja returned, and endOnStop on
+	// a stop goja did not deliver. Taking the text of err can run code of
+	// the script once more (see composite.Detached), and that code can call
+	// tools and be stopped; so the text is taken first, and the calls are
+	// listed and the outcome is read after it.
+	endOnStop := func() (*backend.ToolResult, error) {
 		outcome = failedOutcome(ctx)
-		return r.errorResult(results, console), runFailure(err)
+		return r.errorResult(results, console), interruptFailure(stopped)
+	}
+	endOn := func(err error) (*backend.ToolResult, error) {
+		failure := runFailure(err)
+		if stopped != nil {
+			return endOnStop()
+		}
+		outcome = failedOutcome(ctx)
+		return r.errorResult(results, console), failure
+	}
+
+	val, err := composite.RunString(rt, wrappedCode)
+	if err != nil {
+		return endOn(err)
+	}
+	if stopped != nil {
+		return endOnStop()
 	}
 
 	// The script let a failed call's ToolError pass. Say what that means
@@ -914,8 +953,10 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 	// run can still fail.
 	retVal, err := composite.ResolvePromise(val)
 	if err != nil {
-		outcome = failedOutcome(ctx)
-		return r.errorResult(results, console), runFailure(err)
+		return endOn(err)
+	}
+	if stopped != nil {
+		return endOnStop()
 	}
 
 	// The script ran to its end, but a failed call ended in a promise whose
@@ -1062,20 +1103,28 @@ func (r *CodeRunner) installDiscovery(ctx context.Context, rt *goja.Runtime, tmO
 var errCallLimit = fmt.Errorf("exceeded maximum %d tool calls", maxCodeCalls)
 
 // runFailure is the error of a run that ended on err, which goja returned
-// for the script or for the value the script ended with. A run the gateway
-// stopped says why. For anything else the text is goja's; it is taken with
-// care, because the text of a thrown value is made by code of the script
-// (see composite.ErrorText), and the error goja returned does not stay in
-// the chain, where a later reader would run that code again.
+// for the script or for the value the script ended with. A run that was
+// interrupted says why. For anything else the text is goja's. It is taken
+// with care, and the error goja returned does not stay in the chain: both
+// its text and its place in a chain are made by code of the script (see
+// composite.Detached).
 func runFailure(err error) error {
-	var interrupt *goja.InterruptedError
-	if errors.As(err, &interrupt) {
-		if stop, ok := interrupt.Value().(*hintStop); ok {
-			return errors.New(stop.text)
-		}
-		return fmt.Errorf("execute_code: interrupted: %s", interrupt.Value())
+	err = composite.Detached(err)
+	if interrupt := composite.InterruptOf(err); interrupt != nil {
+		return interruptFailure(interrupt.Value())
 	}
-	return fmt.Errorf("execute_code: %s", composite.ErrorText(err))
+	return fmt.Errorf("execute_code: %w", err)
+}
+
+// interruptFailure is the error of a run that was interrupted for reason:
+// the text of a hint stop as it is, since it is written for the caller, and
+// anything else, the limit of calls or the end of the context, as the
+// reason of an interrupted run.
+func interruptFailure(reason any) error {
+	if stop, ok := reason.(*hintStop); ok {
+		return errors.New(stop.text)
+	}
+	return fmt.Errorf("execute_code: interrupted: %s", reason)
 }
 
 // thrownError is a ToolError a run threw: the error object the script got
@@ -1122,19 +1171,13 @@ func (r *CodeRunner) toolErrorEnd(results []any, console []string, view *toolVie
 		fmt.Errorf("execute_code: "+note+" The failure: %s", listed, failure)
 }
 
-// typePromise is what goja exports a promise as.
-var typePromise = reflect.TypeOf((*goja.Promise)(nil))
-
 // rejectionOf reports whether val is a promise rejected with one of the
 // thrown errors, that is, whether the script ended on a ToolError it did
 // not catch or threw on, and returns that failure as text.
 func rejectionOf(val goja.Value, thrown []thrownError) (string, bool) {
-	// Only a promise is exported here. A script can end the wrapper early
-	// and leave any value, and exporting an object runs its getters.
-	if val == nil || val.ExportType() != typePromise {
-		return "", false
-	}
-	promise, ok := val.Export().(*goja.Promise)
+	// A script can end the wrapper early and leave any value, and exporting
+	// an object that is no promise runs its getters.
+	promise, ok := composite.PromiseOf(val)
 	if !ok || promise.State() != goja.PromiseStateRejected {
 		return "", false
 	}

@@ -90,6 +90,12 @@ var scanPropertyBlocklist = map[unistring.String]bool{
 //     (obj["constructor"], obj[`constructor`]), to a name of
 //     scanPropertyBlocklist on any base, or to a name of scanBlocklist on
 //     `this`, which in sloppy code is the global object
+//   - The keys of destructuring patterns, as members of the value the
+//     pattern takes apart (const {constructor: c} = obj reads
+//     obj.constructor)
+//
+// It walks every expression of the script, loop heads, default values of
+// parameters and destructuring patterns included.
 //
 // The scan is defense in depth, not the sandbox boundary: a key built at run
 // time (obj["con" + "structor"]) or an alias (const g = this; g.require)
@@ -269,7 +275,10 @@ func walkExpression(expr ast.Expression, fileSet *file.FileSet, violations *[]Vi
 		walkExpression(e.Left, fileSet, violations)
 		walkExpression(e.Right, fileSet, violations)
 	case *ast.AssignExpression:
-		walkExpression(e.Left, fileSet, violations)
+		// The left side is a name, a member or a destructuring pattern that
+		// takes the right side apart: ({constructor: c} = obj) reads
+		// obj.constructor.
+		walkTarget(e.Left, e.Right, false, fileSet, violations)
 		walkExpression(e.Right, fileSet, violations)
 	case *ast.ConditionalExpression:
 		walkExpression(e.Test, fileSet, violations)
@@ -296,8 +305,9 @@ func walkExpression(expr ast.Expression, fileSet *file.FileSet, violations *[]Vi
 			}
 		}
 	case *ast.FunctionLiteral:
-		walkStatement(e.Body, fileSet, violations)
+		walkFunction(e, fileSet, violations)
 	case *ast.ArrowFunctionLiteral:
+		walkParameters(e.ParameterList, fileSet, violations)
 		// ConciseBody can be ExpressionBody or BlockStatement
 		switch body := e.Body.(type) {
 		case *ast.BlockStatement:
@@ -347,6 +357,99 @@ func walkExpression(expr ast.Expression, fileSet *file.FileSet, violations *[]Vi
 		walkExpression(e.Expression, fileSet, violations)
 	case *ast.ClassLiteral:
 		walkClassBody(e, fileSet, violations)
+	case *ast.PrivateDotExpression:
+		walkExpression(e.Left, fileSet, violations)
+	case *ast.ObjectPattern, *ast.ArrayPattern:
+		walkTarget(e, nil, false, fileSet, violations)
+	}
+}
+
+// walkFunction walks a function's parameters and body.
+func walkFunction(fn *ast.FunctionLiteral, fileSet *file.FileSet, violations *[]Violation) {
+	if fn == nil {
+		return
+	}
+	walkParameters(fn.ParameterList, fileSet, violations)
+	if fn.Body != nil {
+		walkStatement(fn.Body, fileSet, violations)
+	}
+}
+
+// walkParameters walks a parameter list: the default values and the
+// destructuring patterns of the parameters.
+func walkParameters(params *ast.ParameterList, fileSet *file.FileSet, violations *[]Violation) {
+	if params == nil {
+		return
+	}
+	for _, binding := range params.List {
+		walkBinding(binding, fileSet, violations)
+	}
+	walkTarget(params.Rest, nil, true, fileSet, violations)
+}
+
+// walkBinding walks a declared binding of var, let, const, a loop head or a
+// parameter: its target and its initializer, which is also the value a
+// destructuring target takes apart.
+func walkBinding(binding *ast.Binding, fileSet *file.FileSet, violations *[]Violation) {
+	if binding == nil {
+		return
+	}
+	walkTarget(binding.Target, binding.Initializer, true, fileSet, violations)
+	walkExpression(binding.Initializer, fileSet, violations)
+}
+
+// walkTarget walks the target of a declaration (declares) or of an
+// assignment. A destructuring pattern reads each of its keys as a member of
+// source, the value it takes apart, so {constructor: c} counts as
+// source.constructor and {require: q} as this.require when source is `this`;
+// source is nil where the scan cannot tell the value, as for a parameter or
+// a nested pattern. Default values are walked as expressions. A name that a
+// declaration binds is not a use; the scan refuses it where the script uses
+// it. A name or a member that an assignment writes is walked like a read.
+func walkTarget(target, source ast.Expression, declares bool, fileSet *file.FileSet, violations *[]Violation) {
+	switch t := target.(type) {
+	case nil:
+	case *ast.Identifier:
+		if !declares {
+			checkIdentifier(t, fileSet, violations)
+		}
+	case *ast.ObjectPattern:
+		for _, prop := range t.Properties {
+			switch p := prop.(type) {
+			case *ast.PropertyShort:
+				checkMember(source, p.Name.Name, p.Name.Idx, "."+string(p.Name.Name), fileSet, violations)
+				if !declares {
+					checkIdentifier(&p.Name, fileSet, violations)
+				}
+				walkExpression(p.Initializer, fileSet, violations)
+			case *ast.PropertyKeyed:
+				if p.Computed {
+					walkExpression(p.Key, fileSet, violations)
+				}
+				if name, idx, ok := literalKey(p.Key); ok {
+					shown := "." + string(name)
+					if p.Computed {
+						shown = fmt.Sprintf("[%q]", string(name))
+					}
+					checkMember(source, name, idx, shown, fileSet, violations)
+				}
+				walkTarget(p.Value, nil, declares, fileSet, violations)
+			}
+		}
+		walkTarget(t.Rest, nil, declares, fileSet, violations)
+	case *ast.ArrayPattern:
+		for _, element := range t.Elements {
+			walkTarget(element, nil, declares, fileSet, violations)
+		}
+		walkTarget(t.Rest, nil, declares, fileSet, violations)
+	case *ast.AssignExpression:
+		// An element with a default value, which a nested pattern takes
+		// apart when the value is missing.
+		walkTarget(t.Left, t.Right, declares, fileSet, violations)
+		walkExpression(t.Right, fileSet, violations)
+	default:
+		// A member that an assignment writes, as in obj.constructor = x.
+		walkExpression(target, fileSet, violations)
 	}
 }
 
@@ -367,24 +470,38 @@ func walkStatement(stmt ast.Statement, fileSet *file.FileSet, violations *[]Viol
 		walkExpression(s.Argument, fileSet, violations)
 	case *ast.VariableStatement:
 		for _, binding := range s.List {
-			walkExpression(binding.Initializer, fileSet, violations)
+			walkBinding(binding, fileSet, violations)
 		}
 	case *ast.LexicalDeclaration:
 		for _, binding := range s.List {
-			walkExpression(binding.Initializer, fileSet, violations)
+			walkBinding(binding, fileSet, violations)
 		}
 	case *ast.IfStatement:
 		walkExpression(s.Test, fileSet, violations)
 		walkStatement(s.Consequent, fileSet, violations)
 		walkStatement(s.Alternate, fileSet, violations)
 	case *ast.ForStatement:
+		switch init := s.Initializer.(type) {
+		case *ast.ForLoopInitializerExpression:
+			walkExpression(init.Expression, fileSet, violations)
+		case *ast.ForLoopInitializerVarDeclList:
+			for _, binding := range init.List {
+				walkBinding(binding, fileSet, violations)
+			}
+		case *ast.ForLoopInitializerLexicalDecl:
+			for _, binding := range init.LexicalDeclaration.List {
+				walkBinding(binding, fileSet, violations)
+			}
+		}
 		walkExpression(s.Test, fileSet, violations)
 		walkExpression(s.Update, fileSet, violations)
 		walkStatement(s.Body, fileSet, violations)
 	case *ast.ForInStatement:
+		walkForInto(s.Into, fileSet, violations)
 		walkExpression(s.Source, fileSet, violations)
 		walkStatement(s.Body, fileSet, violations)
 	case *ast.ForOfStatement:
+		walkForInto(s.Into, fileSet, violations)
 		walkExpression(s.Source, fileSet, violations)
 		walkStatement(s.Body, fileSet, violations)
 	case *ast.WhileStatement:
@@ -404,6 +521,7 @@ func walkStatement(stmt ast.Statement, fileSet *file.FileSet, violations *[]Viol
 	case *ast.TryStatement:
 		walkStatement(s.Body, fileSet, violations)
 		if s.Catch != nil {
+			walkTarget(s.Catch.Parameter, nil, true, fileSet, violations)
 			walkStatement(s.Catch.Body, fileSet, violations)
 		}
 		if s.Finally != nil {
@@ -412,15 +530,29 @@ func walkStatement(stmt ast.Statement, fileSet *file.FileSet, violations *[]Viol
 	case *ast.ThrowStatement:
 		walkExpression(s.Argument, fileSet, violations)
 	case *ast.FunctionDeclaration:
-		if s.Function != nil {
-			walkStatement(s.Function.Body, fileSet, violations)
-		}
+		walkFunction(s.Function, fileSet, violations)
 	case *ast.ClassDeclaration:
 		if s.Class != nil {
 			walkClassBody(s.Class, fileSet, violations)
 		}
 	case *ast.LabelledStatement:
 		walkStatement(s.Statement, fileSet, violations)
+	case *ast.WithStatement:
+		walkExpression(s.Object, fileSet, violations)
+		walkStatement(s.Body, fileSet, violations)
+	}
+}
+
+// walkForInto walks the head of a for-in or for-of loop: a declared binding
+// or the name, member or pattern each value is assigned to.
+func walkForInto(into ast.ForInto, fileSet *file.FileSet, violations *[]Violation) {
+	switch i := into.(type) {
+	case *ast.ForIntoVar:
+		walkBinding(i.Binding, fileSet, violations)
+	case *ast.ForDeclaration:
+		walkTarget(i.Target, nil, true, fileSet, violations)
+	case *ast.ForIntoExpression:
+		walkTarget(i.Expression, nil, false, fileSet, violations)
 	}
 }
 
@@ -440,9 +572,7 @@ func walkClassBody(class *ast.ClassLiteral, fileSet *file.FileSet, violations *[
 			}
 		case *ast.MethodDefinition:
 			walkExpression(p.Key, fileSet, violations)
-			if p.Body != nil {
-				walkStatement(p.Body.Body, fileSet, violations)
-			}
+			walkFunction(p.Body, fileSet, violations)
 		case *ast.FieldDefinition:
 			walkExpression(p.Key, fileSet, violations)
 			walkExpression(p.Initializer, fileSet, violations)

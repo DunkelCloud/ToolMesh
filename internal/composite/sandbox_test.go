@@ -16,11 +16,15 @@ package composite
 
 import (
 	"context"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 	"github.com/dop251/goja"
+	"github.com/dop251/goja/token"
 )
 
 // TestSandbox_LockdownRuntimeRuns exercises the LockdownRuntime code path
@@ -82,30 +86,54 @@ func runSandboxed(t *testing.T, code string) any {
 	return r.Value
 }
 
+// globalOnlyNames returns the names of scanBlocklist that are dangerous only
+// as a global, the names the scanner lets pass as the key of a data object.
+func globalOnlyNames() []string {
+	var names []string
+	for name := range scanBlocklist {
+		if !scanPropertyBlocklist[name] {
+			names = append(names, string(name))
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
 // TestSandbox_GlobalNamesUnbound is the runtime side of the narrowed member
 // check: the scanner lets data.require pass because no name that is
-// dangerous only as a global is bound in the sandbox. The global object is
-// the only object on which such a name means the global, and it holds none of
-// them, also when sloppy code reaches it through `this`; so no alias and no
-// computed key the scanner cannot see yields one.
+// dangerous only as a global is bound in the sandbox. It checks the runtime
+// that composite code runs in, as newRuntime builds it with its own globals
+// (params, api, console), and runs the names through Execute without the
+// scan: as a variable and as a key of every value `this` can have. The
+// global object is the only object on which such a name means the global; it
+// holds none of them, and strict code never sees it as `this`.
 func TestSandbox_GlobalNamesUnbound(t *testing.T) {
-	rt := goja.New()
-	LockdownRuntime(rt)
-	InstallTextCodecs(rt)
-	viaThis, err := rt.RunString(`(function () { return this; })()`) // sloppy: the global object
+	var (
+		calls   int
+		mu      sync.Mutex
+		events  []AuditEvent
+		console []string
+	)
+	rt, err := newRuntime(context.Background(), "test", []string{"probe"}, mockExecutor(nil), nil,
+		&calls, MaxAPICalls, &mu, &events, &console)
 	if err != nil {
 		t.Fatal(err)
 	}
-	global := viaThis.ToObject(rt)
-	for name := range scanBlocklist {
-		if scanPropertyBlocklist[name] {
+	for _, name := range globalOnlyNames() {
+		if v := rt.GlobalObject().Get(name); v != nil && !goja.IsUndefined(v) {
+			t.Errorf("global %s is bound in the composite runtime: %v", name, v)
+		}
+	}
+
+	const want = "undefined,undefined,undefined,undefined"
+	for _, name := range globalOnlyNames() {
+		if keyword, _ := token.IsKeyword(name); keyword != 0 { // import: a reserved word, never a variable
 			continue
 		}
-		if v := rt.GlobalObject().Get(string(name)); v != nil {
-			t.Errorf("global %s is bound after lockdown: %v", name, v)
-		}
-		if v := global.Get(string(name)); v != nil && !goja.IsUndefined(v) {
-			t.Errorf("this.%s is bound after lockdown: %v", name, v)
+		code := `const forms = [this, (function () { return this; })(), (() => this)()];` +
+			`return [typeof ` + name + `, ...forms.map(o => o == null ? "undefined" : typeof o[` + strconv.Quote(name) + `])].join(",");`
+		if got := runSandboxed(t, code); got != want {
+			t.Errorf("%s: typeof as a variable and on this = %v, want %s", name, got, want)
 		}
 	}
 }

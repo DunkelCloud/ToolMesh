@@ -539,6 +539,35 @@ func TestCodeRunner_DataKeyNamedLikeGlobal(t *testing.T) {
 	}
 }
 
+// TestCodeRunner_ThisIsNotTheGlobalObject pins what lets the static analysis
+// pass data.require: a script runs in strict mode, so no form of `this`
+// yields the global object, and no value `this` can have carries one of the
+// names that are dangerous only as a global. The names are read through a
+// computed key, which the static analysis does not see.
+func TestCodeRunner_ThisIsNotTheGlobalObject(t *testing.T) {
+	runner := newTestCodeRunner(t, &codeRunnerTestBackend{})
+	code := `
+		const names = ["fetch", "XMLHttpRequest", "require", "import", "process",
+			"fs", "os", "child_process", "globalThis", "setTimeout", "setInterval",
+			"setImmediate", "clearTimeout", "clearInterval", "clearImmediate",
+			"window", "self", "global"];
+		const forms = [this, (function () { return this; })(), (() => this)()];
+		const bound = names.filter(n => forms.some(o => o != null && typeof o[n] !== "undefined"));
+		return forms.map(o => typeof o).join(",") + ";" + bound.join(",");
+	`
+	result, err := runner.Execute(testCtx(), code)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	text := extractText(t, result)
+	if result.IsError {
+		t.Fatalf("script refused: %s", text)
+	}
+	if want := `"undefined,undefined,undefined;"`; text != want {
+		t.Errorf("result = %s, want %s", text, want)
+	}
+}
+
 func TestCodeRunner_MultipleCallsResultFormat(t *testing.T) {
 	mb := &codeRunnerTestBackend{}
 	runner := newTestCodeRunner(t, mb)

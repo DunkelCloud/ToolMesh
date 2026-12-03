@@ -420,7 +420,11 @@ for the full narrative and details.
   the sandbox binds none of these globals. `constructor`, `__proto__`,
   `getOwnPropertyDescriptor`, `getOwnPropertyDescriptors` and `Reflect` stay
   refused on every object, now also as a template key (``obj[`constructor`]``).
-  See [Code Mode](docs/architecture.md#1-code-mode).
+  The static analysis now also reads the heads of `for` loops, default values
+  of parameters and destructuring patterns, which it skipped until now:
+  `const {constructor: c} = obj`, `const {require: r} = this` and
+  `function f(a = fetch)` are refused like `obj.constructor`, `this.require`
+  and `fetch`. See [Code Mode](docs/architecture.md#1-code-mode).
 - A policy's refusal in a preflight is no longer logged as the warning
   `policy rejected request`, only at debug level as `policy rejected
   preflight`. Until now one overview of `tell_me_my_rights` wrote a warning

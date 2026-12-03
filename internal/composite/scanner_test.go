@@ -195,7 +195,7 @@ func TestScanCode_MemberAccessBypass(t *testing.T) {
 		{"nested async function", "const f = async function() { return 1; };\nreturn await f();", false},
 		{"brace in a string and a comment", "const s = \"})();\"; // })();\nreturn s;", false},
 		{"brace in a template", "return `})(); (async function(){`;", false},
-		{"non-ASCII text and CRLF", "const s = \"Grüße € 😀\";\r\nreturn s;\r\n", false},
+		{"non-ASCII text and CRLF", "const s = \"naïve café € 😀\";\r\nreturn s;\r\n", false},
 		// Destructuring a global name out of a data object reads data.
 		{"object pattern composer require", `const {require: deps} = pkg;`, false},
 		{"object pattern device os", `const {os: platform} = device;`, false},

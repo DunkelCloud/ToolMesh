@@ -34,6 +34,11 @@ type ToolDescriptor struct {
 	// that every backend with a declared check carries (DADL spec §4.6):
 	// ranked, one per backend, those would crowd out the real tools.
 	Unranked bool `json:"-"`
+	// Annotations are behavior hints that ToolMesh passes on for the tool
+	// as they are: those an MCP server declared, kept only for a backend
+	// whose hints the operator trusts (backends.yaml trust_annotations).
+	// nil for every other tool; the hints of a DADL tool follow from Access.
+	Annotations *ToolAnnotations `json:"-"`
 }
 
 // ToolResult holds the result of a tool execution.

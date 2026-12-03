@@ -72,6 +72,9 @@ func requestGrantToolDefinition() ToolDefinition {
 			},
 			schemaKeyRequired: []string{argNameKit, argNameReason},
 		},
+		// Files a request that a person decides on: it adds a record,
+		// changes nothing else, and stays inside ToolMesh.
+		Annotations: &backend.ToolAnnotations{ReadOnlyHint: new(false), DestructiveHint: new(false), OpenWorldHint: new(false)},
 	}
 }
 

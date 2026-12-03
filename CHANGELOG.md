@@ -188,6 +188,24 @@ for the full narrative and details.
 
 ### Added
 
+- Tool annotations. `tools/list` gives the tools the MCP behavior hints
+  (`readOnlyHint`, `destructiveHint`, `openWorldHint`) by which a client
+  decides whether to ask its user before a call. `discover_tools` and
+  `tell_me_my_rights` are read-only; `execute_code`, `request_grant`,
+  `upload_file` and `create_upload_url` are not. A tool under
+  `expose_tools` gets the hints of its DADL `access` class: `read` is
+  read-only; `write` is not, and keeps the protocol's default,
+  destructive, since DADLs classify updates and deletions as `write` as
+  well; `admin` and `dangerous` are destructive; other classes and tools
+  without one get none. A client that asks before every tool not marked
+  read-only, as ChatGPT does, no longer asks before the read-only ones,
+  also not before one that sends its input outside, such as a web search;
+  leave such a tool out of `expose_tools` where the user should be asked.
+  The hints an MCP
+  server backend declares for its own tools are passed on only for an
+  entry with `trust_annotations: true` in `backends.yaml`, since a tool
+  marked read-only can run without the user being asked. See
+  [Tool annotations](docs/configuration.md#tool-annotations).
 - `users.yaml` and `apikeys.yaml` are applied without a restart. ToolMesh
   reads both every 5 seconds and puts a change in force once two reads agree
   on it: a removed or disabled user, or a removed key, stops working with
@@ -479,6 +497,17 @@ for the full narrative and details.
   sees the same value as before for every value that is not refused (see
   Security). No DADL in the registry relies on the old encoding. See
   [Requests to REST backends](docs/configuration.md#requests-to-rest-backends).
+- A tool under `expose_tools` whose name is the name of one of ToolMesh's
+  own tools, such as `execute_code` or `upload_file`, is listed under its
+  full name, `<backend>_<tool>`, and the log warns once. Until now
+  `tools/list` carried the name twice, and a call of the name reached the
+  promoted tool instead of the built-in one. A promoted tool whose full
+  name is itself the name of a built-in tool, such as the tool `code` of a
+  backend or unit named `execute`, is no longer listed, and the log warns
+  once: until now `tools/list` listed it as `code`, or as a second
+  `execute_code`, while a call of it reached the built-in tool. See
+  [Tool annotations](docs/configuration.md#tool-annotations).
+
 - A policy's refusal in a preflight is no longer logged as the warning
   `policy rejected request`, only at debug level as `policy rejected
   preflight`. Until now one overview of `tell_me_my_rights` wrote a warning

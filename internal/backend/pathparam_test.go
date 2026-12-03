@@ -413,7 +413,7 @@ func TestRESTAdapter_PathParamWireFormSigV4(t *testing.T) {
 			}
 		}
 	}
-	creds := &testCredStore{creds: map[string]string{glAccessKey: "AKIDEXAMPLE", glSecretKey: "test-signing-key"}}
+	creds := &testCredStore{creds: map[string]string{glAccessKey: "AKIDPATHEXAMPLE", glSecretKey: "test-signing-key"}}
 
 	ppCheckWireForms(t, newSpec("s3"), creds, []ppWireCase{
 		{object, map[string]any{glBucket: glBkt, glKey: "dir/(1)*.txt"}, "/bkt/dir/%281%29%2A.txt"},

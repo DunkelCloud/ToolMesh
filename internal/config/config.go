@@ -42,6 +42,11 @@ const maxLoginFailureWindow = 30 * 24 * 60 * 60
 const (
 	// defaultCodeMaxConcurrent bounds parallel execute_code runs.
 	defaultCodeMaxConcurrent = 16
+	// defaultCodeMemoryLimit is the memory, in MB, of one script run.
+	defaultCodeMemoryLimit = 512
+	// minCodeMemoryLimit is the smallest memory limit of a script run, in
+	// MB: below it, the runtime alone comes close to the limit.
+	minCodeMemoryLimit = 32
 	// defaultDCRClientTTL keeps a client that never obtained a token for a day.
 	defaultDCRClientTTL = 24 * 60 * 60
 	// minDCRClientTTL leaves time for registration, login and code exchange.
@@ -126,9 +131,15 @@ type Config struct {
 	CodeTimeout int
 
 	// CodeMaxConcurrent bounds the execute_code runs in progress at once;
-	// 0 removes the bound. Each run holds a JavaScript runtime without a
-	// memory limit of its own. TOOLMESH_CODE_MAX_CONCURRENT, default 16.
+	// 0 removes the bound. Each run is a process of its own, which may use
+	// up to CodeMemoryLimit. TOOLMESH_CODE_MAX_CONCURRENT, default 16.
 	CodeMaxConcurrent int
+
+	// CodeMemoryLimit is the memory, in MB, that the process of one script
+	// run may use: an execute_code run, a composite tool or a unit tool. A
+	// run that uses more is ended with an error. TOOLMESH_CODE_MEMORY_LIMIT,
+	// default 512, at least 32.
+	CodeMemoryLimit int
 
 	// CodeOnError is how a failed tool call reaches an execute_code script
 	// that does not choose with the on_error argument: "throw" (default),
@@ -458,6 +469,15 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("invalid TOOLMESH_CODE_MAX_CONCURRENT: %d (must be 0 for no limit, or positive)", codeMax)
 	}
 	cfg.CodeMaxConcurrent = codeMax
+
+	codeMemory, err := envIntStrict("TOOLMESH_CODE_MEMORY_LIMIT", defaultCodeMemoryLimit)
+	if err != nil {
+		return nil, err
+	}
+	if codeMemory < minCodeMemoryLimit {
+		return nil, fmt.Errorf("invalid TOOLMESH_CODE_MEMORY_LIMIT: %d (must be at least %d, in MB)", codeMemory, minCodeMemoryLimit)
+	}
+	cfg.CodeMemoryLimit = codeMemory
 
 	// Fail fast on a typo: a value that is neither mode would otherwise
 	// leave the operator on the default while they believe they chose.

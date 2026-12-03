@@ -66,6 +66,21 @@ const toolErrorClass = `(function () {
 // stands for, so a script cannot reach the error chain behind a failure,
 // which can hold more than the caller is meant to see.
 func ToolErrors(rt *goja.Runtime) func(*toolerr.Error) *goja.Object {
+	build := ToolErrorsFromFields(rt)
+	return func(te *toolerr.Error) *goja.Object {
+		// Only a value of the sandbox becomes the property result: goja
+		// would wrap a Go map or slice, and a script must not get hold of
+		// one.
+		result, _ := te.Result.(goja.Value)
+		return build(te.Fields(), result)
+	}
+}
+
+// ToolErrorsFromFields is ToolErrors for a failure that comes as its fields
+// (see toolerr.Error.Fields), as the server hands it to the process a script
+// runs in. The function it returns builds the error from the fields and the
+// result, a value of rt or nil for none.
+func ToolErrorsFromFields(rt *goja.Runtime) func(fields map[string]any, result goja.Value) *goja.Object {
 	errorClass := rt.GlobalObject().Get("Error")
 	var proto *goja.Object
 	if class, err := rt.RunString(toolErrorClass); err == nil {
@@ -75,8 +90,7 @@ func ToolErrors(rt *goja.Runtime) func(*toolerr.Error) *goja.Object {
 		}
 	}
 
-	return func(te *toolerr.Error) *goja.Object {
-		fields := te.Fields()
+	return func(fields map[string]any, result goja.Value) *goja.Object {
 		message, _ := fields[toolerr.FieldMessage].(string)
 
 		var obj *goja.Object
@@ -104,9 +118,7 @@ func ToolErrors(rt *goja.Runtime) func(*toolerr.Error) *goja.Object {
 		}
 		// The result is not enumerable: it can be large, and a script that
 		// returns or serializes the error should not carry it along unasked.
-		// Only a value of the sandbox becomes the property: goja would wrap
-		// a Go map or slice, and a script must not get hold of one.
-		if result, ok := te.Result.(goja.Value); ok {
+		if result != nil {
 			_ = obj.DefineDataProperty(toolerr.FieldResult, result, goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_FALSE)
 		}
 		return obj

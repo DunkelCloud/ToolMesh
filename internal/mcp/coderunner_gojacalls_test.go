@@ -61,7 +61,9 @@ func TestCodeRunner_PromiseSettledByTheScript(t *testing.T) {
 	} {
 		mb := &codeRunnerTestBackend{}
 		runner := newTestCodeRunner(t, mb)
-		ctx, cancel := context.WithTimeout(testCtx(), 300*time.Millisecond)
+		// The run's own time, which begins once its process runs.
+		runner.SetTimeout(300 * time.Millisecond)
+		ctx, cancel := context.WithCancel(testCtx())
 
 		code := `await toolmesh.test_bar({}); ` + strings.Replace(gcSpecies, "%s", body, 1)
 		result, err := runner.ExecuteWithOptions(ctx, code, ExecuteOptions{})

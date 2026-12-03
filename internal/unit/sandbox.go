@@ -17,13 +17,15 @@ package unit
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"regexp"
-	"sync"
+	"slices"
 
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
-	"github.com/DunkelCloud/ToolMesh/internal/composite"
-	"github.com/dop251/goja"
+	"github.com/DunkelCloud/ToolMesh/internal/scriptproc"
+	"github.com/DunkelCloud/ToolMesh/internal/urlredact"
 )
 
 // identifierRE accepts the same identifier shape as JS plus the dash that
@@ -36,43 +38,13 @@ var (
 )
 
 // callDescribe loads the JavaScript source into a sandboxed goja runtime
-// and invokes the top-level describe() function. The returned descriptors
-// have their Name and InputSchema fields populated; Backend stays empty
-// here and is stamped by the caller.
+// and invokes the top-level describe() function, in a process of its own
+// (see scriptproc). The returned descriptors have their Name and InputSchema
+// fields populated; Backend stays empty here and is stamped by the caller.
 func callDescribe(ctx context.Context, unitName, source, sourcePath string, subBackendNames []string) ([]backend.ToolDescriptor, error) {
-	rt := newBareRuntime()
-
-	// Wire context cancellation → goja interrupt.
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-ctx.Done():
-			rt.Interrupt(fmt.Errorf("unit %s: %w", unitName, ctx.Err()))
-		case <-done:
-		}
-	}()
-
-	if _, err := rt.RunString(source); err != nil {
-		return nil, fmt.Errorf("load %s: %w", sourcePath, err)
-	}
-
-	describeVal := rt.Get("describe")
-	if describeVal == nil || goja.IsUndefined(describeVal) || goja.IsNull(describeVal) {
-		return nil, fmt.Errorf("unit %s: %s must define a top-level describe() function", unitName, sourcePath)
-	}
-	describeFn, ok := goja.AssertFunction(describeVal)
-	if !ok {
-		return nil, fmt.Errorf("unit %s: describe is not callable", unitName)
-	}
-
-	result, err := describeFn(goja.Undefined())
+	resolved, err := runUnitJob(ctx, unitJob{Unit: unitName, Source: source, SourcePath: sourcePath, Describe: true}, nil)
 	if err != nil {
-		return nil, fmt.Errorf("unit %s: describe() threw: %w", unitName, err)
-	}
-	resolved, err := composite.ResolvePromise(result)
-	if err != nil {
-		return nil, fmt.Errorf("unit %s: describe() promise: %w", unitName, err)
+		return nil, err
 	}
 
 	descs, err := descriptorsFromDescribeResult(resolved)
@@ -96,10 +68,11 @@ func callDescribe(ctx context.Context, unitName, source, sourcePath string, subB
 }
 
 // callExportedFunction runs the unit's source, looks up the exported
-// function by toolName, and invokes it with the params object. The api.*
-// proxy is installed first so the function can reach its sub-backends. The
-// returned value is the resolved Promise result (or the direct value if the
-// function is synchronous).
+// function by toolName, and invokes it with the params object, in a process
+// of its own (see scriptproc). The api.* proxy is installed first so the
+// function can reach its sub-backends; their calls run here, in the server.
+// The returned value is the resolved Promise result (or the direct value if
+// the function is synchronous).
 func callExportedFunction(
 	ctx context.Context,
 	unitName, source, sourcePath, toolName string,
@@ -110,205 +83,206 @@ func callExportedFunction(
 	if !toolNameRE.MatchString(toolName) {
 		return nil, fmt.Errorf("unit %s: invalid tool name %q", unitName, toolName)
 	}
-
-	rt := newBareRuntime()
-	if err := installAPI(rt, ctx, unitName, subBackends, maxCallDepth, maxAPICalls); err != nil {
+	host, err := newAPIHost(ctx, unitName, subBackends, maxCallDepth, maxAPICalls)
+	if err != nil {
 		return nil, fmt.Errorf("unit %s: install api: %w", unitName, err)
 	}
-
-	// Provide params via a stable global rather than as a function arg so
-	// the wrapper does not have to JSON-encode the params back into JS
-	// source.
 	if params == nil {
 		params = map[string]any{}
 	}
-	if err := rt.Set("__toolmesh_params", params); err != nil {
-		return nil, fmt.Errorf("unit %s: set params: %w", unitName, err)
-	}
-
-	// Wire context cancellation → goja interrupt.
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-ctx.Done():
-			rt.Interrupt(fmt.Errorf("unit %s: %w", unitName, ctx.Err()))
-		case <-done:
-		}
-	}()
-
-	if _, err := rt.RunString(source); err != nil {
-		return nil, fmt.Errorf("unit %s: load %s: %w", unitName, sourcePath, err)
-	}
-
-	fnVal := rt.Get(toolName)
-	if fnVal == nil || goja.IsUndefined(fnVal) || goja.IsNull(fnVal) {
-		return nil, fmt.Errorf("unit %s: tool %q is not exported by %s", unitName, toolName, sourcePath)
-	}
-	if _, ok := goja.AssertFunction(fnVal); !ok {
-		return nil, fmt.Errorf("unit %s: %q is not callable", unitName, toolName)
-	}
-
-	// Wrap the call in an async IIFE so await works regardless of whether
-	// the exported function is async, and so the microtask queue drains
-	// before RunString returns.
-	wrap := fmt.Sprintf(`(async function(){ "use strict"; return await %s(__toolmesh_params); })()`, toolName)
-	val, err := rt.RunString(wrap)
+	paramsJSON, err := json.Marshal(params)
 	if err != nil {
-		if interrupt, ok := composite.Interrupted(err); ok {
-			return nil, fmt.Errorf("unit %s: interrupted: %s", unitName, interrupt.Value())
-		}
-		// The exception stays the cause: the unit's code is the operator's
-		// own, not a caller's, and the error a sub-backend call failed with
-		// is reached through it, also by the URL redaction of the executor.
-		return nil, fmt.Errorf("unit %s: %s threw: %w", unitName, toolName, err)
+		return nil, fmt.Errorf("unit %s: parameters have no JSON form: %w", unitName, err)
 	}
-	resolved, err := composite.ResolvePromise(val)
-	if err != nil {
-		return nil, fmt.Errorf("unit %s: %s: %w", unitName, toolName, err)
+	job := unitJob{
+		Unit:       unitName,
+		Source:     source,
+		SourcePath: sourcePath,
+		Tool:       toolName,
+		Params:     paramsJSON,
+		Subs:       host.toolNames(),
 	}
-	return resolved, nil
+	return runUnitJob(ctx, job, host)
 }
 
-// newBareRuntime returns a locked-down goja runtime with console.log
-// captured into stderr-equivalent (slog at debug level via a no-op stub
-// here — wiring to the real logger happens in installAPI when a logger
-// is in scope).
-func newBareRuntime() *goja.Runtime {
-	rt := goja.New()
-	// Cap JS call-stack depth so unbounded recursion throws a catchable
-	// RangeError instead of growing the runtime stack toward an OOM.
-	rt.SetMaxCallStackSize(maxJSCallStackDepth)
-	composite.LockdownRuntime(rt)
-	composite.InstallTextCodecs(rt)
-
-	// Minimal console — discards output. Units that need to log should
-	// surface signals via _meta or return values instead.
-	consoleObj := rt.NewObject()
-	_ = consoleObj.Set("log", func(_ goja.FunctionCall) goja.Value { return goja.Undefined() })
-	_ = consoleObj.Set("error", func(_ goja.FunctionCall) goja.Value { return goja.Undefined() })
-	_ = consoleObj.Set("warn", func(_ goja.FunctionCall) goja.Value { return goja.Undefined() })
-	_ = rt.Set("console", consoleObj)
-
-	return rt
+// runUnitJob runs job in a process of its own and returns the resolved value
+// it ended with. host answers its api.* calls; nil for a job that makes
+// none.
+func runUnitJob(ctx context.Context, job unitJob, host *apiHost) (any, error) {
+	call := func(string, json.RawMessage) any { return unitReply{Message: "no api calls here"} }
+	if host != nil {
+		call = host.answer
+	}
+	raw, err := scriptproc.Run(ctx, jobUnit, job, scriptproc.Host{Call: call})
+	if err != nil {
+		if errors.Is(err, scriptproc.ErrStopped) && ctx.Err() != nil {
+			return nil, fmt.Errorf("unit %s: interrupted: unit %s: %w", job.Unit, job.Unit, ctx.Err())
+		}
+		return nil, fmt.Errorf("unit %s: %w", job.Unit, err)
+	}
+	var end unitEnd
+	if err := json.Unmarshal(raw, &end); err != nil {
+		return nil, fmt.Errorf("unit %s: read how the script ended: %w", job.Unit, err)
+	}
+	if end.Error != "" {
+		return nil, host.failure(end)
+	}
+	if len(end.Value) == 0 {
+		return nil, nil
+	}
+	v, err := scriptproc.DecodeValue(end.Value)
+	if err != nil {
+		return nil, fmt.Errorf("unit %s: read the result: %w", job.Unit, err)
+	}
+	return v, nil
 }
 
-// installAPI populates api.<sub>.<tool>(args) bindings for every entry in
-// subBackends. A shared depth counter enforces maxCallDepth across all
-// api.* calls in this invocation, matching the call-stack-tracking
-// semantics required by the unit-backends architecture.
-func installAPI(
-	rt *goja.Runtime,
-	ctx context.Context,
-	unitName string,
-	subBackends map[string]backend.ToolBackend,
-	maxCallDepth, maxAPICalls int,
-) error {
-	apiObj := rt.NewObject()
+// apiHost is the server's side of the api.<sub>.<tool>(args) bindings of one
+// unit invocation: it runs the calls on the sub-backends. A shared depth
+// counter enforces maxCallDepth across all api.* calls in this invocation,
+// matching the call-stack-tracking semantics required by the unit-backends
+// architecture. The process could send anything, should the script have
+// found a flaw in the engine: every call is checked here.
+type apiHost struct {
+	ctx          context.Context
+	unitName     string
+	subBackends  map[string]backend.ToolBackend
+	tools        map[string]map[string]bool // sub-backend name → its bound tools
+	maxCallDepth int
+	maxAPICalls  int
 
-	var (
-		mu        sync.Mutex
-		callDepth int
-		callCount int
-	)
+	callDepth int
+	callCount int
+	// failures are the errors of the failed calls, each wrapped as the
+	// script saw it; a reply names one by its position, counted from 1.
+	failures []error
+}
 
+// newAPIHost lists the tools of every sub-backend that can be bound as
+// api.<sub>.<tool>.
+func newAPIHost(ctx context.Context, unitName string, subBackends map[string]backend.ToolBackend, maxCallDepth, maxAPICalls int) (*apiHost, error) {
+	h := &apiHost{
+		ctx:          ctx,
+		unitName:     unitName,
+		subBackends:  subBackends,
+		tools:        make(map[string]map[string]bool, len(subBackends)),
+		maxCallDepth: maxCallDepth,
+		maxAPICalls:  maxAPICalls,
+	}
 	for subName, sub := range subBackends {
 		if !subBackendNameRE.MatchString(subName) {
-			return fmt.Errorf("invalid sub-backend name %q", subName)
+			return nil, fmt.Errorf("invalid sub-backend name %q", subName)
 		}
-		subObj := rt.NewObject()
-		subBackend := sub // capture
-		owner := subName  // capture
-
-		// Discover the sub-backend's tools so we can bind each one as
-		// a callable on the sub-namespace.
-		tools, err := subBackend.ListTools(ctx)
+		// Discover the sub-backend's tools so each one is bound as a
+		// callable on the sub-namespace.
+		tools, err := sub.ListTools(ctx)
 		if err != nil {
-			return fmt.Errorf("list tools on sub-backend %q: %w", owner, err)
+			return nil, fmt.Errorf("list tools on sub-backend %q: %w", subName, err)
 		}
+		bound := make(map[string]bool, len(tools))
 		for _, td := range tools {
-			toolName := td.Name // capture
-			if !toolNameRE.MatchString(toolName) {
-				// Sub-backends may expose tool names with chars we
-				// cannot bind as JS identifiers. We still bind via
-				// computed property names (apiObj.Set works regardless),
-				// but skip if it is an unsafe shape.
-				continue
-			}
-			_ = subObj.Set(toolName, makeAPICall(rt, ctx, unitName, owner, toolName, subBackend, &mu, &callDepth, &callCount, maxCallDepth, maxAPICalls))
-		}
-		if err := apiObj.Set(subName, subObj); err != nil {
-			return fmt.Errorf("bind api.%s: %w", subName, err)
-		}
-	}
-
-	return rt.Set("api", apiObj)
-}
-
-// makeAPICall returns the JS-callable function that, when invoked, executes
-// one tool on the named sub-backend. Depth bookkeeping is enforced inside
-// the closure so a single invocation budget is shared across every api.*
-// call in this run.
-func makeAPICall(
-	rt *goja.Runtime,
-	ctx context.Context,
-	unitName, subName, toolName string,
-	sub backend.ToolBackend,
-	mu *sync.Mutex,
-	callDepth, callCount *int,
-	maxCallDepth, maxAPICalls int,
-) func(call goja.FunctionCall) goja.Value {
-	return func(call goja.FunctionCall) goja.Value {
-		mu.Lock()
-		*callDepth++
-		*callCount++
-		depth := *callDepth
-		count := *callCount
-		mu.Unlock()
-		defer func() {
-			mu.Lock()
-			*callDepth--
-			mu.Unlock()
-		}()
-
-		if depth > maxCallDepth {
-			panic(rt.NewGoError(fmt.Errorf("unit %s: api.%s.%s: max call depth %d exceeded", unitName, subName, toolName, maxCallDepth)))
-		}
-		if count > maxAPICalls {
-			panic(rt.NewGoError(fmt.Errorf("unit %s: api.%s.%s: exceeded %d api.* calls per invocation", unitName, subName, toolName, maxAPICalls)))
-		}
-		if err := ctx.Err(); err != nil {
-			panic(rt.NewGoError(fmt.Errorf("unit %s: api.%s.%s: %w", unitName, subName, toolName, err)))
-		}
-
-		var params map[string]any
-		if len(call.Arguments) > 0 {
-			exp := call.Arguments[0].Export()
-			if m, ok := exp.(map[string]any); ok {
-				params = m
+			// Sub-backends may expose tool names with chars that cannot be
+			// bound as JS identifiers; those are skipped.
+			if toolNameRE.MatchString(td.Name) {
+				bound[td.Name] = true
 			}
 		}
-		if params == nil {
-			params = map[string]any{}
-		}
-
-		result, err := sub.Execute(ctx, toolName, params)
-		if err != nil {
-			panic(rt.NewGoError(fmt.Errorf("unit %s: api.%s.%s: %w", unitName, subName, toolName, err)))
-		}
-		// Marshal result through JSON so the JS side sees a plain object
-		// rather than a Go-typed wrapper that goja exposes inconsistently.
-		raw, err := json.Marshal(result)
-		if err != nil {
-			panic(rt.NewGoError(fmt.Errorf("unit %s: api.%s.%s: marshal result: %w", unitName, subName, toolName, err)))
-		}
-		var generic any
-		if err := json.Unmarshal(raw, &generic); err != nil {
-			panic(rt.NewGoError(fmt.Errorf("unit %s: api.%s.%s: unmarshal result: %w", unitName, subName, toolName, err)))
-		}
-		return rt.ToValue(generic)
+		h.tools[subName] = bound
 	}
+	return h, nil
 }
+
+// toolNames lists the bound tools per sub-backend, for the process.
+func (h *apiHost) toolNames() map[string][]string {
+	out := make(map[string][]string, len(h.tools))
+	for sub, tools := range h.tools {
+		out[sub] = slices.Sorted(maps.Keys(tools))
+	}
+	return out
+}
+
+// answer runs one api.<sub>.<tool>(args) call of the process.
+func (h *apiHost) answer(name string, args json.RawMessage) any {
+	var call unitAPICall
+	if name != unitCallAPI || json.Unmarshal(args, &call) != nil || !h.tools[call.Sub][call.Tool] {
+		return unitReply{Message: fmt.Sprintf("unit %s: no such api call", h.unitName)}
+	}
+	subName, toolName := call.Sub, call.Tool
+
+	h.callDepth++
+	h.callCount++
+	defer func() { h.callDepth-- }()
+	if h.callDepth > h.maxCallDepth {
+		return unitReply{Message: fmt.Sprintf("unit %s: api.%s.%s: max call depth %d exceeded", h.unitName, subName, toolName, h.maxCallDepth)}
+	}
+	if h.callCount > h.maxAPICalls {
+		return unitReply{Message: fmt.Sprintf("unit %s: api.%s.%s: exceeded %d api.* calls per invocation", h.unitName, subName, toolName, h.maxAPICalls)}
+	}
+	if err := h.ctx.Err(); err != nil {
+		return h.fail(fmt.Errorf("unit %s: api.%s.%s: %w", h.unitName, subName, toolName, err))
+	}
+
+	params := map[string]any{}
+	if len(call.Params) > 0 {
+		v, err := scriptproc.DecodeValue(call.Params)
+		m, ok := v.(map[string]any)
+		if err != nil || !ok {
+			return unitReply{Message: fmt.Sprintf("unit %s: api.%s.%s: the arguments could not be read", h.unitName, subName, toolName)}
+		}
+		params = m
+	}
+
+	result, err := h.subBackends[subName].Execute(h.ctx, toolName, params)
+	if err != nil {
+		return h.fail(fmt.Errorf("unit %s: api.%s.%s: %w", h.unitName, subName, toolName, err))
+	}
+	// Marshal result through JSON so the JS side sees a plain object
+	// rather than a Go-typed wrapper that goja exposes inconsistently.
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return h.fail(fmt.Errorf("unit %s: api.%s.%s: marshal result: %w", h.unitName, subName, toolName, err))
+	}
+	var generic any
+	if err := json.Unmarshal(raw, &generic); err != nil {
+		return h.fail(fmt.Errorf("unit %s: api.%s.%s: unmarshal result: %w", h.unitName, subName, toolName, err))
+	}
+	return unitReply{Value: generic}
+}
+
+// fail answers a call that failed with err, which the host keeps: should the
+// function throw it, the invocation's error has err as its cause.
+func (h *apiHost) fail(err error) unitReply {
+	h.failures = append(h.failures, err)
+	return unitReply{Message: err.Error(), Failure: len(h.failures)}
+}
+
+// failure is the error of an invocation that ended as end says. When the
+// function threw the error of a failed api.* call, that error is the cause,
+// so that it is reached through the invocation's error, also by the URL
+// redaction of the executor; the unit's code is the operator's own, not a
+// caller's. Otherwise a URL of a failed call is cut from the text here.
+func (h *apiHost) failure(end unitEnd) error {
+	if h == nil || len(h.failures) == 0 {
+		return errors.New(end.Error)
+	}
+	if end.Thrown > 0 && end.Thrown <= len(h.failures) {
+		return &unitError{text: end.Error, causes: []error{h.failures[end.Thrown-1]}}
+	}
+	return errors.New(urlredact.URLErrors(&unitError{text: end.Error, causes: h.failures}).Error())
+}
+
+// unitError is the error of a unit invocation as its process reported it,
+// with the errors of the failed api.* calls behind it.
+type unitError struct {
+	text   string
+	causes []error
+}
+
+// Error returns the text.
+func (e *unitError) Error() string { return e.text }
+
+// Unwrap returns the causes.
+func (e *unitError) Unwrap() []error { return e.causes }
 
 // descriptorsFromDescribeResult validates the JS-side describe() output
 // and converts it to ToolDescriptors. The expected shape is

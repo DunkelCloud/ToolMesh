@@ -47,6 +47,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/health"
 	"github.com/DunkelCloud/ToolMesh/internal/mcp"
 	"github.com/DunkelCloud/ToolMesh/internal/metrics"
+	"github.com/DunkelCloud/ToolMesh/internal/scriptproc"
 	"github.com/DunkelCloud/ToolMesh/internal/telemetry"
 	"github.com/DunkelCloud/ToolMesh/internal/tsdef"
 	"github.com/DunkelCloud/ToolMesh/internal/unit"
@@ -55,6 +56,10 @@ import (
 )
 
 func main() {
+	// A process this binary started to run a script in does that and
+	// nothing else: no configuration, no logging, no listener.
+	scriptproc.RunWorkerIfAsked()
+
 	// Load configuration
 	cfg, err := config.Load()
 	if err != nil {
@@ -101,12 +106,18 @@ func main() {
 		"transport", cfg.Transport,
 	)
 
-	// Apply a soft heap limit if configured. The goja sandboxes (composite,
-	// code-mode, unit, gate policies) have no per-runtime memory cap, so a
-	// runaway allocation grows the Go heap until the kernel OOM-kills the
-	// process. A soft limit makes the GC reclaim and throttle before that
-	// point; pair it with a container memory limit (docker-compose mem_limit /
-	// GOMEMLIMIT) so an overshoot terminates only a restartable container.
+	// Scripts (execute_code, composite and unit tools) run in processes of
+	// their own, each with this memory limit.
+	if err := scriptproc.SetMemoryLimit(int64(cfg.CodeMemoryLimit) << 20); err != nil {
+		logger.Error("invalid memory limit of a script run", "error", err)
+		os.Exit(1)
+	}
+
+	// Apply a soft heap limit to the server process if configured. A soft
+	// limit makes the GC reclaim and throttle before the container's memory
+	// limit; pair it with a container memory limit (docker-compose
+	// mem_limit / GOMEMLIMIT) so an overshoot terminates only a restartable
+	// container.
 	if v := os.Getenv("TOOLMESH_MEM_LIMIT_BYTES"); v != "" {
 		if n, parseErr := strconv.ParseInt(v, 10, 64); parseErr == nil && n > 0 {
 			debug.SetMemoryLimit(n)

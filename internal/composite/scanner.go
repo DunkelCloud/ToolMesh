@@ -129,10 +129,8 @@ func ScanCode(code, compositeName string) ([]Violation, error) {
 	program, err := parser.ParseFile(fileSet, compositeName, wrappedCode, 0)
 	if err != nil {
 		var list parser.ErrorList
-		if errors.As(err, &list) {
-			for _, e := range list {
-				e.Position.Line = scriptLine(e.Position.Line)
-			}
+		if errors.As(err, &list) && len(list) > 0 {
+			err = &syntaxError{list: list}
 		}
 		return nil, fmt.Errorf("parse composite %s: %w", compositeName, err)
 	}
@@ -154,6 +152,38 @@ func scriptLine(line int) int {
 		return line - scriptPrefixLines
 	}
 	return line
+}
+
+// syntaxError is the parser's error for a script, with the lines of the
+// script rather than of the function WrapScript puts around it.
+type syntaxError struct {
+	list parser.ErrorList
+}
+
+// Error describes the first error, as the parser does, and how many more
+// there are.
+func (e *syntaxError) Error() string {
+	text := syntaxErrorText(e.list[0])
+	if len(e.list) > 1 {
+		text = fmt.Sprintf("%s (and %d more errors)", text, len(e.list)-1)
+	}
+	return text
+}
+
+// Unwrap returns the parser's errors.
+func (e *syntaxError) Unwrap() error { return e.list }
+
+// syntaxErrorText is the text of one parser error at its line of the script.
+func syntaxErrorText(e *parser.Error) string {
+	if e.File == nil {
+		return e.Message
+	}
+	name := e.File.Name()
+	if name == "" {
+		name = "(anonymous)"
+	}
+	pos := e.File.Position(e.Offset)
+	return fmt.Sprintf("%s: Line %d:%d %s", name, scriptLine(pos.Line), pos.Column, e.Message)
 }
 
 // checkWrapper reports a script that closes the function it runs in.

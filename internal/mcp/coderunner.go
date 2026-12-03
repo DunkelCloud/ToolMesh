@@ -30,9 +30,9 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
 	"github.com/DunkelCloud/ToolMesh/internal/composite"
 	"github.com/DunkelCloud/ToolMesh/internal/config"
-	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 	"github.com/DunkelCloud/ToolMesh/internal/executor"
 	"github.com/DunkelCloud/ToolMesh/internal/metrics"
+	"github.com/DunkelCloud/ToolMesh/internal/scriptproc"
 	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 	"github.com/DunkelCloud/ToolMesh/internal/toolindex"
 	"github.com/DunkelCloud/ToolMesh/internal/tsdef"
@@ -140,10 +140,9 @@ type CodeRunner struct {
 	coercer  *tsdef.Coercer
 	logger   *slog.Logger
 	timeout  time.Duration // wall-clock budget for one Execute; 0 → codeTimeout
-	// slots bounds the runs in progress; nil means no bound. Each run holds
-	// its own goja runtime, and goja has no memory limit, so this bound,
-	// together with the timeout, the call cap and the stack cap, is what
-	// keeps parallel scripts from exhausting the process memory.
+	// slots bounds the runs in progress; nil means no bound. Each run is a
+	// process of its own with a memory limit (see scriptproc), so this bound
+	// times that limit is the memory parallel scripts may take.
 	slots chan struct{}
 	// slotWait overrides codeSlotWait; 0 uses the default.
 	slotWait time.Duration
@@ -484,466 +483,47 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 			}},
 		}, nil
 	}
-	throws := onError == OnErrorThrow
 
-	// Static analysis: scan code-mode submissions for forbidden patterns. A
-	// script the scan cannot parse is refused, not run unscanned; the runtime
-	// below parses the same text (composite.WrapScript) and would fail on it
-	// too.
-	violations, err := composite.ScanCode(code, "execute_code")
-	if err != nil {
-		cause := errors.Unwrap(err) // the parser's error, without the composite prefix
-		if cause == nil {
-			cause = err
-		}
-		return &backend.ToolResult{
-			IsError: true,
-			Content: []any{map[string]any{
-				contentKeyType: contentKeyText,
-				contentKeyText: fmt.Sprintf("execute_code: the script does not parse: %v", cause),
-			}},
-		}, nil
-	}
-	if len(violations) > 0 {
-		msgs := make([]string, 0, len(violations))
-		for _, v := range violations {
-			msgs = append(msgs, fmt.Sprintf("line %d: %s", v.Line, v.Message))
-		}
-		return &backend.ToolResult{
-			IsError: true,
-			Content: []any{map[string]any{
-				contentKeyType: contentKeyText,
-				contentKeyText: fmt.Sprintf("execute_code: static analysis found forbidden patterns:\n%s", strings.Join(msgs, "\n")),
-			}},
-		}, nil
-	}
-
-	// The tool set this run sees, taken once, before the preflight reads
-	// the names the script uses: a hot reload while the script runs reaches
-	// the next script, not this one.
+	// The tool set this run sees, taken once, before the script is
+	// checked: a hot reload while the script runs reaches the next script,
+	// not this one.
 	view := r.currentView(ctx)
-
-	// Hint preconditions, before anything runs: a script that names a tool
-	// whose backend hint the caller has yet to receive is refused here with
-	// the hint, so that it does not stop halfway at that call.
-	if r.executor != nil {
-		if refusal := r.executor.HintPreflight(ctx, view.namedTools(code), opts.Proofs); refusal != "" {
-			return &backend.ToolResult{
-				IsError: true,
-				Content: []any{map[string]any{
-					contentKeyType: contentKeyText,
-					contentKeyText: refusal,
-				}},
-			}, nil
-		}
-	}
 
 	release, err := r.acquireSlot(ctx)
 	if err != nil {
 		r.logger.WarnContext(ctx, "execute_code refused", outcomeError, err)
-		return &backend.ToolResult{
-			IsError: true,
-			Content: []any{map[string]any{
-				contentKeyType: contentKeyText,
-				contentKeyText: err.Error(),
-			}},
-		}, nil
+		return textResult(err.Error()), nil
 	}
 	defer release()
 
+	// The script runs in a process of its own (see scriptproc), which ends
+	// when the script passes a limit of the run; this server answers its
+	// toolmesh.* calls. The process parses and checks the script first, and
+	// the run's scan step decides whether it runs.
+	run := &codeRun{
+		r:      r,
+		code:   code,
+		view:   view,
+		opts:   opts,
+		throws: onError == OnErrorThrow,
+		failed: map[failedCall]struct{}{},
+	}
+	proc, err := scriptproc.Start(ctx, jobCode, run.job())
+	if err != nil {
+		r.logger.ErrorContext(ctx, "execute_code: the script process did not start", outcomeError, err)
+		return nil, fmt.Errorf("execute_code: %w", err)
+	}
+	defer proc.Close()
+
+	// The run's time begins once its process runs.
 	timeout := r.timeout
 	if timeout <= 0 {
 		timeout = codeTimeout
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-
-	var (
-		callCount int
-		mu        sync.Mutex
-		results   []any
-		console   []string
-		failed    = map[failedCall]struct{}{}
-		stopped   any // what the run was stopped for: a *hintStop or errCallLimit
-	)
-	// stoppedRun is the error of the run's stop, nil if there was none: a
-	// call refused for want of a hint proof, or more calls than a run may
-	// make. The interrupt that carries the stop takes effect at the next
-	// step of the script. When goja itself called the function that stopped
-	// the run, as a promise reaction, as a getter of the return value or of
-	// another call's arguments, there may be none: the run looks here as
-	// well, and makes no further call.
-	stoppedRun := func() error {
-		mu.Lock()
-		defer mu.Unlock()
-		if stopped == nil {
-			return nil
-		}
-		return stoppedFor(stopped)
-	}
-
-	rt := goja.New()
-	// Cap JS call-stack depth so unbounded recursion throws a catchable
-	// RangeError instead of growing the runtime stack toward an OOM.
-	rt.SetMaxCallStackSize(maxJSCallStackDepth)
-	composite.LockdownRuntime(rt)
-	composite.InstallTextCodecs(rt)
-	// What argument and return values are read with, taken before the
-	// script runs: the script can change the intrinsics.
-	sandbox := newScriptSandbox(rt)
-
-	// Set up console.log
-	consoleObj := rt.NewObject()
-	_ = consoleObj.Set("log", func(call goja.FunctionCall) goja.Value {
-		parts := make([]string, 0, len(call.Arguments))
-		for _, arg := range call.Arguments {
-			parts = append(parts, arg.String())
-		}
-		mu.Lock()
-		console = append(console, fmt.Sprint(parts))
-		mu.Unlock()
-		return goja.Undefined()
-	})
-	if err := rt.Set("console", consoleObj); err != nil {
-		return nil, fmt.Errorf("execute_code: set console: %w", err)
-	}
-
-	// failCall hands a failed call to the script and lists it in the response.
-	// The entry carries what such an entry has always carried, plus the
-	// failure in structured form. With on_error "throw" the call rejects
-	// with that failure as a ToolError; with "return" it resolves to
-	// returned(), the value it resolved to before the ToolError existed,
-	// and the failure counts as swallowed should the script run to its end.
-	newToolError := composite.ToolErrors(rt)
-	// thrown are the ToolErrors this run threw, each with its text as the
-	// gateway wrote it: once a script has caught the error object, what
-	// that object says is in the script's hands.
-	var thrown []thrownError
-	// unhandled are the promises that are rejected while nothing handles
-	// the rejection. A failed call inside a promise the script never awaits
-	// (items.forEach(async ...)) ends up here and stays: the script runs to
-	// its end without the failure and without the data.
-	unhandled := map[*goja.Promise]struct{}{}
-	rt.SetPromiseRejectionTracker(func(p *goja.Promise, op goja.PromiseRejectionOperation) {
-		if op == goja.PromiseRejectionReject {
-			unhandled[p] = struct{}{}
-			return
-		}
-		delete(unhandled, p)
-	})
-	failCall := func(entry map[string]any, te *toolerr.Error, swallowed failedCall, returned func() goja.Value) goja.Value {
-		fields := te.Fields()
-		entry[resultKeyToolError] = fields
-		mu.Lock()
-		results = append(results, entry)
-		if !throws {
-			failed[swallowed] = struct{}{}
-		}
-		mu.Unlock()
-		if !throws {
-			return returned()
-		}
-		jsErr := newToolError(te)
-		text, _ := fields[toolerr.FieldMessage].(string)
-		mu.Lock()
-		thrown = append(thrown, thrownError{obj: jsErr, text: toolerr.Name + ": " + text})
-		mu.Unlock()
-		panic(jsErr)
-	}
-
-	// stop ends the run on reason with an interrupt, which a script cannot
-	// catch, and keeps the reason for stoppedRun.
-	stop := func(reason any) goja.Value {
-		mu.Lock()
-		if stopped == nil {
-			stopped = reason
-		}
-		mu.Unlock()
-		rt.Interrupt(reason)
-		return goja.Undefined()
-	}
-
-	// Register toolmesh object with one method per tool
-	tmObj := rt.NewObject()
-	// The class of the errors, also under the name the TypeScript
-	// declarations give it, for a script that tests
-	// e instanceof toolmesh.ToolError.
-	if _, taken := view.nameMap[toolerr.Name]; !taken {
-		if class := rt.Get(toolerr.Name); class != nil {
-			_ = tmObj.Set(toolerr.Name, class)
-		}
-	}
-	for sanitized, canonical := range view.nameMap {
-		sn := sanitized // capture for closure
-		cn := canonical // capture for closure
-		_ = tmObj.Set(sn, func(call goja.FunctionCall) goja.Value {
-			if stoppedRun() != nil {
-				return goja.Undefined()
-			}
-
-			// Check call count limit
-			mu.Lock()
-			callCount++
-			count := callCount
-			mu.Unlock()
-
-			if count > maxCodeCalls {
-				// An interrupt, not an exception: a script that catches the
-				// failure of every call would catch this one too, and run on
-				// reporting calls that were never made as failed ones.
-				return stop(errCallLimit)
-			}
-
-			// Check context cancellation
-			if ctx.Err() != nil {
-				panic(rt.NewGoError(fmt.Errorf("execute_code: %w", ctx.Err())))
-			}
-
-			// Extract params from the JS call, as JSON values: the gate, the
-			// backend and the audit trail see the same arguments.
-			toolParams, err := scriptArgs(ctx, sandbox, call)
-			if err != nil {
-				panic(rt.NewGoError(argumentRefused(sn, err)))
-			}
-			// A getter of the arguments may have been the refused call.
-			if stoppedRun() != nil {
-				return goja.Undefined()
-			}
-
-			r.logger.DebugContext(ctx, "execute_code dispatching",
-				"jsFn", sn,
-				logKeyTool, cn,
-				"params", redactedForLog{toolParams},
-			)
-
-			// Apply coercion
-			if r.coercer != nil {
-				coerced, err := r.coercer.Coerce(cn, toolParams)
-				if err != nil {
-					r.logger.DebugContext(ctx, "execute_code coercion failed",
-						logKeyTool, cn,
-						outcomeError, err,
-					)
-					text := fmt.Sprintf("coercion failed: %s", err)
-					return failCall(
-						map[string]any{
-							logKeyTool:      cn,
-							outcomeError:    text,
-							resultKeyParams: executor.SanitizeParams(toolParams),
-						},
-						r.toolError(sn, cn, toolerr.New(dadl.ErrCodeInvalidInput, text)),
-						failedCall{r.backendLabel(cn), metrics.SwallowedCoercion},
-						goja.Undefined,
-					)
-				}
-				toolParams = coerced
-			}
-
-			// Execute the tool
-			result, err := r.executor.ExecuteTool(ctx, executor.ExecuteToolRequest{
-				ToolName:   cn,
-				Params:     toolParams,
-				HintProofs: opts.Proofs,
-			})
-			if err != nil {
-				r.logger.DebugContext(ctx, "execute_code tool error",
-					logKeyTool, cn,
-					outcomeError, err.Error(),
-				)
-				return failCall(
-					map[string]any{
-						logKeyTool:      cn,
-						outcomeError:    err.Error(),
-						resultKeyParams: executor.SanitizeParams(toolParams),
-					},
-					r.toolError(sn, cn, toolerr.From(err)),
-					failedCall{r.backendLabel(cn), metrics.SwallowedDispatch},
-					func() goja.Value {
-						errObj := rt.NewObject()
-						_ = errObj.Set(outcomeError, err.Error())
-						_ = errObj.Set(logKeyTool, cn)
-						return rt.ToValue(errObj)
-					},
-				)
-			}
-
-			// A call refused for want of a hint proof ends the script. The
-			// refusal carries the backend's hint, which the caller is meant
-			// to read before it goes on; handed to the script as an error
-			// value, a script that does not check its results would carry on
-			// and report success. The preflight has refused every script
-			// that names such a tool, so this one computed the name.
-			if hintBackend, refused := hintRefused(result); refused {
-				mu.Lock()
-				ran := len(results)
-				// The run ends here and is repeated with the proof. What it
-				// read can be read again, so those results shrink to their
-				// size: a script typically reads before it writes, and
-				// echoing a page it is about to fetch a second time costs
-				// the caller the page twice. What it wrote stays in full,
-				// because the caller needs the answers of calls it must not
-				// repeat.
-				cut := !opts.IncludeResults
-				if cut {
-					results = compactReadResults(results, view.isReadTool)
-				}
-				results = append(results, map[string]any{
-					logKeyTool:      cn,
-					outcomeError:    "not executed: hint proof for " + hintBackend + " missing or expired",
-					resultKeyParams: executor.SanitizeParams(toolParams),
-				})
-				text := hintStopText(result, ran, cut)
-				mu.Unlock()
-				// An interrupt, not an exception: a script cannot catch it,
-				// so the run ends here whatever the script does with errors,
-				// and the refusal reaches the caller.
-				return stop(&hintStop{text: text})
-			}
-
-			// Log result
-			if contentJSON, merr := json.Marshal(result.Content); merr == nil {
-				r.logger.DebugContext(ctx, "execute_code tool result",
-					logKeyTool, cn,
-					"isError", result.IsError,
-					"content", redactUploadURLs(string(contentJSON)),
-				)
-			}
-
-			// Collect result for the wire-format output. A first-use backend
-			// hint travels as a sibling key: the script reads the result
-			// itself, so the note must not be inside it. So do the
-			// arguments of a failed call.
-			entry := map[string]any{
-				logKeyTool:      cn,
-				resultKeyResult: result,
-			}
-			if notice := r.hints.noticeFor(ctx, cn); notice != "" {
-				r.logger.InfoContext(ctx, "delivered backend hint on first use", logKeyTool, cn)
-				entry[resultKeyNotice] = notice
-			}
-			if result.IsError {
-				entry[resultKeyParams] = executor.SanitizeParams(toolParams)
-				te := r.toolError(sn, cn, backend.ToolErrorOf(result))
-				te.Result = errorResultValue(rt, result)
-				return failCall(
-					entry,
-					te,
-					failedCall{r.backendLabel(cn), metrics.SwallowedToolError},
-					func() goja.Value { return extractJSValue(rt, result) },
-				)
-			}
-			mu.Lock()
-			results = append(results, entry)
-			mu.Unlock()
-
-			// Return the actual API response content for JS consumption,
-			// not the ToolMesh wrapper. This lets JS code use result.field
-			// directly instead of result.Content[0].text.
-			return extractJSValue(rt, result)
-		})
-	}
-
-	// Built-in meta-tools, called like backend tools and counted toward the
-	// same budget.
-	for name, fn := range r.metaTools {
-		if _, taken := view.nameMap[name]; taken {
-			continue
-		}
-		mn, mfn := name, fn
-		_ = tmObj.Set(mn, func(call goja.FunctionCall) goja.Value {
-			if stoppedRun() != nil {
-				return goja.Undefined()
-			}
-			mu.Lock()
-			callCount++
-			count := callCount
-			mu.Unlock()
-			if count > maxCodeCalls {
-				return stop(errCallLimit)
-			}
-			if ctx.Err() != nil {
-				panic(rt.NewGoError(fmt.Errorf("execute_code: %w", ctx.Err())))
-			}
-			params, err := scriptArgs(ctx, sandbox, call)
-			if err != nil {
-				panic(rt.NewGoError(argumentRefused(mn, err)))
-			}
-			if stoppedRun() != nil {
-				return goja.Undefined()
-			}
-			result := mfn(ctx, params)
-			entry := map[string]any{logKeyTool: mn, resultKeyResult: result}
-			if result == nil || result.IsError {
-				entry[resultKeyParams] = executor.SanitizeParams(params)
-				te := backend.ToolErrorOf(result)
-				if te == nil {
-					te = toolerr.New(toolerr.CodeToolError, "the tool gave no result")
-				}
-				// A built-in tool belongs to no backend.
-				te.Tool, te.Backend = mn, ""
-				te.Message = sandboxCallFailed(mn, te.Message)
-				te.Result = errorResultValue(rt, result)
-				return failCall(
-					entry,
-					te,
-					failedCall{metricsBackendBuiltin, metrics.SwallowedToolError},
-					func() goja.Value { return extractJSValue(rt, result) },
-				)
-			}
-			mu.Lock()
-			results = append(results, entry)
-			mu.Unlock()
-			return extractJSValue(rt, result)
-		})
-	}
-
-	// In-sandbox discovery helpers: toolmesh.discover(query, limit?) and
-	// toolmesh.describe(name). These run locally against the descriptor
-	// index — no backend round-trip — so they do not count toward the
-	// maxCodeCalls budget.
-	r.installDiscovery(ctx, rt, tmObj, view)
-
-	// Guard against the common LLM mistake of invoking discover_tools or
-	// execute_code from inside the JS sandbox. Both are top-level MCP tools,
-	// not toolmesh.* members. The descriptions say "call discover_tools
-	// first" — which is sometimes misread as "call toolmesh.discover_tools()
-	// in the code". Without this guard, the JS engine raises a generic
-	// "Object has no member 'discover_tools'" TypeError that does not point
-	// the caller at the right fix. We only install the guard when no real
-	// backend tool has claimed the same sanitized name.
-	for _, name := range []string{toolDiscoverTools, toolExecuteCode} {
-		if _, taken := view.nameMap[name]; taken {
-			continue
-		}
-		guardName := name
-		_ = tmObj.Set(guardName, func(_ goja.FunctionCall) goja.Value {
-			panic(rt.NewGoError(fmt.Errorf(
-				"toolmesh.%s is not a backend tool — %s is a separate MCP tool. "+
-					"For in-sandbox discovery use toolmesh.discover(\"<free text>\") and "+
-					"toolmesh.describe(\"<tool_name>\") instead",
-				guardName, guardName,
-			)))
-		})
-	}
-
-	if err := rt.Set("toolmesh", tmObj); err != nil {
-		return nil, fmt.Errorf("execute_code: set toolmesh: %w", err)
-	}
-
-	// Set up context cancellation → interrupt the goja runtime
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-ctx.Done():
-			rt.Interrupt(fmt.Errorf("execute_code: %w", ctx.Err()))
-		case <-done:
-		}
-	}()
-
-	// Wrap code in a strict async IIFE so `await` works on toolmesh.* calls;
-	// the static analysis above parsed the same text.
-	wrappedCode := composite.WrapScript(code)
+	run.ctx = ctx
+	raw, runErr := proc.Serve(ctx, run.host())
 
 	// fail ends a run that did not complete with err, or with its stop if it
 	// had one. goja may have called the function that stopped the run itself,
@@ -952,55 +532,53 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 	// what the caller has to act on.
 	fail := func(err error) (*backend.ToolResult, error) {
 		outcome = failedOutcome(ctx)
-		if stop := stoppedRun(); stop != nil {
+		if stop := run.stoppedRun(); stop != nil {
 			err = stop
 		}
-		return r.errorResult(results, console), err
+		return r.errorResult(run.results, run.console), err
 	}
 
-	val, err := composite.RunString(rt, wrappedCode)
-	if err != nil {
-		if interrupt, ok := composite.Interrupted(err); ok {
-			return fail(interruptedRun(interrupt))
-		}
-		return fail(fmt.Errorf("execute_code: %w", composite.ThrownError(err)))
+	if runErr != nil {
+		return r.processEnded(ctx, run, runErr, fail)
 	}
-	if err := stoppedRun(); err != nil {
+	var end codeEnd
+	if err := json.Unmarshal(raw, &end); err != nil {
+		return fail(fmt.Errorf("execute_code: read how the script ended: %w", err))
+	}
+	if end.Refused {
+		if run.refusal == nil {
+			return fail(errors.New("execute_code: the script was not run"))
+		}
+		return run.refusal, nil
+	}
+	if end.Error != "" {
+		return fail(errors.New(end.Error))
+	}
+	if err := run.stoppedRun(); err != nil {
 		return fail(err)
 	}
 
 	// The script let a failed call's ToolError pass. Say what that means
 	// for the run, since a script written for failures as values stops here
-	// for the first time. The error is known by its identity and reported
-	// with the gateway's own text: the object is in the script's hands and
-	// is not read again.
-	if failure, ok := rejectionOf(val, thrown); ok {
+	// for the first time.
+	if end.Uncaught != nil {
 		outcome = failedOutcome(ctx)
-		return r.toolErrorEnd(results, console, view, opts, uncaughtToolErrorNote, failure, nil)
+		return r.toolErrorEnd(run.results, run.console, view, opts, uncaughtToolErrorNote, *end.Uncaught, nil)
 	}
 
-	// Resolve promise
-	settled, err := composite.SettledValue(val)
-	if err != nil {
-		return fail(fmt.Errorf("execute_code: %w", err))
-	}
-	// The return value as JSON. One without a JSON form, such as NaN, ends
-	// the run with an error that names the path to it; the calls the
-	// script made are listed in full, since their projection is missing.
-	retVal, err := scriptReturn(ctx, sandbox, settled)
-	if err == nil {
-		err = stoppedRun()
-	}
-	if err != nil {
-		return fail(err)
+	var retVal any
+	if len(end.Return) > 0 {
+		if retVal, err = scriptproc.DecodeValue(end.Return); err != nil {
+			return fail(fmt.Errorf("execute_code: read the return value: %w", err))
+		}
 	}
 
 	// The script ran to its end, but a failed call ended in a promise whose
 	// rejection nothing handles: the script neither saw the failure nor got
 	// the data. Its result is not what it looks like, so the run counts as
 	// failed. What the script returned is listed all the same.
-	if failure, ok := unawaitedOf(unhandled, thrown); ok {
-		return r.toolErrorEnd(results, console, view, opts, unawaitedToolErrorNote, failure, retVal)
+	if end.Unawaited != nil {
+		return r.toolErrorEnd(run.results, run.console, view, opts, unawaitedToolErrorNote, *end.Unawaited, retVal)
 	}
 
 	// The script ran to completion. With on_error "return" each failed tool
@@ -1009,7 +587,7 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 	// reason. A failure that was thrown is not among them: the script had
 	// to catch it to get here.
 	outcome = metrics.ScriptOutcomeOK
-	for f := range failed {
+	for f := range run.failed {
 		r.metrics.RecordSwallowedError(f.backend, f.reason)
 	}
 
@@ -1020,6 +598,7 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 	// and defeat Code Mode's token economy, so successful call entries are
 	// compacted to {tool, status, resultBytes} unless the caller asked for
 	// the full echo via include_results.
+	results := run.results
 	if len(results) > 0 {
 		if retVal != nil {
 			if !opts.IncludeResults {
@@ -1029,7 +608,7 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 				resultKeyReturn: retVal,
 			})
 		}
-		return r.buildResult(results, console), nil
+		return r.buildResult(results, run.console), nil
 	}
 
 	// No tool calls — if the code returned a value, return it
@@ -1047,91 +626,43 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 	}
 
 	// No tool calls, no return value
-	return &backend.ToolResult{
-		IsError: true,
-		Content: []any{map[string]any{
-			contentKeyType: contentKeyText,
-			contentKeyText: "no tool calls found in code",
-		}},
-	}, nil
+	return textResult("no tool calls found in code"), nil
 }
 
-// installDiscovery registers the local discovery helpers on the toolmesh
-// object, answering from the run's tool set. Real backend tools win
-// sanitized-name collisions; in that case the helper is simply not installed.
-func (r *CodeRunner) installDiscovery(ctx context.Context, rt *goja.Runtime, tmObj *goja.Object, view *toolView) {
-	if _, taken := view.nameMap[sandboxDiscoverFn]; !taken {
-		_ = tmObj.Set(sandboxDiscoverFn, func(call goja.FunctionCall) goja.Value {
-			query := strings.TrimSpace(call.Argument(0).String())
-			if query == "" || query == "undefined" {
-				panic(rt.NewGoError(fmt.Errorf(
-					"toolmesh.discover: pass a non-empty free-text query, e.g. toolmesh.discover(\"dns record\")")))
-			}
-
-			limit := int64(discoverQueryLimit)
-			if len(call.Arguments) > 1 {
-				if n := call.Argument(1).ToInteger(); n > 0 {
-					limit = n
-				}
-			}
-
-			descs, notes := r.visibleMatches(ctx, view, query)
-			if int64(len(descs)) > limit {
-				descs = descs[:limit]
-			}
-
-			out := make([]map[string]any, len(descs))
-			for i, d := range descs {
-				out[i] = map[string]any{
-					jsonKeyName:          sanitizeName(d.Name),
-					schemaKeyDescription: d.Description,
-					argNameBackend:       d.Backend,
-				}
-				if d.Access != "" {
-					out[i]["access"] = d.Access
-				}
-				if kits := notes[d.Name]; len(kits) > 0 {
-					out[i][jsonKeyGrantRequired] = kits
-				}
-			}
-			return sandboxValue(rt, out)
-		})
+// processEnded is the outcome of a run whose process ended before the
+// script did: it passed the memory limit, ran out of stack in a built-in
+// function, handed over a value too large, or did not stop at the end of its
+// time. A script whose parse ran out of stack is refused as one that does
+// not parse.
+func (r *CodeRunner) processEnded(ctx context.Context, run *codeRun, runErr error, fail func(error) (*backend.ToolResult, error)) (*backend.ToolResult, error) {
+	var exit *scriptproc.ExitError
+	if !errors.As(runErr, &exit) {
+		r.logger.ErrorContext(ctx, "execute_code: the script process failed", outcomeError, runErr)
+		return fail(fmt.Errorf("execute_code: %w", runErr))
 	}
-
-	if _, taken := view.nameMap[sandboxDescribeFn]; !taken {
-		_ = tmObj.Set(sandboxDescribeFn, func(call goja.FunctionCall) goja.Value {
-			name := call.Argument(0).String()
-			d, ok := view.descBySanitized[name]
-			if !ok {
-				d, ok = view.descBySanitized[sanitizeName(name)]
-			}
-			var kits []string
-			if ok {
-				// A tool the caller may neither invoke nor get a kit for is
-				// deliberately indistinguishable from "not found", so the
-				// sandbox cannot probe for it.
-				ok, kits = r.visibleTool(ctx, d)
-			}
-			if !ok {
-				panic(rt.NewGoError(fmt.Errorf(
-					"toolmesh.describe: unknown tool %q — use toolmesh.discover(\"<free text>\") to find available tools", name)))
-			}
-
-			desc := map[string]any{
-				jsonKeyName:          sanitizeName(d.Name),
-				schemaKeyDescription: d.Description,
-				argNameBackend:       d.Backend,
-				"inputSchema":        d.InputSchema,
-			}
-			if d.Access != "" {
-				desc["access"] = d.Access
-			}
-			if len(kits) > 0 {
-				desc[jsonKeyGrantRequired] = kits
-			}
-			return sandboxValue(rt, desc)
-		})
+	if errors.Is(exit, scriptproc.ErrStopped) && ctx.Err() != nil {
+		// The script ran on in a built-in function past the end of its
+		// time; the run ends as any run at the end of its time.
+		return fail(stoppedFor(fmt.Errorf("execute_code: %w", ctx.Err())))
 	}
+	r.logger.WarnContext(ctx, "execute_code: the script process ended before the script",
+		"reason", exit.Reason.Error(),
+		"exitStatus", exit.Status,
+		"detail", firstLines(exit.Detail(), 3),
+	)
+	if !run.scanned && errors.Is(exit, scriptproc.ErrNesting) {
+		return textResult("execute_code: the script does not parse: it is nested too deeply"), nil
+	}
+	return fail(fmt.Errorf("execute_code: %w", exit))
+}
+
+// firstLines returns the first n lines of text.
+func firstLines(text string, n int) string {
+	lines := strings.SplitN(text, "\n", n+1)
+	if len(lines) > n {
+		lines = lines[:n]
+	}
+	return strings.Join(lines, "\n")
 }
 
 // errCallLimit interrupts a script that makes more tool calls than a run
@@ -1262,17 +793,6 @@ func errorResultObject(result *backend.ToolResult) any {
 		return nil
 	}
 	return nil
-}
-
-// errorResultValue is errorResultObject as a ToolError carries it into the
-// sandbox of rt: objects and arrays of the script's own (see sandboxValue),
-// nil when there is no such content.
-func errorResultValue(rt *goja.Runtime, result *backend.ToolResult) any {
-	content := errorResultObject(result)
-	if content == nil {
-		return nil
-	}
-	return sandboxValue(rt, content)
 }
 
 // toolError completes the failure of a call to the tool cn that a script
@@ -1583,48 +1103,4 @@ func contentBytes(tr *backend.ToolResult) int {
 		}
 	}
 	return total
-}
-
-// extractJSValue extracts the actual API response content from a ToolResult
-// for use inside JavaScript. It finds the first text content block, attempts
-// to parse it as JSON, and returns the parsed value. If parsing fails, it
-// returns the raw string. This lets JS code access response fields directly
-// (e.g. result.id) instead of navigating the ToolMesh envelope. Objects and
-// arrays reach the script as its own values (see sandboxValue).
-func extractJSValue(rt *goja.Runtime, result *backend.ToolResult) goja.Value {
-	if result == nil || len(result.Content) == 0 {
-		return goja.Undefined()
-	}
-
-	// Find the first text content block
-	for _, item := range result.Content {
-		m, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		if m[contentKeyType] != contentKeyText {
-			continue
-		}
-		text, ok := m[contentKeyText].(string)
-		if !ok {
-			continue
-		}
-
-		// Try to parse as JSON — most API responses are JSON
-		var parsed any
-		if err := json.Unmarshal([]byte(text), &parsed); err == nil {
-			return sandboxValue(rt, parsed)
-		}
-
-		// Not JSON — return the raw string
-		return rt.ToValue(text)
-	}
-
-	// No text content found — return the raw result, under the names of its
-	// fields
-	return sandboxValue(rt, map[string]any{
-		"Content":  result.Content,
-		"IsError":  result.IsError,
-		"Metadata": result.Metadata,
-	})
 }

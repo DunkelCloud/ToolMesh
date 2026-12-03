@@ -20,12 +20,8 @@ package composite
 import (
 	"context"
 	"fmt"
-	"sync"
 
 	"github.com/dop251/goja"
-
-	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
-	"github.com/DunkelCloud/ToolMesh/internal/urlredact"
 )
 
 // ToolExecutor is the function signature for executing a primitive tool.
@@ -41,23 +37,25 @@ type AuditEvent struct {
 	Error      string `json:"error,omitempty"`
 }
 
-// newRuntime creates a fresh goja runtime configured for composite execution.
-// It sets up the api object, params, and console.log capture.
+// apiCaller makes the api.<tool> call of a composite with params. It returns
+// the call's result; or the failure the call throws as a ToolError, as its
+// fields (see toolerr.Error.Fields); or an error the call throws as it is,
+// such as more calls than a composite may make.
+type apiCaller func(tool string, params map[string]any) (result any, failure map[string]any, err error)
+
+// newRuntime creates a fresh goja runtime configured for composite execution:
+// params, console.log, which hands each line to log, and one api.<tool> per
+// primitive tool, whose calls go to call.
 func newRuntime(
-	ctx context.Context,
 	compositeName string,
 	toolNames []string,
-	executor ToolExecutor,
 	params map[string]any,
-	callCount *int,
-	maxCalls int,
-	mu *sync.Mutex,
-	auditEvents *[]AuditEvent,
-	consoleOutput *[]string,
+	call apiCaller,
+	log func(line string),
 ) (*goja.Runtime, error) {
 	rt := goja.New()
 	// Cap JS call-stack depth so unbounded recursion throws a catchable
-	// RangeError instead of growing the runtime stack toward an OOM.
+	// RangeError instead of growing the runtime stack.
 	rt.SetMaxCallStackSize(maxJSCallStackDepth)
 
 	// Lock down the sandbox first, then add the standard text codecs.
@@ -79,80 +77,38 @@ func newRuntime(
 		for _, arg := range call.Arguments {
 			parts = append(parts, arg.String())
 		}
-		mu.Lock()
-		*consoleOutput = append(*consoleOutput, fmt.Sprint(parts))
-		mu.Unlock()
+		log(fmt.Sprint(parts))
 		return goja.Undefined()
 	})
 	if err := rt.Set("console", consoleObj); err != nil {
 		return nil, fmt.Errorf("composite %s: set console: %w", compositeName, err)
 	}
 
-	// Set up api object with one method per primitive tool
-	newToolError := ToolErrors(rt)
+	// Set up api object with one method per primitive tool. A failed call
+	// rejects with a ToolError the code can branch on (DADL spec 8.2): the
+	// semantic fields are properties next to the (fuller) message text.
+	// execute_code throws the same.
+	newToolError := ToolErrorsFromFields(rt)
 	apiObj := rt.NewObject()
 	for _, toolName := range toolNames {
 		tn := toolName // capture for closure
-		_ = apiObj.Set(tn, func(call goja.FunctionCall) goja.Value {
-			// Check call count limit
-			mu.Lock()
-			*callCount++
-			count := *callCount
-			mu.Unlock()
-
-			if count > maxCalls {
-				panic(rt.NewGoError(fmt.Errorf("composite %s: exceeded maximum %d api calls", compositeName, maxCalls)))
-			}
-
-			// Check context cancellation
-			if ctx.Err() != nil {
-				panic(rt.NewGoError(fmt.Errorf("composite %s: %w", compositeName, ctx.Err())))
-			}
-
-			// Extract params from the JS call
+		_ = apiObj.Set(tn, func(fc goja.FunctionCall) goja.Value {
 			var toolParams map[string]any
-			if len(call.Arguments) > 0 {
-				exported := call.Arguments[0].Export()
-				if m, ok := exported.(map[string]any); ok {
+			if len(fc.Arguments) > 0 {
+				if m, ok := fc.Arguments[0].Export().(map[string]any); ok {
 					toolParams = m
 				}
 			}
 			if toolParams == nil {
 				toolParams = make(map[string]any)
 			}
-
-			// Execute the primitive tool
-			start := timeNow()
-			result, err := executor(ctx, tn, toolParams)
-			elapsed := timeSince(start)
-
-			event := AuditEvent{
-				ParentTool: compositeName,
-				ChildTool:  tn,
-				LatencyMs:  elapsed.Milliseconds(),
-			}
+			result, failure, err := call(tn, toolParams)
 			if err != nil {
-				// The events travel in the metadata of the composite's
-				// result. A URL in the error text loses its query there,
-				// as it does in the result's text.
-				event.Error = urlredact.Text(err.Error())
+				panic(rt.NewGoError(err))
 			}
-			mu.Lock()
-			*auditEvents = append(*auditEvents, event)
-			mu.Unlock()
-
-			if err != nil {
-				// A failed call rejects with a ToolError the code can branch
-				// on (DADL spec 8.2): the semantic fields are properties next
-				// to the (fuller) message text. execute_code throws the same.
-				te := toolerr.From(err)
-				te.Message = fmt.Sprintf("composite %s: api.%s failed: %s", compositeName, tn, err)
-				if te.Tool == "" {
-					te.Tool = tn
-				}
-				panic(newToolError(te))
+			if failure != nil {
+				panic(newToolError(failure, nil))
 			}
-
 			return rt.ToValue(result)
 		})
 	}

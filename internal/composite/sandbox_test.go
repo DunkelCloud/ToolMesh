@@ -19,7 +19,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
@@ -108,14 +107,8 @@ func globalOnlyNames() []string {
 // global object is the only object on which such a name means the global; it
 // holds none of them, and strict code never sees it as `this`.
 func TestSandbox_GlobalNamesUnbound(t *testing.T) {
-	var (
-		calls   int
-		mu      sync.Mutex
-		events  []AuditEvent
-		console []string
-	)
-	rt, err := newRuntime(context.Background(), "test", []string{"probe"}, mockExecutor(nil), nil,
-		&calls, MaxAPICalls, &mu, &events, &console)
+	noCall := func(string, map[string]any) (any, map[string]any, error) { return nil, nil, nil }
+	rt, err := newRuntime("test", []string{"probe"}, nil, noCall, func(string) {})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -173,11 +173,11 @@ async function ping() { return null; }
 		})
 		unitDirs[unitName] = unitDir
 	}
-	owners := dadl.NewCredentialOwners(credentialOwnerNames(backendsPath, unitsDir)...)
+	owners := dadl.NewCredentialOwners(credentialOwnerNames(readBackendsFile(t, backendsPath), unitsDir)...)
 	creds := credentials.NewEmbeddedStore()
 
 	named := make(map[string]backend.ToolBackend)
-	_, refused := loadRESTBackendsInto(named, backendsPath, dir, nil, creds, owners, nil, quietLogger(), nil, nil, nil, nil)
+	_, refused := loadRESTBackendsInto(named, readBackendsFile(t, backendsPath), dir, nil, creds, owners, nil, quietLogger(), nil, nil, nil, nil)
 	if _, ok := named["api"]; !ok || len(refused) > 0 {
 		t.Fatalf("backends.yaml entry api not loaded beside a unit backend api; refused = %v", refused)
 	}

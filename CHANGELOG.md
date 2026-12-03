@@ -745,6 +745,16 @@ for the full narrative and details.
   returned, so no call is cut off, and a shutdown ends the sessions in use.
   A reload that fails keeps the running sessions. See
   [Backend Configuration](docs/configuration.md#backend-configuration).
+- A reload of `config/backends.yaml` reads the file once. Until now it read
+  the file again for the REST and SSH backends and for the division of the
+  credential names, after connecting the MCP backends, which can take
+  seconds. A change saved in that time went into the same reload: when it
+  did not load, such as an entry copied and not yet renamed, the reload was
+  logged as successful but left out every REST and SSH backend, and the
+  credentials of a `backends.yaml` entry could go to a unit backend whose
+  name is a prefix of the entry's name. The next reload refused the change
+  and kept that state. A change saved during a reload is now loaded by the
+  next one.
 - An MCP backend that returns its tool list in pages lost every tool after
   the first page, without a line in the log. ToolMesh now follows the cursor
   to the end of the list, for at most 100 pages; a backend that returns a

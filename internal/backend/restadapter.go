@@ -31,7 +31,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-	"unicode"
 
 	"github.com/DunkelCloud/ToolMesh/internal/blob"
 	"github.com/DunkelCloud/ToolMesh/internal/composite"
@@ -1545,7 +1544,7 @@ func joinURL(baseURL, toolPath string) (string, error) {
 // checkPathStaysRelative refuses a tool path that is an absolute URL only
 // after its parameters were filled in. joinURL sends an absolute path to
 // the host it names, which is meant for a DADL that writes that host
-// itself. url.PathEscape leaves ":" as it is, so a template such as
+// itself. escapePathSegment leaves ":" as it is, so a template such as
 // "{a}//{b}/x" turns into "https://other.example/x" with the values
 // "https:" and "other.example": a URL on a host of the caller's choosing.
 // The credential binding would keep the backend's credentials from going
@@ -1607,34 +1606,14 @@ func (a *RESTAdapter) buildPath(tool *dadl.ToolDef, params map[string]any) (stri
 		if str == "" {
 			return "", fmt.Errorf("path parameter %q cannot be empty", name)
 		}
-		// url.PathEscape keeps "." and "..", and URL resolution would then
+		// The escaping keeps "." and "..", and URL resolution would then
 		// turn them into dot segments that walk up the path, e.g.
-		// /projects/{id}/issues with id ".." reaching /issues. The value is
-		// refused whatever its position, also where it could not form a
-		// segment of its own ({id}.json); such values are not legitimate
-		// IDs. An encoded slash in a value (a%2F..%2Fb) stays one segment
-		// here; see the DADL docs on proxies that decode %2F.
-		// The same holds for a dot segment with white space around it,
-		// which a server or proxy may trim.
-		if trimmed := strings.TrimSpace(str); trimmed == "." || trimmed == ".." {
-			return "", fmt.Errorf("path parameter %q cannot be %q", name, str)
-		}
-		// No ID holds a control character, and a layer that cuts a value at
-		// a NUL or drops such characters would see another value, ".."
-		// among them.
-		if strings.IndexFunc(str, unicode.IsControl) >= 0 {
-			return "", fmt.Errorf("path parameter %q cannot contain control characters", name)
-		}
-		// A server can read more into a segment than the URL says. Many
-		// (Tomcat, Jetty and what is built on them) cut a ";..." suffix off
-		// every segment before they route, and some read "\" as "/".
-		// url.PathEscape sends the two as %3B and %5C; a server, or a proxy
-		// in front of it, that decodes them first would read "..;" and
-		// "..\" as the dot segments refused above, and "42;x" as another ID
-		// than the one a policy has seen. Both characters are refused
-		// wherever they stand in the value.
-		if i := strings.IndexAny(str, `;\`); i >= 0 {
-			return "", fmt.Errorf("path parameter %q cannot contain %q", name, str[i:i+1])
+		// /projects/{id}/issues with id ".." reaching /issues. Such values
+		// are refused whatever their position, also where they could not
+		// form a segment of their own ({id}.json), and so are values that a
+		// server or proxy could read as one: see checkPathParamValue.
+		if err := checkPathParamValue(name, str); err != nil {
+			return "", err
 		}
 		if greedy := "{" + name + "+}"; strings.Contains(path, greedy) {
 			template, _, _ := strings.Cut(tool.Path, "?")
@@ -1644,7 +1623,7 @@ func (a *RESTAdapter) buildPath(tool *dadl.ToolDef, params map[string]any) (stri
 			}
 			path = strings.ReplaceAll(path, greedy, escaped)
 		}
-		path = strings.ReplaceAll(path, "{"+name+"}", url.PathEscape(str))
+		path = strings.ReplaceAll(path, "{"+name+"}", escapePathSegment(str))
 	}
 	return path, nil
 }
@@ -1666,10 +1645,10 @@ func escapeGreedyPathValue(name, value string, trailingSlash bool) (string, erro
 		if segment == "" && (i == 0 || i < len(segments)-1 || !trailingSlash) {
 			return "", fmt.Errorf("path parameter %q cannot have an empty segment (a leading \"/\" or \"//\")", name)
 		}
-		if trimmed := strings.TrimSpace(segment); trimmed == "." || trimmed == ".." {
+		if isDotSegment(segment) {
 			return "", fmt.Errorf("path parameter %q cannot have a %q segment", name, segment)
 		}
-		segments[i] = url.PathEscape(segment)
+		segments[i] = escapePathSegment(segment)
 	}
 	return strings.Join(segments, "/"), nil
 }

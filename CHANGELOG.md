@@ -169,10 +169,14 @@ for the full narrative and details.
   `tell_me_my_rights` are read-only; `execute_code`, `request_grant`,
   `upload_file` and `create_upload_url` are not. A tool under
   `expose_tools` gets the hints of its DADL `access` class: `read` is
-  read-only, `write` is neither read-only nor destructive, `admin` and
-  `dangerous` are destructive; other classes and tools without one get
-  none. A client that asks before every tool not marked read-only, as
-  ChatGPT does, no longer asks before the read-only ones. The hints an MCP
+  read-only; `write` is not, and keeps the protocol's default,
+  destructive, since DADLs classify updates and deletions as `write` as
+  well; `admin` and `dangerous` are destructive; other classes and tools
+  without one get none. A client that asks before every tool not marked
+  read-only, as ChatGPT does, no longer asks before the read-only ones,
+  also not before one that sends its input outside, such as a web search;
+  leave such a tool out of `expose_tools` where the user should be asked.
+  The hints an MCP
   server backend declares for its own tools are passed on only for an
   entry with `trust_annotations: true` in `backends.yaml`, since a tool
   marked read-only can run without the user being asked. See
@@ -423,6 +427,13 @@ for the full narrative and details.
 - The MCP Go SDK is at v1.8.0.
 
 ### Fixed
+
+- A tool under `expose_tools` whose name is the name of one of ToolMesh's
+  own tools, such as `execute_code` or `upload_file`, is listed under its
+  full name, `<backend>_<tool>`, and the log warns once. Until now
+  `tools/list` carried the name twice, and a call of the name reached the
+  promoted tool instead of the built-in one. See
+  [Tool annotations](docs/configuration.md#tool-annotations).
 
 - A policy's refusal in a preflight is no longer logged as the warning
   `policy rejected request`, only at debug level as `policy rejected

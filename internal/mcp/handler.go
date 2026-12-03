@@ -194,7 +194,9 @@ func (h *Handler) HandleToolCall(ctx context.Context, toolName string, params ma
 	// name. This keeps authz, gate, audit, and metrics consistently keyed on
 	// the canonical identifier regardless of which surface the caller used.
 	// Built-in meta-tools (discover_tools, execute_code, ...) never have
-	// aliases registered, so the resolver is a no-op for them.
+	// aliases registered, so the resolver is a no-op for them: the
+	// composite lists a tool promoted under such a name under its
+	// canonical name (backend.IsBuiltinToolName).
 	if h.aliasResolver != nil {
 		if canonical := h.aliasResolver.ResolveAlias(toolName); canonical != toolName {
 			h.logger.DebugContext(ctx, "resolved promoted tool alias",
@@ -743,8 +745,7 @@ func (h *Handler) BuildToolList(ctx context.Context) ([]ToolDefinition, error) {
 					},
 				},
 			},
-			// Reads ToolMesh's own tool catalog; it calls no backend.
-			Annotations: localReadAnnotations(),
+			Annotations: discoverToolsAnnotations(),
 		},
 		{
 			Name:        toolExecuteCode,

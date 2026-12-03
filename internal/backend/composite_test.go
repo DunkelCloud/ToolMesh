@@ -443,6 +443,48 @@ func TestCompositeBackend_PromotedTools_ConflictBeatsReserved(t *testing.T) {
 	}
 }
 
+// A tool promoted under the name of one of ToolMesh's own tools is listed
+// under its canonical name. Otherwise tools/list would carry the name twice,
+// with the hints of the built-in tool and those of the promoted one, and a
+// call of the name would reach the promoted tool, not the built-in one.
+func TestCompositeBackend_PromotedTools_BuiltinNameDemoted(t *testing.T) {
+	const backendName = "notes"
+	for bare := range builtinToolNames {
+		t.Run(bare, func(t *testing.T) {
+			var buf bytes.Buffer
+			canonical := backendName + "_" + bare
+			b := &promoterStub{
+				stubBackend: stubBackend{name: backendName},
+				promoted: []Promotion{{
+					Descriptor: ToolDescriptor{Name: bare, Description: bare, Access: accessRead},
+					Canonical:  canonical,
+				}},
+			}
+			c := NewCompositeBackend(map[string]ToolBackend{backendName: b})
+			c.SetLogger(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+
+			for range 3 {
+				got := c.PromotedTools()
+				if len(got) != 1 || got[0].Descriptor.Name != canonical {
+					t.Fatalf("promoted %+v, want one tool under %q", got, canonical)
+				}
+			}
+			if got := c.ResolveAlias(bare); got != bare {
+				t.Errorf("ResolveAlias(%q) = %q: the name must keep reaching the built-in tool", bare, got)
+			}
+			if got := c.ResolveAlias(canonical); got != canonical {
+				t.Errorf("ResolveAlias(%q) = %q, want it unchanged", canonical, got)
+			}
+			if n := strings.Count(buf.String(), builtinAliasWarning); n != 1 {
+				t.Errorf("warning logged %d times, want once:\n%s", n, buf.String())
+			}
+			if !strings.Contains(buf.String(), "canonical_name="+canonical) {
+				t.Errorf("warning does not name %s:\n%s", canonical, buf.String())
+			}
+		})
+	}
+}
+
 // Every change of the children must move the tool set version, and the new
 // children must already be listed once the version moved: a caller that
 // caches what it built from a listing (the execute_code name table) relies

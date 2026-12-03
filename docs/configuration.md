@@ -55,24 +55,29 @@ Results of this revision carry `resultType`. The tool list and the result of `se
 
 | Tool | `readOnlyHint` | `destructiveHint` | `openWorldHint` |
 |------|----------------|-------------------|-----------------|
-| `discover_tools`, `tell_me_my_rights` | `true` | | `false` |
+| `discover_tools` | `true` | | |
+| `tell_me_my_rights` | `true` | | `false` |
 | `execute_code` | `false` | `true` | `true` |
 | `request_grant` | `false` | `false` | `false` |
 | `upload_file` | `false` | `false` | `true` |
 | `create_upload_url` | `false` | `false` | `false` |
 | `debug_echo`, `debug_generate` | `true` | | `false` |
 
-`execute_code` is not read-only even for a script that only reads: a script can call every tool its caller may call.
+`execute_code` is not read-only even for a script that only reads: a script can call every tool its caller may call. `discover_tools` calls no backend, but its answer carries the names and descriptions the backends give their tools, text that an MCP server writes itself; it therefore states no `openWorldHint`.
 
 A tool under `expose_tools`, or under `expose.tools` of a unit, gets the hints of its `access` class, as its DADL or the unit declares it:
 
 | `access` | `readOnlyHint` | `destructiveHint` |
 |----------|----------------|-------------------|
 | `read` | `true` | |
-| `write` | `false` | `false` |
+| `write` | `false` | |
 | `admin`, `dangerous` | `false` | `true` |
 
-A class of a DADL's or a unit's own, such as `billing`, says nothing about these hints, and its tools get none; neither does a tool without a class. A client may run a tool classified `read` without asking its user, so a DADL classifies a tool `read` only if it changes nothing. A tool of an MCP server backend has no class: it gets the hints its server declares where the entry sets `trust_annotations: true` (see [MCP server backends](#mcp-server-backends)), and none otherwise.
+A `write` tool states no `destructiveHint`, so the protocol's default, destructive, applies: DADLs classify updates and many deletions as `write`, and `destructiveHint: false` would tell a client that the tool only adds. A class of a DADL's or a unit's own, such as `billing`, says nothing about these hints, and its tools get none; neither does a tool without a class. A client may run a tool classified `read` without asking its user, so a DADL classifies a tool `read` only if it changes nothing. A tool of an MCP server backend has no class: it gets the hints its server declares where the entry sets `trust_annotations: true` (see [MCP server backends](#mcp-server-backends)), and none otherwise.
+
+Read-only does not mean harmless. A tool marked read-only, by its `read` class or by a server whose hints you trust, that passes free-form input to a service outside your control, such as a web search or a URL fetcher, can carry data from the conversation out, and under `expose_tools` a client may run it without asking its user. Where the user should be asked before such a call, leave the tool out of `expose_tools`: it stays reachable through `execute_code`, which is not read-only.
+
+A tool cannot be promoted under the name of one of ToolMesh's own tools (`discover_tools`, `execute_code`, `tell_me_my_rights`, `request_grant`, `upload_file`, `create_upload_url`, `debug_echo`, `debug_generate`), whether the instance offers that tool or not. Such a tool is listed under its full name, `<backend>_<tool>`, and the log says so once with the warning `expose_tools alias is the name of a ToolMesh built-in tool`. The name keeps calling the built-in tool, and `tools/list` carries it once, with the built-in tool's hints.
 
 ## TLS
 

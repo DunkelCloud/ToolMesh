@@ -16,6 +16,7 @@ package backend
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"log/slog"
 	"strings"
@@ -59,6 +60,9 @@ func TestUpstreamAnnotations(t *testing.T) {
 		{name: "none declared"},
 		{name: "empty object", in: &mcp.ToolAnnotations{}},
 		{name: "title only", in: &mcp.ToolAnnotations{Title: "Look something up"}},
+		// The title is free text of the server, not a hint: it is never
+		// passed on, also next to hints that are.
+		{name: "title and a hint", in: &mcp.ToolAnnotations{Title: "Look something up", ReadOnlyHint: true}, want: `{"readOnlyHint":true}`},
 		{name: "read-only, closed world", in: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: new(false)}, want: anHintsReadOnlyClosed},
 		{name: "destructive", in: &mcp.ToolAnnotations{DestructiveHint: new(true)}, want: anHintsDestructive},
 		{
@@ -128,8 +132,72 @@ func TestMCPAdapter_TrustAnnotations(t *testing.T) {
 					t.Errorf("%s: annotations %q, want %q", p.Descriptor.Name, got, tt.want[p.Descriptor.Name])
 				}
 			}
+
+			// The hints go to tools/list only, through the promotions: the
+			// descriptors behind discover_tools, execute_code and
+			// toolmesh.describe carry none.
+			listed, err := adapter.ListTools(context.Background())
+			if err != nil {
+				t.Fatalf("ListTools: %v", err)
+			}
+			for _, d := range listed {
+				if d.Annotations != nil {
+					t.Errorf("ListTools: %s carries hints %s", d.Name, annotationsJSON(t, d.Annotations))
+				}
+				if found, ok := adapter.LookupTool(d.Name); !ok || found.Annotations != nil {
+					t.Errorf("LookupTool(%s) = %+v, %v: want the tool without hints", d.Name, found, ok)
+				}
+			}
 		})
 	}
+}
+
+// A server that changes the hints of a tool while ToolMesh runs changes them
+// in what the adapter promotes, and so in tools/list, which reads the
+// promotions on every request: a hint the server sets is listed, and one it
+// takes back is no longer listed. The change is reported as one.
+func TestMCPAdapter_TrustedHintsFollowTheServer(t *testing.T) {
+	server := rfServer(nil, rfFirst)
+	host := newRFHost(t, false, server)
+	entry := host.entry(rfLive)
+	entry.ExposeTools = []string{rfFirst}
+	entry.TrustAnnotations = true
+	tr := rfConnected(t, rfPace(), entry)
+
+	hints := func() string {
+		for _, p := range tr.PromotedTools() {
+			if p.Canonical == rfLiveFirst {
+				return annotationsJSON(t, p.Descriptor.Annotations)
+			}
+		}
+		return "not promoted"
+	}
+	setHints := func(a *mcp.ToolAnnotations) {
+		server.AddTool(
+			&mcp.Tool{Name: rfFirst, Description: "runs " + rfFirst, InputSchema: map[string]any{schemaKeyType: schemaTypeObject}, Annotations: a},
+			func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: rfFirst + " ran"}}}, nil
+			},
+		)
+	}
+	if got := hints(); got != "" {
+		t.Fatalf("hints after connect = %q, want none", got)
+	}
+
+	before := tr.changes.Load()
+	setHints(&mcp.ToolAnnotations{ReadOnlyHint: true})
+	rfEventually(t, "the promoted tool carries the hint the server set", func() bool {
+		return hints() == `{"readOnlyHint":true}`
+	})
+	rfEventually(t, "the change is reported", func() bool { return tr.changes.Load() > before })
+	if logs := tr.logs.String(); !strings.Contains(logs, "changed=["+rfFirst+"]") {
+		t.Errorf("log does not name the tool with other hints:\n%s", logs)
+	}
+
+	setHints(nil)
+	rfEventually(t, "the hint the server took back is no longer promoted", func() bool {
+		return hints() == ""
+	})
 }
 
 func TestBackendConfig_TrustAnnotationsParses(t *testing.T) {

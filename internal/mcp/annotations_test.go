@@ -36,7 +36,7 @@ const (
 	anHintsRunsAny    = `{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true}`
 	anHintsAddsInside = `{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}`
 	anHintsRead       = `{"readOnlyHint":true}`
-	anHintsWrite      = `{"readOnlyHint":false,"destructiveHint":false}`
+	anHintsWrite      = `{"readOnlyHint":false}`
 	anHintsDestroys   = `{"readOnlyHint":false,"destructiveHint":true}`
 )
 
@@ -62,20 +62,10 @@ func hintsJSON(t *testing.T, a *backend.ToolAnnotations) string {
 	return string(b)
 }
 
-// Every built-in tool states its hints. A built-in tool added without them
-// fails here, so its classification is a decision, not an omission.
-func TestBuildToolList_BuiltinToolAnnotations(t *testing.T) {
-	want := map[string]string{
-		toolDiscoverTools:   anHintsLocalRead,
-		toolTellMeMyRights:  anHintsLocalRead,
-		toolDebugEcho:       anHintsLocalRead,
-		toolDebugGenerate:   anHintsLocalRead,
-		toolExecuteCode:     anHintsRunsAny,
-		toolRequestGrant:    anHintsAddsInside,
-		toolCreateUploadURL: anHintsAddsInside,
-		toolUploadFile:      `{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}`,
-	}
-
+// allBuiltinTools returns the built-in tools a handler lists that offers
+// every one of them: with kits to ask for, a blob store and the debug tools.
+func allBuiltinTools(t *testing.T) []ToolDefinition {
+	t.Helper()
 	s, _ := newGrantSetup(t)
 	store, err := blob.NewStore(t.TempDir(), "http://localhost:8080", newQuietMCPLogger())
 	if err != nil {
@@ -88,11 +78,31 @@ func TestBuildToolList_BuiltinToolAnnotations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildToolList: %v", err)
 	}
-	listed := map[string]bool{}
+	builtins := tools[:0]
 	for _, d := range tools {
-		if !s.handler.isBuiltinTool(d.Name) {
-			continue
+		if s.handler.isBuiltinTool(d.Name) {
+			builtins = append(builtins, d)
 		}
+	}
+	return builtins
+}
+
+// Every built-in tool states its hints. A built-in tool added without them
+// fails here, so its classification is a decision, not an omission.
+func TestBuildToolList_BuiltinToolAnnotations(t *testing.T) {
+	want := map[string]string{
+		toolDiscoverTools:   anHintsRead,
+		toolTellMeMyRights:  anHintsLocalRead,
+		toolDebugEcho:       anHintsLocalRead,
+		toolDebugGenerate:   anHintsLocalRead,
+		toolExecuteCode:     anHintsRunsAny,
+		toolRequestGrant:    anHintsAddsInside,
+		toolCreateUploadURL: anHintsAddsInside,
+		toolUploadFile:      `{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}`,
+	}
+
+	listed := map[string]bool{}
+	for _, d := range allBuiltinTools(t) {
 		listed[d.Name] = true
 		hints, known := want[d.Name]
 		if !known {
@@ -110,6 +120,67 @@ func TestBuildToolList_BuiltinToolAnnotations(t *testing.T) {
 	}
 }
 
+// The composite keeps a promoted tool off the name of every built-in tool
+// (backend.IsBuiltinToolName). A built-in tool added without its name there
+// fails here.
+func TestBuiltinToolNamesKnownToBackend(t *testing.T) {
+	for _, d := range allBuiltinTools(t) {
+		if !backend.IsBuiltinToolName(d.Name) {
+			t.Errorf("built-in tool %s is missing from the built-in names of the backend package", d.Name)
+		}
+	}
+}
+
+// A tool promoted under the name of a built-in tool is listed under its
+// canonical name: tools/list carries every name once, the built-in tool
+// keeps its hints, and the name keeps calling the built-in tool.
+func TestBuildToolList_PromotedNameOfBuiltinIsDemoted(t *testing.T) {
+	for _, builtin := range []string{toolDiscoverTools, toolExecuteCode, toolTellMeMyRights} {
+		t.Run(builtin, func(t *testing.T) {
+			canonical := anBackend + "_" + builtin
+			child := &promotingBackend{promoted: []backend.Promotion{{
+				Descriptor: backend.ToolDescriptor{Name: builtin, InputSchema: map[string]any{contentKeyType: jsonTypeObject}, Access: accessClassWrite},
+				Canonical:  canonical,
+			}}}
+			composite := backend.NewCompositeBackend(map[string]backend.ToolBackend{anBackend: child})
+			h := NewHandler(nil, composite, nil, "", nil, newQuietMCPLogger(), false)
+			tools, err := h.BuildToolList(context.Background())
+			if err != nil {
+				t.Fatalf("BuildToolList: %v", err)
+			}
+			count := map[string]int{}
+			hints := map[string]string{}
+			for _, d := range tools {
+				count[d.Name]++
+				hints[d.Name] = hintsJSON(t, d.Annotations)
+			}
+			if count[builtin] != 1 || count[canonical] != 1 {
+				t.Fatalf("listed %s %d times and %s %d times, want once each", builtin, count[builtin], canonical, count[canonical])
+			}
+			if hints[builtin] == anHintsWrite {
+				t.Errorf("%s carries the hints of the promoted tool", builtin)
+			}
+			if hints[canonical] != anHintsWrite {
+				t.Errorf("%s: annotations %s, want %s", canonical, hints[canonical], anHintsWrite)
+			}
+			if got := h.aliasResolver.ResolveAlias(builtin); got != builtin {
+				t.Errorf("a call of %s reaches %s, not the built-in tool", builtin, got)
+			}
+		})
+	}
+}
+
+// No access class claims that a tool only adds (destructiveHint false):
+// none keeps updates and deletions out. A client keeps its stronger
+// confirmation for every promoted tool that is not read-only.
+func TestAccessAnnotations_NeverClaimOnlyAdds(t *testing.T) {
+	for _, access := range []string{accessClassRead, accessClassWrite, accessClassAdmin, accessClassDangerous, anClassOwn, ""} {
+		if a := accessAnnotations(access); a != nil && a.DestructiveHint != nil && !*a.DestructiveHint {
+			t.Errorf("access %q: annotations %s claim that the tool only adds", access, hintsJSON(t, a))
+		}
+	}
+}
+
 // A promoted tool's hints follow its DADL access class. A tool without a
 // class gets the hints of an MCP server whose hints the operator trusts,
 // and none otherwise; ToolMesh invents none.
@@ -121,6 +192,8 @@ func TestBuildToolList_PromotedToolAnnotations(t *testing.T) {
 		want     string
 	}{
 		{name: "a read tool", access: accessClassRead, want: anHintsRead},
+		// write covers updates and deletions as well: the tool is not
+		// read-only, and destructiveHint keeps the protocol's default.
 		{name: "a write tool", access: accessClassWrite, want: anHintsWrite},
 		{name: "an admin tool", access: accessClassAdmin, want: anHintsDestroys},
 		{name: "a dangerous tool", access: accessClassDangerous, want: anHintsDestroys},
@@ -194,7 +267,7 @@ func newAnnotatedToolServer(t *testing.T) *http.ServeMux {
 // without hints has no annotations member at all.
 func TestToolsList_Annotations(t *testing.T) {
 	want := map[string]string{
-		toolDiscoverTools:  anHintsLocalRead,
+		toolDiscoverTools:  anHintsRead,
 		toolTellMeMyRights: anHintsLocalRead,
 		toolExecuteCode:    anHintsRunsAny,
 		anToolLookup:       anHintsRead,
@@ -275,13 +348,16 @@ func TestToolsList_AnnotationsReadBySDKClient(t *testing.T) {
 	for _, tool := range list.Tools {
 		byName[tool.Name] = tool
 	}
-	for _, name := range []string{toolDiscoverTools, toolExecuteCode, anToolLookup, anToolPlain} {
+	for _, name := range []string{toolDiscoverTools, toolTellMeMyRights, toolExecuteCode, anToolLookup, anToolPlain} {
 		if byName[name] == nil {
 			t.Fatalf("%s is not listed", name)
 		}
 	}
-	if a := byName[toolDiscoverTools].Annotations; a == nil || !a.ReadOnlyHint || a.OpenWorldHint == nil || *a.OpenWorldHint {
-		t.Errorf("discover_tools: annotations %+v, want read-only in a closed world", a)
+	if a := byName[toolDiscoverTools].Annotations; a == nil || !a.ReadOnlyHint || a.OpenWorldHint != nil {
+		t.Errorf("discover_tools: annotations %+v, want read-only and no openWorldHint", a)
+	}
+	if a := byName[toolTellMeMyRights].Annotations; a == nil || !a.ReadOnlyHint || a.OpenWorldHint == nil || *a.OpenWorldHint {
+		t.Errorf("tell_me_my_rights: annotations %+v, want read-only in a closed world", a)
 	}
 	if a := byName[toolExecuteCode].Annotations; a == nil || a.ReadOnlyHint || a.DestructiveHint == nil || !*a.DestructiveHint {
 		t.Errorf("execute_code: annotations %+v, want destructive", a)

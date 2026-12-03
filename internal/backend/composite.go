@@ -114,9 +114,9 @@ type CompositeBackend struct {
 	// with names reserved by upstream LLM clients (see reserved.go). nil
 	// disables logging entirely. Set via SetLogger after construction.
 	logger atomic.Pointer[slog.Logger]
-	// warnedReservedAlias deduplicates the reserved-name WARN so the
-	// message appears at most once per canonical name even though
-	// PromotedTools is called on every tools/list request.
+	// warnedReservedAlias deduplicates the reserved-name and built-in-name
+	// WARNs so a message appears at most once per canonical name even
+	// though PromotedTools is called on every tools/list request.
 	warnedReservedAlias sync.Map // key: canonical "<backend>_<tool>", value: struct{}
 
 	// unreachableMu guards unreachableLogged, the tools left out of the
@@ -735,11 +735,14 @@ func (c *CompositeBackend) BackendSummaries() []BackendInfo {
 //
 //  1. two backends would advertise the same bare name, or
 //  2. the bare name collides with a built-in tool type reserved by a known
-//     upstream LLM client (see [IsReservedClientToolName]).
+//     upstream LLM client (see [IsReservedClientToolName]), or
+//  3. the bare name is the name of one of ToolMesh's own tools (see
+//     [IsBuiltinToolName]): the name keeps calling the built-in tool, and
+//     tools/list carries it once, with the built-in tool's hints.
 //
-// Non-conflicting bare names pass through unchanged. Case (2) emits a WARN
-// log once per canonical name so operators can see that their expose_tools
-// configuration triggered the reserved-name fallback.
+// Non-conflicting bare names pass through unchanged. Cases (2) and (3) emit
+// a WARN log once per canonical name so operators can see that their
+// expose_tools configuration triggered the fallback.
 //
 // Returns Promotions in their resolved form so the handler can advertise
 // Descriptor directly. Use [CompositeBackend.ResolveAlias] to translate the
@@ -802,7 +805,10 @@ func (c *CompositeBackend) PromotedTools() []Promotion {
 			p.Descriptor.Name = p.Canonical
 		case IsReservedClientToolName(bareName):
 			p.Descriptor.Name = p.Canonical
-			c.warnReservedAlias(bareName, p.Canonical)
+			c.warnDemotedAlias(reservedAliasWarning, bareName, p.Canonical)
+		case IsBuiltinToolName(bareName):
+			p.Descriptor.Name = p.Canonical
+			c.warnDemotedAlias(builtinAliasWarning, bareName, p.Canonical)
 		}
 		if _, dup := seen[p.Descriptor.Name]; dup {
 			continue
@@ -813,12 +819,20 @@ func (c *CompositeBackend) PromotedTools() []Promotion {
 	return out
 }
 
-// warnReservedAlias emits a one-shot WARN log when a bare expose_tools
-// alias collides with a name reserved by an upstream LLM client. The
-// dedup keys on the canonical name, so each backend's reserved-name
-// promotion logs at most once per process lifetime — PromotedTools may
-// be called per tools/list request and we do not want to spam.
-func (c *CompositeBackend) warnReservedAlias(bareName, canonical string) {
+// The WARNs of a bare expose_tools alias that PromotedTools demotes to its
+// canonical form.
+const (
+	reservedAliasWarning = "expose_tools alias collides with a reserved upstream tool name; promoting under canonical form to keep the MCP surface compatible with OpenAI's Responses API"
+	builtinAliasWarning  = "expose_tools alias is the name of a ToolMesh built-in tool; promoting under canonical form so that the name keeps calling the built-in tool"
+)
+
+// warnDemotedAlias emits a one-shot WARN log when a bare expose_tools
+// alias is demoted to its canonical form because it collides with a name
+// reserved by an upstream LLM client or with a built-in tool. The dedup
+// keys on the canonical name, so each backend's demoted promotion logs at
+// most once per process lifetime — PromotedTools may be called per
+// tools/list request and we do not want to spam.
+func (c *CompositeBackend) warnDemotedAlias(msg, bareName, canonical string) {
 	if _, already := c.warnedReservedAlias.LoadOrStore(canonical, struct{}{}); already {
 		return
 	}
@@ -826,7 +840,7 @@ func (c *CompositeBackend) warnReservedAlias(bareName, canonical string) {
 	if logger == nil {
 		return
 	}
-	logger.Warn("expose_tools alias collides with a reserved upstream tool name; promoting under canonical form to keep the MCP surface compatible with OpenAI's Responses API",
+	logger.Warn(msg,
 		"bare_name", bareName,
 		"canonical_name", canonical,
 	)

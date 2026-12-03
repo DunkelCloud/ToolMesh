@@ -61,6 +61,9 @@ type BackendConfig struct {
 // decoder drops an empty list and empty items without a trace, and the
 // backend would run on the instance's credentials where the operator meant
 // each user's.
+//
+// So are two entries with the same name (ErrDuplicateBackendName): the later
+// one would replace the earlier one without a trace.
 func UnmarshalBackendConfig(data []byte, cfg *BackendConfig) error {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
@@ -68,6 +71,9 @@ func UnmarshalBackendConfig(data []byte, cfg *BackendConfig) error {
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
+		return err
+	}
+	if err := checkUniqueBackendNames(data); err != nil {
 		return err
 	}
 	for _, entry := range cfg.Backends {

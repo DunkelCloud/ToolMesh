@@ -184,10 +184,14 @@ for the full narrative and details.
   objects, text becomes strings, attributes `@name` members; namespaces
   are dropped and repeated elements become arrays. `response.xml_arrays`
   names the elements that are always arrays, such as S3 `Contents` or IAM
-  `member`. A redact path matches however often an element occurs, so an
-  STS `GetSessionToken` or `AssumeRole` tool with `redact` on
-  `SecretAccessKey` and `SessionToken` returns neither, and an answer that
-  cannot be converted fails such a tool instead of passing the XML on.
+  `member`. A redact path matches however often an element occurs, also
+  with `[*]`, `[0]` or `.*` after a name or at the start of a path that
+  follows `result_path`, so an STS `GetSessionToken` or `AssumeRole` tool
+  with `redact` on `SecretAccessKey` and `SessionToken` returns neither,
+  and an answer that cannot be converted fails such a tool, with an error
+  that quotes nothing of it, instead of passing the XML on. With
+  `auth.type: sigv4` the session token is also searched for in the
+  converted error answer, where character references are decoded.
   Document type declarations are refused, so no entity is expanded;
   nesting depth and the number of elements are bounded. `format` and
   `xml_arrays` under `defaults.response` apply also to tools with a

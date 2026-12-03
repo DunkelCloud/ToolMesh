@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -41,7 +42,14 @@ const (
 	testWantDoctype       = "document type declaration"
 	testWantNotLocalName  = "is not the local name of an element"
 	testS3MessagePath     = "$.Error.Message"
+	testS3CodePath        = "$.Error.Code"
 	testRedactMemberField = "$.R.Users.member.Password"
+	testRedactAnyPassword = "$[*].Password"
+	testRedactMemberStar  = "$.R.Users.member.*.Password"
+	testRedactTextPath    = "$.R.Secret.#text"
+	testRedactAll         = "$[*]"
+	testGroupPath         = "$.R.Group"
+	testKeyPath           = "$.R.Group.Key"
 )
 
 // Example answers after the AWS API references, with example values only.
@@ -427,6 +435,41 @@ func TestXMLToJSON_Refuses(t *testing.T) {
 	}
 }
 
+// The error of an answer that cannot be converted reaches the caller when a
+// tool with redact fails on it: it must not quote the answer, wherever the
+// decoder stopped.
+func TestXMLToJSON_ErrorsQuoteNoText(t *testing.T) {
+	const secret = "wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY" //nolint:gosec // example value from the AWS docs, not a credential
+	tests := []struct {
+		name, body string
+		wantLine   bool
+	}{
+		{"an ampersand before the secret", `<R><SecretAccessKey>abc&` + secret + `</SecretAccessKey></R>`, true},
+		{"the secret as an unknown entity", "<R>\n<SecretAccessKey>&" + secret + `;</SecretAccessKey></R>`, true},
+		{"the secret as an element that is not closed", `<R><` + secret + `></R>`, true},
+		{"the secret as an attribute without quotes", `<R a=` + secret + `></R>`, true},
+		{"the secret as an end tag", `<R></` + secret + `>`, true},
+		{"the secret as the encoding", `<?xml version="1.0" encoding="` + secret + `"?><R/>`, false},
+		{"the secret as the version", `<?xml version="` + secret + `"?><R/>`, false},
+		{"the secret as a second root element", `<R/><` + secret + `/>`, false},
+		{"the secret as a character reference", `<R>&#` + secret + `;</R>`, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := XMLToJSON([]byte(tt.body), XMLOptions{})
+			if err == nil {
+				t.Fatal("XMLToJSON accepted the document")
+			}
+			if strings.Contains(err.Error(), secret[:8]) {
+				t.Errorf("the error quotes the answer: %v", err)
+			}
+			if tt.wantLine && !strings.Contains(err.Error(), "(line ") {
+				t.Errorf("error = %v, want the line of the syntax error", err)
+			}
+		})
+	}
+}
+
 // FuzzXMLToJSON feeds the converter arbitrary bytes: it must not panic, and
 // whatever it accepts must come out as a JSON object with one member.
 func FuzzXMLToJSON(f *testing.F) {
@@ -582,7 +625,7 @@ func TestErrorMapper_ReadXML(t *testing.T) {
 		wantMessage  string
 		wantProvider string
 	}{
-		{"S3 error", ErrorConfig{MessagePath: testS3MessagePath, CodePath: "$.Error.Code"}, true, testS3Error,
+		{"S3 error", ErrorConfig{MessagePath: testS3MessagePath, CodePath: testS3CodePath}, true, testS3Error,
 			"The specified key does not exist.", "NoSuchKey"},
 		{"IAM error", ErrorConfig{MessagePath: "$.ErrorResponse.Error.Message", CodePath: "$.ErrorResponse.Error.Code"}, true, testIAMError,
 			"The user with name example-user-3 cannot be found.", "NoSuchEntity"},
@@ -590,7 +633,7 @@ func TestErrorMapper_ReadXML(t *testing.T) {
 			"from JSON", ""},
 		{"a proxy page that is neither is the message", ErrorConfig{MessagePath: testS3MessagePath}, true, `<html><body>Bad Gateway<br></body></html>`,
 			`<html><body>Bad Gateway<br></body></html>`, ""},
-		{"without ReadXML the XML answer is the message", ErrorConfig{MessagePath: testS3MessagePath, CodePath: "$.Error.Code"}, false, testS3Error,
+		{"without ReadXML the XML answer is the message", ErrorConfig{MessagePath: testS3MessagePath, CodePath: testS3CodePath}, false, testS3Error,
 			testS3Error, ""},
 	}
 	for _, tt := range tests {
@@ -614,11 +657,87 @@ func TestErrorMapper_ReadXML(t *testing.T) {
 	}
 }
 
+// A session token that an XML error answer quotes in a form the search of
+// the answer as sent cannot see, but the conversion decodes, is redacted in
+// the converted answer, which then replaces the answer.
+func TestRestAuth_RedactEchoedCredentialsXML(t *testing.T) {
+	req := sigV4TokenRequest(t, sigV4Store{svAccessKeyName: svDocsAccessKey, svSecretKeyName: svDocsSecretKey, svTokenName: sigV4TestToken})
+	auth := NewRestAuth(sigV4AuthConfig(), svBucketHost, sigV4Store{}, slog.Default())
+	answer := func(quoted string) string {
+		return `<?xml version="1.0" encoding="UTF-8"?><Error><Code>InvalidToken</Code><Message>The token ` +
+			quoted + ` is malformed.</Message></Error>`
+	}
+	plus, slash := strings.Index(sigV4TestToken, "+"), strings.Index(sigV4TestToken, "/")
+	tests := []struct {
+		name, quoted string
+	}{
+		{"character references", strings.NewReplacer("+", "&#43;", "/", "&#x2F;").Replace(sigV4TestToken)},
+		{"split by a CDATA section", sigV4TestToken[:plus] + "<![CDATA[" + sigV4TestToken[plus:slash] + "]]>" + sigV4TestToken[slash:]},
+		{"split by a comment", sigV4TestToken[:slash] + "<!-- -->" + sigV4TestToken[slash:]},
+		{"split by a child element", sigV4TestToken[:slash] + "<b/>" + sigV4TestToken[slash:]},
+		{"split by a processing instruction", sigV4TestToken[:slash] + "<?x?>" + sigV4TestToken[slash:]},
+	}
+	resp := &http.Response{StatusCode: http.StatusForbidden, Request: req}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := []byte(answer(tt.quoted))
+			// The search of the answer as sent does not find it ...
+			if got := auth.RedactEchoedCredentials(resp, body); string(got) != string(body) {
+				t.Fatalf("the plain search changed the answer, the case tests nothing: %s", got)
+			}
+			// ... the conversion would decode it ...
+			converted, err := XMLToJSON(body, XMLOptions{})
+			if err != nil || !strings.Contains(string(converted), sigV4TestToken) {
+				t.Fatalf("the converted answer does not hold the token, the case tests nothing: %s (%v)", converted, err)
+			}
+			// ... and the XML search redacts it there.
+			got := auth.RedactEchoedCredentialsXML(resp, body, XMLOptions{})
+			if strings.Contains(string(got), "trial12345") {
+				t.Errorf("token left in %s", got)
+			}
+			m := NewErrorMapper(ErrorConfig{MessagePath: testS3MessagePath, CodePath: testS3CodePath}).ReadXML(XMLOptions{})
+			err, _ = m.CheckResponse(resp.StatusCode, got)
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("CheckResponse = %v", err)
+			}
+			if apiErr.ProviderCode != "InvalidToken" || !strings.Contains(apiErr.Message, "The token "+RedactedPlaceholder+" is malformed.") {
+				t.Errorf("message %q, provider code %q", apiErr.Message, apiErr.ProviderCode)
+			}
+		})
+	}
+
+	// A token the plain search finds leaves the answer XML.
+	body := []byte(answer(sigV4TestToken))
+	got := string(auth.RedactEchoedCredentialsXML(resp, body, XMLOptions{}))
+	if strings.Contains(got, "trial12345") || !strings.HasPrefix(got, "<?xml") || !strings.Contains(got, RedactedPlaceholder) {
+		t.Errorf("plain token: got %s", got)
+	}
+	// A successful answer and another auth type are not searched.
+	hidden := []byte(answer(tests[0].quoted))
+	if got := auth.RedactEchoedCredentialsXML(&http.Response{StatusCode: http.StatusOK, Request: req}, hidden, XMLOptions{}); string(got) != string(hidden) {
+		t.Errorf("a 200 answer was changed: %s", got)
+	}
+	bearer := NewRestAuth(AuthConfig{Type: authTypeBearer, Credential: "c"}, svBucketHost, sigV4Store{}, slog.Default())
+	if got := bearer.RedactEchoedCredentialsXML(resp, hidden, XMLOptions{}); string(got) != string(hidden) {
+		t.Errorf("another auth type changed the answer: %s", got)
+	}
+}
+
 func TestRedactXMLResult(t *testing.T) {
 	const (
 		oneMember  = `{"R": {"Users": {"member": {"Name": "a", "Password": "p1"}}}}`
 		twoMembers = `{"R": {"Users": {"member": [{"Name": "a", "Password": "p1"}, {"Name": "b", "Password": "p2"}]}}}`
 		redacted   = `"[REDACTED]"`
+		// What result_path $.R.Users.member leaves of oneMember and twoMembers.
+		oneSelected  = `{"Name": "a", "Password": "p1"}`
+		twoSelected  = `[{"Name": "a", "Password": "p1"}, {"Name": "b", "Password": "p2"}]`
+		oneRedacted  = `{"Name": "a", "Password": ` + redacted + `}`
+		twoRedacted  = `[{"Name": "a", "Password": ` + redacted + `}, {"Name": "b", "Password": ` + redacted + `}]`
+		twoWrappers  = `{"R": {"Users": [{"member": {"Name": "a", "Password": "p1"}}, {"member": {"Name": "b", "Password": "p2"}}]}}`
+		wrappersDone = `{"R": {"Users": [{"member": {"Name": "a", "Password": ` + redacted + `}}, {"member": {"Name": "b", "Password": ` + redacted + `}}]}}`
+		oneDone      = `{"R": {"Users": {"member": ` + oneRedacted + `}}}`
+		twoDone      = `{"R": {"Users": {"member": ` + twoRedacted + `}}}`
 	)
 	tests := []struct {
 		name string
@@ -642,6 +761,25 @@ func TestRedactXMLResult(t *testing.T) {
 		{"[*] on a string that occurs once", `{"R": {"Key": "k"}}`, "$.R.Key[*]", `{"R": {"Key": ` + redacted + `}}`},
 		{"a whole element that repeats", twoMembers, "$.R.Users.member", `{"R": {"Users": {"member": ` + redacted + `}}}`},
 		{"an absent element is a no-op", oneMember, "$.R.Groups.member.Password", oneMember},
+		// A selector without a name before it, as a path after result_path
+		// or transform starts, or as .* after a name.
+		{"$[*] on an element that occurs once", oneSelected, testRedactAnyPassword, oneRedacted},
+		{"$[*] on an element that repeats", twoSelected, testRedactAnyPassword, twoRedacted},
+		{"$[0] on an element that occurs once", oneSelected, "$[0].Password", oneRedacted},
+		{"$[-1] on an element that occurs once", oneSelected, "$[-1].Password", oneRedacted},
+		{"$[1] on an element that occurs once matches nothing", oneSelected, "$[1].Password", oneSelected},
+		{".* after an element that occurs once", oneMember, testRedactMemberStar, oneDone},
+		{".* after an element that repeats", twoMembers, testRedactMemberStar, twoDone},
+		{".* on the parent of an element that occurs once", oneMember, "$.R.Users.*.Password", oneDone},
+		{".* on a parent that repeats", twoWrappers, "$.R.Users.*.Password", wrappersDone},
+		{"[*] on a parent that repeats", twoWrappers, "$.R.Users[*].Password", wrappersDone},
+		{".* alone on an element that occurs once", oneMember, "$.R.Users.member.*", `{"R": {"Users": {"member": ` + redacted + `}}}`},
+		// #text, whether the element carries attributes or not.
+		{"#text of an element without attributes", `{"R": {"Secret": "s"}}`, testRedactTextPath, `{"R": {"Secret": ` + redacted + `}}`},
+		{"#text of an element with attributes", `{"R": {"Secret": {"@enc": "b64", "#text": "s"}}}`, testRedactTextPath,
+			`{"R": {"Secret": {"@enc": "b64", "#text": ` + redacted + `}}}`},
+		{"#text of an element that repeats", `{"R": {"Secret": ["s", {"@enc": "b64", "#text": "t"}]}}`, testRedactTextPath,
+			`{"R": {"Secret": [` + redacted + `, {"@enc": "b64", "#text": ` + redacted + `}]}}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -653,12 +791,128 @@ func TestRedactXMLResult(t *testing.T) {
 		})
 	}
 
-	// RedactResult keeps the JSON reading: a name does not reach into an array.
-	got, err := RedactResult([]byte(twoMembers), []string{testRedactMemberField})
-	if err != nil {
-		t.Fatal(err)
+	// RedactResult keeps the JSON reading: a name does not reach into an
+	// array, and a selector without a name does not make a list of one.
+	for _, c := range []struct{ body, path string }{
+		{twoMembers, testRedactMemberField},
+		{oneSelected, testRedactAnyPassword},
+		{oneSelected, "$[0].Password"},
+		{oneMember, testRedactMemberStar},
+		{`{"R": {"Secret": "s"}}`, testRedactTextPath},
+	} {
+		got, err := RedactResult([]byte(c.body), []string{c.path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertJSONEqual(t, got, c.body)
 	}
-	assertJSONEqual(t, got, twoMembers)
+}
+
+// TestRedactXMLResult_SameForEveryCount converts documents in which every
+// element on the way to a secret occurs one to three times, with and
+// without xml_arrays and attributes, and checks for each documented form
+// of a redact path that no secret is left: a path matches however often an
+// element occurs. The paths after result_path run on what ExtractResult
+// leaves, in the order of the response pipeline.
+func TestRedactXMLResult_SameForEveryCount(t *testing.T) {
+	const marker = "SECRET-"
+	type pathSet struct {
+		resultPath string
+		paths      []string
+		keepsIDs   bool // the Id elements are not selected and must stay
+	}
+	sets := []pathSet{
+		{"", []string{"$.R.Group.Key.Secret"}, true},
+		{"", []string{"$.R.Group[*].Key[*].Secret"}, true},
+		{"", []string{"$.R.Group.Key[*].Secret"}, true},
+		{"", []string{"$.R.Group[0].Key.Secret", "$.R.Group[1].Key.Secret", "$.R.Group[2].Key.Secret"}, true},
+		{"", []string{"$.R.Group.Key[0].Secret", "$.R.Group.Key[1].Secret", "$.R.Group.Key[2].Secret"}, true},
+		{"", []string{"$.R.Group.Key.Secret[*]"}, true},
+		{"", []string{"$.R.Group.Key.Secret.#text"}, true},
+		{"", []string{"$.R.Group.Key.*.Secret"}, true},
+		{"", []string{"$.R.Group.*.Secret"}, true},
+		{"", []string{"$.R.*.Key.Secret"}, true},
+		{"", []string{"$.*.Group.Key.Secret"}, true},
+		{"", []string{"$[*].Group.Key.Secret"}, true},
+		{"", []string{"$.R.Group.Key.*"}, false},
+		{testGroupPath, []string{"$.Key.Secret"}, true},
+		{testGroupPath, []string{"$[*].Key.Secret"}, true},
+		{testGroupPath, []string{"$[0].Key.Secret", "$[1].Key.Secret", "$[2].Key.Secret"}, true},
+		{testGroupPath, []string{"$.*.Secret"}, true},
+		{testGroupPath, []string{"$[*].Key[*].Secret"}, true},
+		{testGroupPath, []string{"$[*].*"}, false},
+		{testKeyPath, []string{"$.Secret"}, true},
+		{testKeyPath, []string{"$[*].Secret"}, true},
+		{testKeyPath, []string{"$[0].Secret", "$[1].Secret", "$[2].Secret"}, true},
+		{testKeyPath, []string{"$.*.Secret"}, true},
+		{testKeyPath, []string{"$[*].Secret.#text"}, true},
+		{testKeyPath, []string{testRedactAll}, false},
+	}
+	arrayChoices := [][]string{nil, {"Key"}, {"Group", "Key", "Secret"}}
+	for groups := 1; groups <= 3; groups++ {
+		for keys := 1; keys <= 3; keys++ {
+			for secrets := 1; secrets <= 2; secrets++ {
+				for _, attr := range []bool{false, true} {
+					doc := countDocument(groups, keys, secrets, attr, marker)
+					for _, arrays := range arrayChoices {
+						converted, err := XMLToJSON([]byte(doc), XMLOptions{Arrays: arrays})
+						if err != nil {
+							t.Fatalf("convert: %v\n%s", err, doc)
+						}
+						for _, set := range sets {
+							body := converted
+							if set.resultPath != "" {
+								body, err = ExtractResult(converted, set.resultPath)
+								if err != nil {
+									// The pipeline fails here, and a tool with
+									// redact fails closed: nothing to check.
+									continue
+								}
+							}
+							got, err := RedactXMLResult(body, set.paths)
+							if err != nil {
+								t.Fatal(err)
+							}
+							name := fmt.Sprintf("groups=%d keys=%d secrets=%d attributes=%v xml_arrays=%v result_path=%q redact=%v",
+								groups, keys, secrets, attr, arrays, set.resultPath, set.paths)
+							if strings.Contains(string(got), marker) {
+								t.Errorf("%s: a secret is left: %s", name, got)
+							}
+							if set.keepsIDs && strings.Count(string(got), "ID-") != groups*keys {
+								t.Errorf("%s: an Id was redacted too: %s", name, got)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// countDocument returns <R> with groups <Group> elements of keys <Key>
+// elements each, each Key with an <Id> and secrets <Secret> elements whose
+// text starts with marker, with an attribute when attr is set.
+func countDocument(groups, keys, secrets int, attr bool, marker string) string {
+	var b strings.Builder
+	b.WriteString("<R>")
+	for g := 0; g < groups; g++ {
+		fmt.Fprintf(&b, "<Group><Name>group-%d</Name>", g)
+		for k := 0; k < keys; k++ {
+			fmt.Fprintf(&b, "<Key><Id>ID-%d-%d</Id>", g, k)
+			for s := 0; s < secrets; s++ {
+				if attr {
+					b.WriteString(`<Secret enc="plain">`)
+				} else {
+					b.WriteString("<Secret>")
+				}
+				fmt.Fprintf(&b, "%s%d-%d-%d</Secret>", marker, g, k, s)
+			}
+			b.WriteString("</Key>")
+		}
+		b.WriteString("</Group>")
+	}
+	b.WriteString("</R>")
+	return b.String()
 }
 
 // The STS answer converted and redacted: neither the secret key nor the

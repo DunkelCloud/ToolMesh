@@ -153,7 +153,8 @@ func ErrorXMLOptions(cfg *ErrorConfig, tool, defaults *ResponseConfig) (XMLOptio
 // character references, and never loads an external document. The document
 // must be UTF-8, have one root element and nothing but white space outside
 // it, nest no deeper than MaxXMLDepth and have at most MaxXMLNodes elements
-// and attributes.
+// and attributes. An error names the rule the answer breaks, and for a
+// syntax error the line, but never quotes the answer.
 func XMLToJSON(body []byte, opts XMLOptions) ([]byte, error) {
 	doc, err := decodeXMLDocument(body, opts)
 	if err != nil {
@@ -242,12 +243,12 @@ func decodeXMLDocument(body []byte, opts XMLOptions) (map[string]any, error) {
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("the answer is not well-formed XML: %w", err)
+			return nil, notWellFormed(err)
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
 			if len(open) == 0 && rootDone {
-				return nil, fmt.Errorf("the XML answer has more than one root element (a second <%s>)", t.Name.Local)
+				return nil, errors.New("the XML answer has more than one root element")
 			}
 			if len(open) >= MaxXMLDepth {
 				return nil, fmt.Errorf("the XML answer nests elements more than %d deep", MaxXMLDepth)
@@ -303,6 +304,19 @@ func decodeXMLDocument(body []byte, opts XMLOptions) (map[string]any, error) {
 		return nil, fmt.Errorf("the answer has no XML root element")
 	}
 	return document.members, nil
+}
+
+// notWellFormed returns the error of an answer the decoder refused, without
+// the decoder's message: that quotes the answer (the name of an element or
+// entity, the encoding the declaration names), and the error reaches the
+// caller when a tool with response.redact fails on the answer, and the log
+// otherwise. Only the line of a syntax error is kept.
+func notWellFormed(err error) error {
+	var syntaxErr *xml.SyntaxError
+	if errors.As(err, &syntaxErr) {
+		return fmt.Errorf("the answer is not well-formed XML (line %d)", syntaxErr.Line)
+	}
+	return errors.New("the answer is not well-formed XML, or its XML declaration names a version other than 1.0 or an encoding other than UTF-8")
 }
 
 // validXMLArrayName reports whether name can stand in response.xml_arrays:

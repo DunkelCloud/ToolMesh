@@ -60,11 +60,24 @@ func RedactResult(body []byte, paths []string) ([]byte, error) {
 // whose answers are converted from XML (response.format: xml). It works as
 // RedactResult, except that a path matches the same elements whether an
 // element occurs once or several times, since the converter makes an
-// element an array only when it repeats (or is listed in xml_arrays): a
-// name selector that meets an array applies to each of its items, and an
-// index or [*] after a name that holds a single value selects that value as
-// if it were a list of one. A path thus never fails to match because of how
-// often an element occurred; it can only match more.
+// element an array only when it repeats (or is listed in xml_arrays). Every
+// value a path step reaches stands for the occurrences of an element: the
+// items of an array, or the value itself when it is not an array. So
+//
+//   - a name selector that meets an array applies to each of its items;
+//   - [0] and [-1] select a value that is not an array as a list of one;
+//   - [*] and .* select each occurrence and each member of an occurrence
+//     that is an object: what [*] selects in a list of elements and what
+//     .* selects in a single one.
+//
+// This holds wherever the selector stands: after a name, as in
+// $.R.Keys.Key[*].Secret or $.R.Keys.Key.*.Secret, and at the start of a
+// path that is applied after result_path or transform, as in $[*].Secret
+// or $[0].Secret. Likewise "#text" selects an element that is a plain
+// string: the converter keeps the text under "#text" only when the element
+// also has attributes or child elements. A path thus never fails to match
+// because of how often an element occurred, or whether it carried
+// attributes; it can only match more.
 func RedactXMLResult(body []byte, paths []string) ([]byte, error) {
 	return redactResult(body, paths, true)
 }
@@ -105,7 +118,8 @@ func redactResult(body []byte, paths []string, lists bool) ([]byte, error) {
 // slices are mutated in place; the return value matters for the root and
 // for scalar replacement. Branches where the path does not apply are left
 // untouched (§9.3: valid-but-absent is a no-op). With lists, a name
-// selector applies to every item of an array it meets (see RedactXMLResult).
+// selector applies to every item of an array it meets, and "#text" to a
+// string (see RedactXMLResult).
 func redactValue(data any, segs []pathSegment, lists bool) any {
 	if len(segs) == 0 {
 		return RedactedPlaceholder
@@ -118,6 +132,11 @@ func redactValue(data any, segs []pathSegment, lists bool) any {
 			arr[i] = redactValue(arr[i], segs, lists)
 		}
 		return data
+	}
+	if s, ok := current.(string); ok && lists && seg.field == XMLTextKey {
+		// The text of an element without attributes and child elements:
+		// the element is the string itself.
+		return redactSelected(s, seg, rest, lists)
 	}
 	if seg.field != "" {
 		m, ok := current.(map[string]any)
@@ -139,13 +158,16 @@ func redactValue(data any, segs []pathSegment, lists bool) any {
 }
 
 // redactSelected applies a bracket selector (wildcard or index) of seg to
-// val and recurses with the remaining segments. With lists, a value under a
-// name that is not an array also stands for a list of one: [*], [0] and
-// [-1] select it (see RedactXMLResult).
+// val and recurses with the remaining segments. With lists, val stands for
+// the occurrences of an element, with or without a name before the
+// selector: [*] and .* select as redactOccurrences does, and [0] and [-1]
+// select a value that is not an array as a list of one (see
+// RedactXMLResult).
 func redactSelected(val any, seg pathSegment, rest []pathSegment, lists bool) any {
-	_, isArray := val.([]any)
-	single := lists && seg.field != "" && !isArray
 	if seg.wildcard {
+		if lists {
+			return redactOccurrences(val, rest)
+		}
 		switch v := val.(type) {
 		case []any:
 			for i := range v {
@@ -156,15 +178,12 @@ func redactSelected(val any, seg pathSegment, rest []pathSegment, lists bool) an
 				v[k] = redactValue(v[k], rest, lists)
 			}
 		}
-		if single {
-			return redactValue(val, rest, lists)
-		}
 		return val
 	}
 	if seg.index != nil {
 		arr, ok := val.([]any)
 		if !ok {
-			if single && (*seg.index == 0 || *seg.index == -1) {
+			if lists && (*seg.index == 0 || *seg.index == -1) {
 				return redactValue(val, rest, lists)
 			}
 			return val
@@ -181,4 +200,36 @@ func redactSelected(val any, seg pathSegment, rest []pathSegment, lists bool) an
 	}
 	// Plain name segment: already resolved by the caller.
 	return redactValue(val, rest, lists)
+}
+
+// redactOccurrences is the wildcard of RedactXMLResult. val stands for the
+// occurrences of an element: the items of an array, or val itself when it
+// is not one. The wildcard selects each occurrence, as [*] does in a list,
+// and each member of an occurrence that is an object, as .* does in an
+// object, so that it selects the same elements whether the element
+// occurred once or several times. Selecting more only redacts more.
+//
+// As an occurrence and its members are both selected, a run of k wildcards
+// in a row (.*.*) reaches a value on up to 2^k routes. The paths come from
+// the DADL and name the elements they mean, so such runs stay short; the
+// size of the answer only scales the work, as for any path.
+func redactOccurrences(val any, rest []pathSegment) any {
+	occurrences, isArray := val.([]any)
+	if !isArray {
+		occurrences = []any{val}
+	}
+	for i, occurrence := range occurrences {
+		if members, ok := occurrence.(map[string]any); ok {
+			for k := range members {
+				members[k] = redactValue(members[k], rest, true)
+			}
+		}
+		// A map was changed in place above; the occurrence itself is
+		// walked last, so that an empty rest replaces it whole.
+		occurrences[i] = redactValue(occurrence, rest, true)
+	}
+	if !isArray {
+		return occurrences[0]
+	}
+	return val
 }

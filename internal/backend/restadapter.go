@@ -1231,7 +1231,7 @@ func (a *RESTAdapter) doRequest(ctx context.Context, tool *dadl.ToolDef, params 
 	}
 	// An API may quote a credential of the request in its answer (S3 quotes
 	// the session token in some error answers); it never reaches the caller.
-	body = a.auth.RedactEchoedCredentials(resp, body)
+	body = a.redactEchoed(tool, resp, body)
 
 	return resp, body, nil
 }
@@ -2120,6 +2120,25 @@ func (a *RESTAdapter) effectiveResponseConfig(tool *dadl.ToolDef) *dadl.Response
 // they are XML (response.format: xml, see dadl.EffectiveXMLOptions).
 func (a *RESTAdapter) xmlOptions(tool *dadl.ToolDef) (dadl.XMLOptions, bool) {
 	return dadl.EffectiveXMLOptions(tool.Response, a.spec.Backend.Defaults.Response)
+}
+
+// redactEchoed replaces, in an answer to a request of tool, the credentials
+// of the request that the answer quotes (see
+// dadl.RestAuth.RedactEchoedCredentials). When the tool's answers or error
+// answers are read as XML, the converted answer is searched too (see
+// dadl.RestAuth.RedactEchoedCredentialsXML), since the conversion decodes
+// forms of a credential the search of the answer as sent cannot see.
+func (a *RESTAdapter) redactEchoed(tool *dadl.ToolDef, resp *http.Response, body []byte) []byte {
+	opts, isXML := a.xmlOptions(tool)
+	if !isXML {
+		if cfg := a.effectiveErrorConfig(tool); cfg != nil {
+			opts, isXML = dadl.ErrorXMLOptions(cfg, tool.Response, a.spec.Backend.Defaults.Response)
+		}
+	}
+	if isXML {
+		return a.auth.RedactEchoedCredentialsXML(resp, body, opts)
+	}
+	return a.auth.RedactEchoedCredentials(resp, body)
 }
 
 // toolErrorMapper returns the mapper for the error answers of tool under

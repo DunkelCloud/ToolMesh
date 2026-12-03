@@ -18,12 +18,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 )
@@ -211,9 +213,12 @@ func TestRESTAdapter_XMLResponse_STSRedact(t *testing.T) {
 }
 
 // With redact configured, an answer that cannot be converted is never
-// passed on: no path returns the XML text unredacted.
+// passed on: no path returns the XML text unredacted, and the error does
+// not quote the part of the answer the decoder stopped at.
 func TestRESTAdapter_XMLResponse_RedactFailsClosed(t *testing.T) {
 	secret := "<SecretAccessKey>" + testXMLSecretKey + "</SecretAccessKey>"
+	// The part of the secret key before "/": the decoder reads it as a name.
+	name := testXMLSecretKey[:strings.Index(testXMLSecretKey, "/")]
 	tests := []struct {
 		name, body string
 	}{
@@ -223,6 +228,10 @@ func TestRESTAdapter_XMLResponse_RedactFailsClosed(t *testing.T) {
 		{"text before the document", `note ` + secret},
 		{"nesting beyond the limit", strings.Repeat("<a>", dadl.MaxXMLDepth) + secret + strings.Repeat("</a>", dadl.MaxXMLDepth)},
 		{"an encoding other than UTF-8", `<?xml version="1.0" encoding="ISO-8859-1"?><r>` + secret + `</r>`},
+		{"an unescaped ampersand before the secret", `<r><SecretAccessKey>&` + testXMLSecretKey + `</SecretAccessKey></r>`},
+		{"the secret as an element that is not closed", `<r><` + name + `></r>`},
+		{"the secret as the encoding", `<?xml version="1.0" encoding="` + name + `"?><r/>`},
+		{"the secret as a second root element", `<r/><` + name + `/>`},
 	}
 	response := `      response:
         format: xml
@@ -238,8 +247,192 @@ func TestRESTAdapter_XMLResponse_RedactFailsClosed(t *testing.T) {
 			if !result.IsError {
 				t.Errorf("want an error result, got: %s", text)
 			}
-			if strings.Contains(text, testXMLSecretKey) {
+			if strings.Contains(text, "EXAMPLE-secret") {
 				t.Errorf("the unredacted answer reached the caller: %s", text)
+			}
+		})
+	}
+}
+
+// keysDADL returns a DADL whose tool list_keys reads the Key elements of an
+// XML listing through result_path and redacts them with the paths redact
+// (a YAML flow sequence).
+func keysDADL(redact string) string {
+	return `
+spec: "https://dadl.ai/spec/dadl-spec-v0.2.md"
+requires:
+  features: [xml_response]
+backend:
+  name: keys
+  type: rest
+  base_url: %s
+  tools:
+    list_keys:
+      method: GET
+      path: /keys
+      response:
+        format: xml
+        result_path: $.ListKeysResponse.Keys.Key
+        redact: ` + redact + `
+`
+}
+
+// keysListing returns a listing of n keys, each with its secret.
+func keysListing(n int) string {
+	var b strings.Builder
+	b.WriteString("<ListKeysResponse><Keys>")
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&b, "<Key><Id>key-%d</Id><Secret>%s-%d</Secret></Key>", i, testXMLSecretKey, i)
+	}
+	b.WriteString("</Keys></ListKeysResponse>")
+	return b.String()
+}
+
+// A redact path that starts with a selector without a name, applied after
+// result_path, hides the secrets of a listing with one key as of one with
+// several, though the converter makes the only key an object and several
+// keys an array.
+func TestRESTAdapter_XMLResponse_RedactAfterResultPathAnyCount(t *testing.T) {
+	for _, redact := range []string{`["$[*].Secret"]`, `["$[0].Secret", "$[1].Secret"]`, `["$.*.Secret"]`, `["$.Secret"]`} {
+		for _, n := range []int{1, 2} {
+			t.Run(fmt.Sprintf("%s with %d keys", redact, n), func(t *testing.T) {
+				a := xmlTestAdapter(t, keysDADL(redact), http.StatusOK, keysListing(n))
+				result, err := a.Execute(context.Background(), "list_keys", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				text := resultText(t, result)
+				if result.IsError {
+					t.Fatalf("error result: %s", text)
+				}
+				if strings.Contains(text, "EXAMPLE-secret") {
+					t.Errorf("a secret reached the caller: %s", text)
+				}
+				if strings.Count(text, "key-") != n || strings.Count(text, dadl.RedactedPlaceholder) != n {
+					t.Errorf("want %d Ids and %d placeholders: %s", n, n, text)
+				}
+			})
+		}
+	}
+}
+
+// An XML tool under pagination.behavior auto: the paginator finds no list
+// in the XML answer and leaves the first page as it is, and the pipeline
+// converts and redacts it.
+func TestRESTAdapter_XMLResponse_RedactWithAutoPagination(t *testing.T) {
+	const creds = testXMLCredsPath + "."
+	defaults := `  defaults:
+    pagination:
+      strategy: cursor
+      behavior: auto
+      request:
+        cursor_param: marker
+      response:
+        next_cursor: $.next`
+	response := `      response:
+        format: xml
+        redact: ["` + creds + `SecretAccessKey", "` + creds + `SessionToken"]`
+	a := xmlTestAdapter(t, stsDADL(defaults, response), http.StatusOK, testXMLGetSessionToken)
+	result, err := a.Execute(context.Background(), "get_session_token", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := resultText(t, result)
+	if result.IsError || !strings.HasPrefix(text, `{"`+testXMLSTSRoot+`"`) {
+		t.Fatalf("want the converted answer, got %s (error %v)", text, result.IsError)
+	}
+	if strings.Contains(text, "EXAMPLE-secret") || strings.Contains(text, "EXAMPLE-session") {
+		t.Errorf("a secret reached the caller: %s", text)
+	}
+}
+
+// sigv4XMLDADL returns a DADL of an XML API signed with sigv4 and a session
+// token, with errorsBlock (YAML indented under defaults, or empty) as its
+// errors block.
+func sigv4XMLDADL(errorsBlock string) string {
+	return `
+spec: "https://dadl.ai/spec/dadl-spec-v0.2.md"
+requires:
+  features: [xml_response]
+backend:
+  name: objects
+  type: rest
+  base_url: %s
+  auth:
+    type: sigv4
+    access_key_credential: objects_access_key
+    secret_key_credential: objects_secret_key
+    session_token_credential: objects_session_token
+    region: us-east-1
+    service: s3
+  defaults:
+    response:
+      format: xml
+` + errorsBlock + `
+  tools:
+    list_buckets:
+      method: GET
+      path: /
+`
+}
+
+// A session token that an XML error answer quotes with character
+// references, which the search of the answer as sent cannot see, reaches
+// neither the error message the errors paths read nor the answer passed on
+// without an errors block: the converted answer is searched too.
+func TestRESTAdapter_XMLResponse_EchoedTokenDecoded(t *testing.T) {
+	const token = "EXAMPLE-session-token/of+the==trial98765" //nolint:gosec // test fixture, not a credential
+	hidden := strings.NewReplacer("+", "&#43;", "/", "&#x2F;").Replace(token)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Amz-Security-Token") != token {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set(testHeaderContentType, "application/xml")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`<Error><Code>InvalidToken</Code><Message>The provided token is malformed: ` + hidden +
+			`</Message><Token-0>` + hidden + `</Token-0></Error>`))
+	}))
+	t.Cleanup(srv.Close)
+	creds := &testCredStore{creds: map[string]string{
+		"objects_access_key": "AKIDEXAMPLE", "objects_secret_key": "example-secret-key", "objects_session_token": token,
+	}}
+	tests := []struct {
+		name, errors string
+		mapped       bool
+	}{
+		{"errors paths", `    errors:
+      message_path: $.Error.Message
+      code_path: $.Error.Code`, true},
+		{"no errors block", "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			spec, err := dadl.ParseBytes([]byte(fmt.Sprintf(sigv4XMLDADL(tt.errors), srv.URL)))
+			if err != nil {
+				t.Fatalf("ParseBytes: %v", err)
+			}
+			a, err := NewRESTAdapter(spec, creds, slog.Default(), testRESTOpts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := a.Execute(context.Background(), "list_buckets", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			encoded, _ := json.Marshal(result)
+			if !result.IsError || strings.Contains(string(encoded), "trial98765") {
+				t.Fatalf("want an error result without the token, got %s", encoded)
+			}
+			if !strings.Contains(string(encoded), "InvalidToken") || !strings.Contains(string(encoded), dadl.RedactedPlaceholder) {
+				t.Errorf("want the API's error code and the placeholder: %s", encoded)
+			}
+			if tt.mapped {
+				apiErr := apiErrorFromMetadata(result)
+				if apiErr == nil || apiErr.ProviderCode != "InvalidToken" ||
+					apiErr.Message != "The provided token is malformed: "+dadl.RedactedPlaceholder {
+					t.Errorf("error = %+v", apiErr)
+				}
 			}
 		})
 	}
@@ -420,5 +613,51 @@ func TestRESTAdapter_XMLResponse_ErrorAnswer(t *testing.T) {
 					apiErr.Code, apiErr.Message, apiErr.ProviderCode, tt.wantCode, tt.wantMsg, tt.wantProvider)
 			}
 		})
+	}
+}
+
+// A resumable upload whose API answers in XML: the final answer goes
+// through the same pipeline, converted and redacted, in the call that
+// finishes the upload and in a repeated call that returns the kept answer.
+func TestUpload_XMLResponseRedacted(t *testing.T) {
+	const uploadSecret = "EXAMPLE-upload-secret-of-the-test" //nolint:gosec // test fixture, not a credential
+	fx := newUploadFixture(t)
+	doc := strings.Replace(uploadDADL, "features: [resumable_upload]", "features: [resumable_upload, xml_response]", 1)
+	doc = strings.Replace(doc, "      response:\n        result_path: \"$\"\n",
+		"      response:\n        format: xml\n        redact: [\"$.Video.UploadSecret\"]\n", 1)
+	if !strings.Contains(doc, "format: xml") {
+		t.Fatal("the fixture DADL changed; the test does not apply")
+	}
+	spec, err := dadl.ParseBytes([]byte(fmt.Sprintf(doc, fx.srv.srv.URL)))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	a, err := NewRESTAdapter(spec, fx.creds, slog.Default(), testRESTOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.SetBlobStore(fx.store)
+	fx.a = a
+	fx.srv.setHook(func(kind string, _ int, _ *fakeSession, w http.ResponseWriter, r *http.Request) bool {
+		if kind != upKindChunk {
+			return false
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set(testHeaderContentType, "application/xml")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte("<Video><Id>" + upVideoID + "</Id><UploadSecret>" + uploadSecret + "</UploadSecret></Video>"))
+		return true
+	})
+	handle, _ := fx.file(t, upChunk)
+	for _, call := range []string{"finishing", "repeated"} {
+		result := fx.call(t, handle, 10*time.Second)
+		wantSuccess(t, result)
+		text := resultText(t, result)
+		if strings.Contains(text, uploadSecret) || !strings.HasPrefix(text, `{"Video":`) || !strings.Contains(text, dadl.RedactedPlaceholder) {
+			t.Errorf("%s call: got %s, want the converted answer with the secret redacted", call, text)
+		}
+		if call == "repeated" && result.Metadata[metadataKeyUploadRepeated] != true {
+			t.Errorf("second call metadata = %v, want upload_repeated", result.Metadata)
+		}
 	}
 }

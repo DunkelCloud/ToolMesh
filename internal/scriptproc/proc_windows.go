@@ -16,7 +16,19 @@
 
 package scriptproc
 
-import "os"
+import (
+	"os"
+	"path/filepath"
+)
+
+// workerDir is the working directory of a worker: the root of the system
+// drive.
+func workerDir() string {
+	if root := os.Getenv("SystemRoot"); root != "" {
+		return filepath.VolumeName(root) + string(filepath.Separator)
+	}
+	return os.TempDir()
+}
 
 // killedBySystem reports false: Windows has no signal that tells an ending
 // by the system from any other.

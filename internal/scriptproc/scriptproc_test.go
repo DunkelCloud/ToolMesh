@@ -306,3 +306,14 @@ func TestDecodeValueLimits(t *testing.T) {
 		t.Errorf("list = %#v", m["s"])
 	}
 }
+
+// TestSelfTest: a worker starts and answers, from a working directory that
+// exists.
+func TestSelfTest(t *testing.T) {
+	if err := SelfTest(context.Background()); err != nil {
+		t.Fatalf("SelfTest: %v", err)
+	}
+	if _, err := os.Stat(workerDir()); err != nil {
+		t.Errorf("the working directory of a worker: %v", err)
+	}
+}

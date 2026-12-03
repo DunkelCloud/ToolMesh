@@ -129,12 +129,13 @@ func callUnitTool(w *scriptproc.Worker, rt *goja.Runtime, job *unitJob) unitEnd 
 	// the wrapper does not have to JSON-encode the params back into JS
 	// source.
 	params := map[string]any{}
-	if len(job.Params) > 0 {
-		if v, err := scriptproc.DecodeValue(job.Params); err == nil {
-			if m, ok := v.(map[string]any); ok {
-				params = m
-			}
+	if len(job.Params) > 0 && string(job.Params) != "null" {
+		v, err := scriptproc.DecodeValueWithin(job.Params, scriptproc.MaxTrustedValues, scriptproc.MaxTrustedDepth)
+		m, ok := v.(map[string]any)
+		if err != nil || !ok {
+			return unitEnd{Error: fmt.Sprintf("unit %s: read the parameters: %v", job.Unit, err)}
 		}
+		params = m
 	}
 	if err := rt.Set("__toolmesh_params", params); err != nil {
 		return unitEnd{Error: fmt.Sprintf("unit %s: set params: %v", job.Unit, err)}

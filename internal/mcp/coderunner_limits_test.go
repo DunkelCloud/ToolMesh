@@ -200,3 +200,27 @@ func TestCodeRunner_ArgumentsAreBounded(t *testing.T) {
 		t.Errorf("the listing holds %d bytes", len(text))
 	}
 }
+
+// TestListedParams_Bounded: the listing of a failed call keeps a bounded
+// number of the values of its arguments, cuts long texts short and notes
+// what it left out.
+func TestListedParams_Bounded(t *testing.T) {
+	many := make([]any, 1_000_000)
+	for i := range many {
+		many[i] = []any{}
+	}
+	listed := listedParams(map[string]any{"z": many, "b": strings.Repeat("y", 10000), "password": "not-a-real-password"})
+	if listed["password"] != "[REDACTED]" {
+		t.Errorf("password = %v", listed["password"])
+	}
+	if b, _ := listed["b"].(string); !strings.HasSuffix(b, "… (10000 bytes)") {
+		t.Errorf("b is not cut short: %.40s", b)
+	}
+	a, _ := listed["z"].([]any)
+	if len(a) > maxListedValues+1 {
+		t.Fatalf("the listing keeps %d values of z", len(a))
+	}
+	if note, _ := a[len(a)-1].(string); !strings.Contains(note, "more not listed") {
+		t.Errorf("last listed value = %v, want a note", a[len(a)-1])
+	}
+}

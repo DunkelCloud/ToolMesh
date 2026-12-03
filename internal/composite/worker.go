@@ -82,12 +82,16 @@ func runCompositeJob(w *scriptproc.Worker, spec json.RawMessage) (any, error) {
 		return nil, fmt.Errorf("read the job: %w", err)
 	}
 	params := map[string]any{}
-	if len(job.Params) > 0 {
-		if v, err := scriptproc.DecodeValue(job.Params); err == nil {
-			if m, ok := v.(map[string]any); ok {
-				params = m
-			}
+	if len(job.Params) > 0 && string(job.Params) != "null" {
+		v, err := scriptproc.DecodeValueWithin(job.Params, scriptproc.MaxTrustedValues, scriptproc.MaxTrustedDepth)
+		if err != nil {
+			return nil, fmt.Errorf("read the parameters of composite %s: %w", job.Name, err)
 		}
+		m, ok := v.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("the parameters of composite %s are not an object", job.Name)
+		}
+		params = m
 	}
 
 	call := func(tool string, toolParams map[string]any) (any, map[string]any, error) {

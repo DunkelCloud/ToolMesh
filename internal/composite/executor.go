@@ -124,7 +124,7 @@ func Execute(
 	result := &Result{ConsoleOutput: host.console, AuditEvents: host.events}
 	switch {
 	case len(end.Value) > 0:
-		if result.Value, err = scriptproc.DecodeValue(end.Value); err != nil {
+		if result.Value, err = scriptproc.DecodeValueWithin(end.Value, scriptproc.MaxTrustedValues, scriptproc.MaxTrustedDepth); err != nil {
 			return partial, fmt.Errorf("composite %s: read the result: %w", compositeName, err)
 		}
 	case end.Text != "":
@@ -195,7 +195,7 @@ func (h *compositeHost) answer(name string, args json.RawMessage) any {
 	}
 	toolParams := map[string]any{}
 	if len(call.Params) > 0 {
-		v, err := scriptproc.DecodeValue(call.Params)
+		v, err := scriptproc.DecodeValueWithin(call.Params, scriptproc.MaxTrustedValues, scriptproc.MaxTrustedDepth)
 		m, ok := v.(map[string]any)
 		if err != nil || !ok {
 			return compositeReply{Message: fmt.Sprintf("composite %s: api.%s: the arguments could not be read", h.name, call.Tool)}

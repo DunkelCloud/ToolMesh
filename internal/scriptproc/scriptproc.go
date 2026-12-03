@@ -33,6 +33,7 @@ package scriptproc
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -305,8 +306,13 @@ const (
 	MaxDepth = 1000
 )
 
-// errValueLimits is the error for a value beyond MaxValues or MaxDepth.
-var errValueLimits = fmt.Errorf("decode value: more than %d values or nested more than %d levels deep", MaxValues, MaxDepth)
+// Limits of a value of a composite or unit, whose code the operator chose:
+// the size of a message bounds its values, and the depth is that of
+// encoding/json, which bounds the JSON a backend answers with.
+const (
+	MaxTrustedValues = MaxValueBytes
+	MaxTrustedDepth  = 10000
+)
 
 // DecodeValue decodes data, a JSON value a worker sent, with the number types
 // the engine exports: an integer that fits in an int64 as an int64, any other
@@ -314,7 +320,13 @@ var errValueLimits = fmt.Errorf("decode value: more than %d values or nested mor
 // than MaxDepth, or with a number no float64 holds is refused: the server
 // reads it token by token and stops at the limit, before it holds the value.
 func DecodeValue(data json.RawMessage) (any, error) {
-	d := &valueDecoder{dec: json.NewDecoder(bytes.NewReader(data))}
+	return DecodeValueWithin(data, MaxValues, MaxDepth)
+}
+
+// DecodeValueWithin is DecodeValue with limits of its own: at most maxValues
+// values, nested at most maxDepth levels deep.
+func DecodeValueWithin(data json.RawMessage, maxValues, maxDepth int) (any, error) {
+	d := &valueDecoder{dec: json.NewDecoder(bytes.NewReader(data)), maxValues: maxValues, maxDepth: maxDepth}
 	d.dec.UseNumber()
 	v, err := d.value(0)
 	if err != nil {
@@ -328,8 +340,10 @@ func DecodeValue(data json.RawMessage) (any, error) {
 
 // valueDecoder decodes one value and counts what it read.
 type valueDecoder struct {
-	dec    *json.Decoder
-	values int
+	dec       *json.Decoder
+	values    int
+	maxValues int
+	maxDepth  int
 }
 
 // value decodes the next value at depth.
@@ -344,8 +358,8 @@ func (d *valueDecoder) value(depth int) (any, error) {
 // from decodes the value that begins with tok, at depth.
 func (d *valueDecoder) from(tok json.Token, depth int) (any, error) {
 	d.values++
-	if d.values > MaxValues || depth > MaxDepth {
-		return nil, errValueLimits
+	if d.values > d.maxValues || depth > d.maxDepth {
+		return nil, fmt.Errorf("decode value: more than %d values or nested more than %d levels deep", d.maxValues, d.maxDepth)
 	}
 	switch t := tok.(type) {
 	case json.Delim:
@@ -397,4 +411,26 @@ func (d *valueDecoder) from(tok json.Token, depth int) (any, error) {
 		return f, nil
 	}
 	return tok, nil // string, bool or nil
+}
+
+// jobSelfTest is the kind of the job SelfTest runs.
+const jobSelfTest = "selftest"
+
+func init() {
+	Register(jobSelfTest, func(_ *Worker, spec json.RawMessage) (any, error) { return spec, nil })
+}
+
+// SelfTest starts one worker with a job that only answers, so that a server
+// that cannot start its script processes, such as one without /proc or with
+// its binary on a filesystem it may not execute from, says so at startup
+// rather than at every script.
+func SelfTest(ctx context.Context) error {
+	got, err := Run(ctx, jobSelfTest, "ok", Host{})
+	if err != nil {
+		return err
+	}
+	if string(got) != `"ok"` {
+		return fmt.Errorf("the script process answered %s", got)
+	}
+	return nil
 }

@@ -86,3 +86,16 @@ func TestExecute_ConsoleOutputIsBounded(t *testing.T) {
 		t.Errorf("note = %q", note)
 	}
 }
+
+// TestExecute_LargeResult: a composite may return more values than an
+// execute_code script may: its code is the operator's.
+func TestExecute_LargeResult(t *testing.T) {
+	comp := dadl.CompositeDef{Code: `return Array(1100000).fill(0);`, Timeout: longTimeout}
+	res, err := Execute(context.Background(), &comp, "large", nil, mockExecutor(nil), map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if list, ok := res.Value.([]any); !ok || len(list) != 1100000 {
+		t.Errorf("result has %T of length %d, want 1100000 values", res.Value, len(res.Value.([]any)))
+	}
+}

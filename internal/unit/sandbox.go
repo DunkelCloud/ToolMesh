@@ -130,7 +130,7 @@ func runUnitJob(ctx context.Context, job unitJob, host *apiHost) (any, error) {
 	if len(end.Value) == 0 {
 		return nil, nil
 	}
-	v, err := scriptproc.DecodeValue(end.Value)
+	v, err := scriptproc.DecodeValueWithin(end.Value, scriptproc.MaxTrustedValues, scriptproc.MaxTrustedDepth)
 	if err != nil {
 		return nil, fmt.Errorf("unit %s: read the result: %w", job.Unit, err)
 	}
@@ -224,7 +224,7 @@ func (h *apiHost) answer(name string, args json.RawMessage) any {
 
 	params := map[string]any{}
 	if len(call.Params) > 0 {
-		v, err := scriptproc.DecodeValue(call.Params)
+		v, err := scriptproc.DecodeValueWithin(call.Params, scriptproc.MaxTrustedValues, scriptproc.MaxTrustedDepth)
 		m, ok := v.(map[string]any)
 		if err != nil || !ok {
 			return unitReply{Message: fmt.Sprintf("unit %s: api.%s.%s: the arguments could not be read", h.unitName, subName, toolName)}

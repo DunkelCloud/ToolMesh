@@ -129,8 +129,9 @@ func start(ctx context.Context, kind string, spec any) (*Process, error) {
 	cmd := exec.Command(exe, workerArg) //nolint:gosec,noctx // the server's own binary; see above
 	cmd.Env = workerEnv()
 	// The worker needs no directory of its own; it does not run in the
-	// server's.
-	cmd.Dir = os.TempDir()
+	// server's. The directory exists in every image, a scratch image
+	// without /tmp included.
+	cmd.Dir = workerDir()
 	// Wait does not wait for the copy of the worker's standard error longer
 	// than this after the worker ended, should anything else hold it open.
 	cmd.WaitDelay = stopGrace

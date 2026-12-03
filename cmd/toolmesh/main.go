@@ -112,6 +112,12 @@ func main() {
 		logger.Error("invalid memory limit of a script run", "error", err)
 		os.Exit(1)
 	}
+	// Whether this server can start its script processes, known now rather
+	// than at the first script. Without them every script fails; tools
+	// called directly still work, so the server goes on.
+	if err := scriptproc.SelfTest(context.Background()); err != nil {
+		logger.Error("script processes cannot be started: execute_code, composite and unit tools will fail", "error", errors.Unwrap(err))
+	}
 
 	// Apply a soft heap limit to the server process if configured. A soft
 	// limit makes the GC reclaim and throttle before the container's memory

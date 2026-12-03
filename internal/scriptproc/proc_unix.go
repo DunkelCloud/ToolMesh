@@ -21,6 +21,10 @@ import (
 	"syscall"
 )
 
+// workerDir is the working directory of a worker: the root, which exists
+// everywhere.
+func workerDir() string { return "/" }
+
 // killedBySystem reports whether a SIGKILL ended the process, which is how
 // the kernel's out-of-memory killer ends one.
 func killedBySystem(state *os.ProcessState) bool {

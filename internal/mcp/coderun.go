@@ -568,22 +568,48 @@ func plainValue(v any) any {
 // keeps, in bytes.
 const maxListedText = 4096
 
+// maxListedValues is how many values the listing of a failed call keeps of
+// its arguments.
+const maxListedValues = 10000
+
 // listedParams is the arguments of a failed call as its listing shows them:
-// secrets redacted, and a long text cut to its start and its length.
+// secrets redacted, a long text cut to its start and its length, and no more
+// than maxListedValues values, the rest replaced by a note.
 func listedParams(params map[string]any) map[string]any {
 	sanitized := executor.SanitizeParams(params)
 	if sanitized == nil {
 		return nil
 	}
-	out := make(map[string]any, len(sanitized))
-	for k, v := range sanitized {
-		out[k] = clippedValue(v)
+	c := &clipper{left: maxListedValues}
+	out := make(map[string]any, min(len(sanitized), maxListedValues))
+	for _, k := range slices.Sorted(maps.Keys(sanitized)) {
+		if c.left <= 0 {
+			out[elidedKey] = c.elided(len(sanitized) - len(out))
+			break
+		}
+		out[k] = c.clip(sanitized[k])
 	}
 	return out
 }
 
-// clippedValue is v with every text longer than maxListedText cut short.
-func clippedValue(v any) any {
+// elidedKey is the member of a listed object that stands for the members
+// the listing leaves out.
+const elidedKey = "…"
+
+// clipper clips listed values and counts how many may still be kept.
+type clipper struct {
+	left int
+}
+
+// elided is the note for n values left out.
+func (c *clipper) elided(n int) string {
+	return fmt.Sprintf("… (%d more not listed)", n)
+}
+
+// clip is v with a text longer than maxListedText cut short, and with values
+// past the clipper's count left out.
+func (c *clipper) clip(v any) any {
+	c.left--
 	switch x := v.(type) {
 	case string:
 		if len(x) <= maxListedText {
@@ -595,15 +621,23 @@ func clippedValue(v any) any {
 		}
 		return x[:cut] + fmt.Sprintf("… (%d bytes)", len(x))
 	case map[string]any:
-		out := make(map[string]any, len(x))
-		for k, item := range x {
-			out[k] = clippedValue(item)
+		out := make(map[string]any, min(len(x), max(c.left, 0)+1))
+		for _, k := range slices.Sorted(maps.Keys(x)) {
+			if c.left <= 0 {
+				out[elidedKey] = c.elided(len(x) - len(out))
+				break
+			}
+			out[k] = c.clip(x[k])
 		}
 		return out
 	case []any:
-		out := make([]any, len(x))
-		for i, item := range x {
-			out[i] = clippedValue(item)
+		out := make([]any, 0, min(len(x), max(c.left, 0)+1))
+		for _, item := range x {
+			if c.left <= 0 {
+				out = append(out, c.elided(len(x)-len(out)))
+				break
+			}
+			out = append(out, c.clip(item))
 		}
 		return out
 	}

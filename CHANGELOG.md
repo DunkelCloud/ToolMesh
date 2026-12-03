@@ -554,7 +554,8 @@ for the full narrative and details.
   answered by the server through the same pipeline as before. The time of a
   run now begins once its process runs; starting it takes about 30 ms on
   Linux. ToolMesh needs to be able to start its own binary
-  (`/proc/self/exe` on Linux). In a container with a memory limit the
+  (`/proc/self/exe` on Linux); it checks that once at startup and logs
+  `script processes cannot be started` when it cannot. In a container with a memory limit the
   script processes count against it, and the kernel ends one of them before
   the server when it runs out. The arguments of all `toolmesh.*` calls of
   one run may take 64 MB together; the listing of a failed call cuts a text

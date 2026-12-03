@@ -2105,6 +2105,30 @@ get_stats_contributors:
 
 `not_ready_on` is a ToolMesh extension: DADL spec v0.2 does not define the key. A ToolMesh version that does not know it warns and ignores it, and the tool then returns the not-ready response as its result; a validator that checks strictly against the v0.2 schema rejects the file.
 
+### Array query parameters
+
+A query parameter declared `type: array` goes out as one pair per element, under the name the DADL declares and in the order of the array:
+
+```yaml
+params:
+  ids:      { type: array, in: query }   # ids: [7, 9]          -> ?ids=7&ids=9
+  "tags[]": { type: array, in: query }   # "tags[]": ["a", "b"] -> ?tags%5B%5D=a&tags%5B%5D=b
+```
+
+Most APIs read repeated keys as a list (OpenAPI's `style: form` with `explode: true`). APIs built on PHP or Rails want brackets in the key, so their DADL declares the name with them, as `"tags[]"`, and ToolMesh sends it as declared. The pairs of different parameters are ordered by name.
+
+- **Elements.** Strings, numbers and booleans are written like scalar values (`1234567`, `true`) and encoded, so an `&` or `=` in an element cannot add a parameter. A `null` element is skipped, and an empty array sends no pair, as does an array of `null`. A declared `default` that is an array goes out the same way.
+- **What is refused.** An element that is itself an array or an object has no form in a query: the call fails before a request is sent. A string that holds JSON text (`"[\"a\",\"b\"]"`) is not an array; the [type check](#requests-to-rest-backends) answers it with `invalid_input`, as any value of the wrong type.
+- **Pagination.** With `pagination.behavior: auto` every page carries the same pairs as the first.
+- **Other forms.** A comma-separated list (`ids=7,9`) or indexed keys (`ids[0]=7`) are not generated. For an API that wants a comma-separated list, declare a `string` parameter and say in the tool description how to fill it.
+
+```yaml
+requires:
+  features: [array_query]
+```
+
+A ToolMesh version without the feature `array_query` sends an array as one value in Go notation (`tags[]=[a b]`), which an API takes for a single filter value that matches nothing, or something else, without an error. A DADL whose array query parameters must not reach such a version lists `array_query` in `requires.features`: an older ToolMesh then refuses the whole file. The entry is optional; a DADL without it gets the form above all the same. `array_query` is a ToolMesh extension: DADL spec v0.2 does not say how an array goes into a query.
+
 ### Path parameters with slashes
 
 A path parameter takes one segment of the path: a `/` in its value goes out encoded as `%2F`. Some APIs need a value that spans several segments, such as an S3 object key `reports/2026/q1.csv`. A placeholder written `{name+}` (a greedy label, the notation of the AWS API references: `/{Bucket}/{Key+}`) takes such a value. Its `/` stay separators, each segment between them is encoded like any path parameter, and a value with a `.` or `..` segment, also with white space around it, is refused, so it cannot walk up the path. An empty segment is refused too, so the value cannot start with `/` or hold `//`: a server that merges slashes would read `/bucket//` as `/bucket/`. A single trailing `/` (`reports/`, an S3 folder marker) is taken when the label ends the path. The parameter is declared as usual (`key: { type: string, in: path, required: true }`). A path has at most one greedy label, and it fills a whole segment: `/` before it, and `/`, `?` or the end of the path after it.

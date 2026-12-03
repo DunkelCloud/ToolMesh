@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -1351,7 +1352,10 @@ func (a *RESTAdapter) buildToolURL(tool *dadl.ToolDef, params map[string]any) (s
 
 	// A tool path may carry a query of its own ("/search?kind=issue"); the
 	// query parameters then continue it.
-	query := a.buildQuery(tool, params)
+	query, err := a.buildQuery(tool, params)
+	if err != nil {
+		return "", err
+	}
 	if query != "" {
 		sep := "?"
 		if strings.Contains(urlStr, "?") {
@@ -1674,8 +1678,20 @@ func escapeGreedyPathValue(name, value string, trailingSlash bool) (string, erro
 	return strings.Join(segments, "/"), nil
 }
 
-func (a *RESTAdapter) buildQuery(tool *dadl.ToolDef, params map[string]any) string {
-	var parts []string
+// buildQuery renders the `in: query` parameters of a call as an encoded
+// query string, ordered by parameter name. A scalar value is one pair. An
+// array is one pair per element under the declared name, in the order the
+// caller gave: ids [1, 2] goes out as ids=1&ids=2, and a name declared with
+// brackets keeps them ("tags[]" as tags%5B%5D=a&tags%5B%5D=b, the form PHP
+// and Rails read as a list). A nil element is skipped, and an empty array
+// sends nothing. An element that is an array or an object has no form in a
+// query; the call fails instead of sending Go's rendering of it.
+func (a *RESTAdapter) buildQuery(tool *dadl.ToolDef, params map[string]any) (string, error) {
+	type queryParam struct {
+		prefix string // the escaped name with "=", the sort key
+		values []string
+	}
+	var entries []queryParam
 	for name, def := range tool.Params {
 		if def.In != paramInQuery {
 			continue
@@ -1688,10 +1704,51 @@ func (a *RESTAdapter) buildQuery(tool *dadl.ToolDef, params map[string]any) stri
 				continue
 			}
 		}
-		parts = append(parts, url.QueryEscape(name)+"="+url.QueryEscape(formatScalarParam(val)))
+		values, err := queryParamValues(name, val)
+		if err != nil {
+			return "", err
+		}
+		entries = append(entries, queryParam{prefix: url.QueryEscape(name) + "=", values: values})
 	}
-	sort.Strings(parts)
-	return strings.Join(parts, "&")
+	// Names are unique, so ordering by "name=" orders scalar pairs exactly
+	// as sorting the whole "name=value" strings did, and the elements of an
+	// array keep their order.
+	sort.Slice(entries, func(i, j int) bool { return entries[i].prefix < entries[j].prefix })
+	var parts []string
+	for _, e := range entries {
+		for _, v := range e.values {
+			parts = append(parts, e.prefix+url.QueryEscape(v))
+		}
+	}
+	return strings.Join(parts, "&"), nil
+}
+
+// queryParamValues returns the texts a query parameter's value is sent as:
+// one for a scalar, one per element that is not nil for an array.
+func queryParamValues(name string, val any) ([]string, error) {
+	if !isListValue(val) {
+		return []string{formatScalarParam(val)}, nil
+	}
+	list := reflect.ValueOf(val)
+	values := make([]string, 0, list.Len())
+	for i := range list.Len() {
+		elem := list.Index(i).Interface()
+		if elem == nil {
+			continue
+		}
+		if isListValue(elem) || reflect.ValueOf(elem).Kind() == reflect.Map {
+			return nil, fmt.Errorf("query parameter %q: element %d is an array or object, but a query carries only strings, numbers and booleans", name, i)
+		}
+		values = append(values, formatScalarParam(elem))
+	}
+	return values, nil
+}
+
+// isListValue reports whether val is a slice or array, the Go forms of a
+// JSON array.
+func isListValue(val any) bool {
+	k := reflect.ValueOf(val).Kind()
+	return k == reflect.Slice || k == reflect.Array
 }
 
 // buildBody collects all `in: body` parameters into a map for JSON marshaling.
@@ -2387,13 +2444,18 @@ func (c *byteCounter) Read(p []byte) (int, error) {
 func (a *RESTAdapter) paginateResults(ctx context.Context, tool *dadl.ToolDef, params map[string]any, firstResp *http.Response, firstBody []byte, config *dadl.PaginationConfig) ([]byte, error) {
 	paginator := dadl.NewPaginator(*config)
 
-	// Build current query params
+	// The paginator reads and advances the scalar query params (page,
+	// offset, limit, cursor), and its result replaces the call's values on
+	// the next page. An array or nil value stays out of it, so every page
+	// takes that value from params as the first page did: as text an array
+	// would go out as one wrong value, and nil as "<nil>".
 	currentParams := make(map[string]string)
 	for name, def := range tool.Params {
-		if def.In == paramInQuery {
-			if val, ok := params[name]; ok {
-				currentParams[name] = formatScalarParam(val)
-			}
+		if def.In != paramInQuery {
+			continue
+		}
+		if val, ok := params[name]; ok && val != nil && !isListValue(val) {
+			currentParams[name] = formatScalarParam(val)
 		}
 	}
 

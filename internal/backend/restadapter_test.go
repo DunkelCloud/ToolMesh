@@ -694,7 +694,10 @@ func TestBuildQuery_URLEncoding(t *testing.T) {
 		},
 	}
 
-	query := adapter.buildQuery(tool, map[string]any{"q": "foo&bar=baz"})
+	query, err := adapter.buildQuery(tool, map[string]any{"q": "foo&bar=baz"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(query, "foo%26bar%3Dbaz") {
 		t.Errorf("query not properly encoded: %s", query)
 	}
@@ -727,7 +730,10 @@ func TestBuildQuery_NilValues(t *testing.T) {
 	}
 
 	// filter is explicitly nil (JS undefined → Go nil)
-	query := adapter.buildQuery(tool, map[string]any{"q": testBackendNameTest, testParamFilter: nil})
+	query, err := adapter.buildQuery(tool, map[string]any{"q": testBackendNameTest, testParamFilter: nil})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if strings.Contains(query, "nil") {
 		t.Errorf("query contains nil value: %s", query)
 	}
@@ -760,7 +766,10 @@ func TestBuildQuery_NilWithDefault(t *testing.T) {
 		},
 	}
 
-	query := adapter.buildQuery(tool, map[string]any{testParamTags: nil})
+	query, err := adapter.buildQuery(tool, map[string]any{testParamTags: nil})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(query, "tags=story") {
 		t.Errorf("nil value should fall back to default, got: %s", query)
 	}

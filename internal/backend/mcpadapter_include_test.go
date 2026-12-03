@@ -30,16 +30,27 @@ import (
 // filtering under test lives in discoverTools and Execute.
 func newIncludeTestAdapter(t *testing.T, entry BackendEntry, toolNames ...string) *MCPAdapter {
 	t.Helper()
+	tools := make([]*mcp.Tool, 0, len(toolNames))
+	for _, toolName := range toolNames {
+		tools = append(tools, &mcp.Tool{
+			Name:        toolName,
+			Description: toolName + " description",
+			InputSchema: map[string]any{"type": "object"},
+		})
+	}
+	return newToolsTestAdapter(t, entry, tools...)
+}
+
+// newToolsTestAdapter is newIncludeTestAdapter for tools the test declares
+// in full.
+func newToolsTestAdapter(t *testing.T, entry BackendEntry, tools ...*mcp.Tool) *MCPAdapter {
+	t.Helper()
 	ctx := context.Background()
 
 	server := mcp.NewServer(&mcp.Implementation{Name: "srv", Version: testVersion01}, nil)
-	for _, toolName := range toolNames {
+	for _, tool := range tools {
 		server.AddTool(
-			&mcp.Tool{
-				Name:        toolName,
-				Description: toolName + " description",
-				InputSchema: map[string]any{"type": "object"},
-			},
+			tool,
 			func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 				return &mcp.CallToolResult{
 					Content: []mcp.Content{&mcp.TextContent{Text: "ok"}},

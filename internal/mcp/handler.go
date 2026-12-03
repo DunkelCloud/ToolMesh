@@ -743,10 +743,15 @@ func (h *Handler) BuildToolList(ctx context.Context) ([]ToolDefinition, error) {
 					},
 				},
 			},
+			// Reads ToolMesh's own tool catalog; it calls no backend.
+			Annotations: localReadAnnotations(),
 		},
 		{
 			Name:        toolExecuteCode,
 			Description: executeCodeDesc,
+			// A script can call every tool the caller may call, dangerous
+			// ones and those of any backend included.
+			Annotations: &backend.ToolAnnotations{ReadOnlyHint: new(false), DestructiveHint: new(true), OpenWorldHint: new(true)},
 			InputSchema: map[string]any{
 				contentKeyType: jsonTypeObject,
 				schemaKeyProperties: map[string]any{
@@ -839,6 +844,7 @@ func (h *Handler) promotedToolDefinitions(ctx context.Context) []ToolDefinition 
 			Name:        p.Descriptor.Name,
 			Description: p.Descriptor.Description,
 			InputSchema: p.Descriptor.InputSchema,
+			Annotations: promotedAnnotations(p.Descriptor),
 		})
 	}
 	return out
@@ -935,4 +941,7 @@ type ToolDefinition struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"inputSchema"`
+	// Annotations are the tool's MCP behavior hints; nil lists none, and a
+	// client then applies the protocol's defaults.
+	Annotations *backend.ToolAnnotations `json:"annotations,omitempty"`
 }

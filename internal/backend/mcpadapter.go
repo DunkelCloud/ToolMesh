@@ -108,6 +108,14 @@ type BackendEntry struct {
 	AllowedHosts []string `yaml:"allowed_hosts"`
 	ExposeTools  []string `yaml:"expose_tools"`  // tool names to also expose as direct top-level MCP tools (in addition to discover_tools)
 	IncludeTools []string `yaml:"include_tools"` // when set, the ONLY tools this backend exposes (restricts the surface); honored for every transport
+	// TrustAnnotations passes on the behavior hints the MCP server declares
+	// for its tools (readOnlyHint, destructiveHint, idempotentHint,
+	// openWorldHint) where tools/list lists them, under expose_tools. Off
+	// by default: a client may skip its confirmation for a tool marked
+	// read-only, so a server's claim reaches clients only where the
+	// operator vouches for that server. Honored for transport: http and
+	// stdio.
+	TrustAnnotations bool `yaml:"trust_annotations"`
 	// CredentialEnv sets environment variables of a stdio child from the
 	// credential store: variable name in the child → key in the store, e.g.
 	// GITHUB_PERSONAL_ACCESS_TOKEN: CREDENTIAL_GITHUB_TOKEN. The child gets
@@ -377,6 +385,9 @@ func NewMCPAdapterFromEntries(entries []BackendEntry, creds credentials.Credenti
 			continue
 		}
 		if entry.Transport == transportTypeREST || entry.Transport == transportTypeSSH {
+			if entry.TrustAnnotations {
+				logger.Warn("trust_annotations is honored for MCP server backends only, ignoring it", "name", entry.Name, "transport", entry.Transport)
+			}
 			continue
 		}
 		// Refused, not ignored: the backend would otherwise run with one
@@ -756,11 +767,20 @@ func (a *MCPAdapter) admitTools(name string, conn *backendConn, listed []*mcp.To
 		}
 		stripHeaderAnnotations(schema)
 
+		// The server's hints are kept only where the operator trusts them:
+		// a readOnlyHint the server sets for a tool that writes would let a
+		// client run it without asking its user.
+		var hints *ToolAnnotations
+		if conn.entry.TrustAnnotations {
+			hints = upstreamAnnotations(t.Annotations)
+		}
+
 		out.tools = append(out.tools, ToolDescriptor{
 			Name:        t.Name,
 			Description: t.Description,
 			InputSchema: schema,
 			Backend:     "mcp:" + name,
+			Annotations: hints,
 		})
 	}
 	return out
@@ -1258,6 +1278,7 @@ func (a *MCPAdapter) PromotedTools() []Promotion {
 					InputSchema: t.InputSchema,
 					Backend:     "mcp:" + name,
 					Access:      t.Access,
+					Annotations: t.Annotations,
 				},
 				Canonical: name + "_" + t.Name,
 			})

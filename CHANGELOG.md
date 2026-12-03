@@ -163,6 +163,20 @@ for the full narrative and details.
 
 ### Added
 
+- Tool annotations. `tools/list` gives the tools the MCP behavior hints
+  (`readOnlyHint`, `destructiveHint`, `openWorldHint`) by which a client
+  decides whether to ask its user before a call. `discover_tools` and
+  `tell_me_my_rights` are read-only; `execute_code`, `request_grant`,
+  `upload_file` and `create_upload_url` are not. A tool under
+  `expose_tools` gets the hints of its DADL `access` class: `read` is
+  read-only, `write` is neither read-only nor destructive, `admin` and
+  `dangerous` are destructive; other classes and tools without one get
+  none. A client that asks before every tool not marked read-only, as
+  ChatGPT does, no longer asks before the read-only ones. The hints an MCP
+  server backend declares for its own tools are passed on only for an
+  entry with `trust_annotations: true` in `backends.yaml`, since a tool
+  marked read-only can run without the user being asked. See
+  [Tool annotations](docs/configuration.md#tool-annotations).
 - `users.yaml` and `apikeys.yaml` are applied without a restart. ToolMesh
   reads both every 5 seconds and puts a change in force once two reads agree
   on it: a removed or disabled user, or a removed key, stops working with

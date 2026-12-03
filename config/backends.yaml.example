@@ -56,6 +56,12 @@ backends:
   #   expose_tools:
   #     - web_search
   #     - fetch_url
+  #   # Optional: give the tools above the behavior hints the server declares
+  #   # for them (readOnlyHint, destructiveHint, ...) in tools/list. Off by
+  #   # default: a client may run a tool marked read-only without asking its
+  #   # user, so set it only for a server whose hints you have checked and
+  #   # trust. See docs/configuration.md, "MCP server backends".
+  #   trust_annotations: true
 
   # MCP server over STDIO (local process)
   # - name: local-tools

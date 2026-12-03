@@ -15,14 +15,19 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/DunkelCloud/ToolMesh/internal/backend"
 	"github.com/DunkelCloud/ToolMesh/internal/config"
+	"github.com/DunkelCloud/ToolMesh/internal/executor"
 )
 
 // decodeJSONMap unmarshals a JSON object string into a map, failing the test on
@@ -82,6 +87,53 @@ func TestServer_MCP_ToolsCall_SSE(t *testing.T) {
 	}
 }
 
+// panickingBackend panics in every call.
+type panickingBackend struct{ mockTestBackend }
+
+func (*panickingBackend) Execute(context.Context, string, map[string]any) (*backend.ToolResult, error) {
+	panic("backend fell over")
+}
+
+// A streamed tools/call runs in a goroutine of its own, which the
+// PanicRecovery middleware does not guard. A panic there must not end the
+// process: the client gets the answer of a failed call, and the log gets
+// the panic with its stack.
+func TestServer_MCP_ToolsCall_SSE_PanicIsRecovered(t *testing.T) {
+	var logged bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelError}))
+	cfg := &config.Config{APIKey: testAPIKey}
+	mb := &panickingBackend{}
+	exec := executor.New(nil, nil, mb, nil, nil, 120*time.Second, logger, nil, nil)
+	srv := NewServer(NewHandler(exec, mb, nil, "", nil, logger, false), cfg, logger, nil, nil, nil, nil, nil, nil)
+	mux := http.NewServeMux()
+	srv.SetupRoutes(mux)
+
+	body := `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"test:tool","arguments":{}}}`
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/mcp", strings.NewReader(body))
+	authorize(req)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	resp := decodeJSONMap(t, extractSSEData(t, w.Body.String()))
+	rpcErr, ok := resp["error"].(map[string]any)
+	if !ok {
+		t.Fatalf("no JSON-RPC error in the response: %v", resp)
+	}
+	if rpcErr["message"] != msgInternalError {
+		t.Errorf("error message = %v, want the text of an internal error", rpcErr["message"])
+	}
+	if strings.Contains(w.Body.String(), "fell over") {
+		t.Errorf("the response carries the panic: %q", w.Body.String())
+	}
+	for _, part := range []string{"panic recovered in streaming tool call", "backend fell over", "stack="} {
+		if !strings.Contains(logged.String(), part) {
+			t.Errorf("the log misses %q: %s", part, logged.String())
+		}
+	}
+}
+
 // A client that does not advertise SSE gets a buffered JSON response.
 func TestServer_MCP_ToolsCall_JSONFallback(t *testing.T) {
 	_, mux := newTestServer(t, &config.Config{APIKey: testAPIKey})
@@ -138,7 +190,7 @@ func TestToolCallErrorMessage(t *testing.T) {
 	}{
 		{context.DeadlineExceeded, "Tool call timed out before the backend responded"},
 		{context.Canceled, "Tool call was canceled"},
-		{errStub("boom"), "Internal error"},
+		{errStub("boom"), msgInternalError},
 	}
 	for _, tt := range tests {
 		if got := toolCallErrorMessage(tt.err); got != tt.want {

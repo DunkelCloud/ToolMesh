@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -895,16 +896,7 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 	val, err := rt.RunString(wrappedCode)
 	if err != nil {
 		outcome = failedOutcome(ctx)
-		var interrupt *goja.InterruptedError
-		if errors.As(err, &interrupt) {
-			if stop, ok := interrupt.Value().(*hintStop); ok {
-				return r.errorResult(results, console), errors.New(stop.text)
-			}
-			return r.errorResult(results, console),
-				fmt.Errorf("execute_code: interrupted: %s", interrupt.Value())
-		}
-		return r.errorResult(results, console),
-			fmt.Errorf("execute_code: %w", err)
+		return r.errorResult(results, console), runFailure(err)
 	}
 
 	// The script let a failed call's ToolError pass. Say what that means
@@ -917,12 +909,13 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 		return r.toolErrorEnd(results, console, view, opts, uncaughtToolErrorNote, failure, nil)
 	}
 
-	// Resolve promise
+	// Resolve promise. Reading what the script ended with runs its getters,
+	// so a tool call, a stop or the deadline can still happen here, and the
+	// run can still fail.
 	retVal, err := composite.ResolvePromise(val)
 	if err != nil {
 		outcome = failedOutcome(ctx)
-		return r.errorResult(results, console),
-			fmt.Errorf("execute_code: %w", err)
+		return r.errorResult(results, console), runFailure(err)
 	}
 
 	// The script ran to its end, but a failed call ended in a promise whose
@@ -1068,6 +1061,23 @@ func (r *CodeRunner) installDiscovery(ctx context.Context, rt *goja.Runtime, tmO
 // may make.
 var errCallLimit = fmt.Errorf("exceeded maximum %d tool calls", maxCodeCalls)
 
+// runFailure is the error of a run that ended on err, which goja returned
+// for the script or for the value the script ended with. A run the gateway
+// stopped says why. For anything else the text is goja's; it is taken with
+// care, because the text of a thrown value is made by code of the script
+// (see composite.ErrorText), and the error goja returned does not stay in
+// the chain, where a later reader would run that code again.
+func runFailure(err error) error {
+	var interrupt *goja.InterruptedError
+	if errors.As(err, &interrupt) {
+		if stop, ok := interrupt.Value().(*hintStop); ok {
+			return errors.New(stop.text)
+		}
+		return fmt.Errorf("execute_code: interrupted: %s", interrupt.Value())
+	}
+	return fmt.Errorf("execute_code: %s", composite.ErrorText(err))
+}
+
 // thrownError is a ToolError a run threw: the error object the script got
 // and the failure as text.
 type thrownError struct {
@@ -1112,11 +1122,16 @@ func (r *CodeRunner) toolErrorEnd(results []any, console []string, view *toolVie
 		fmt.Errorf("execute_code: "+note+" The failure: %s", listed, failure)
 }
 
+// typePromise is what goja exports a promise as.
+var typePromise = reflect.TypeOf((*goja.Promise)(nil))
+
 // rejectionOf reports whether val is a promise rejected with one of the
 // thrown errors, that is, whether the script ended on a ToolError it did
 // not catch or threw on, and returns that failure as text.
 func rejectionOf(val goja.Value, thrown []thrownError) (string, bool) {
-	if val == nil {
+	// Only a promise is exported here. A script can end the wrapper early
+	// and leave any value, and exporting an object runs its getters.
+	if val == nil || val.ExportType() != typePromise {
 		return "", false
 	}
 	promise, ok := val.Export().(*goja.Promise)

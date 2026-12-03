@@ -64,6 +64,18 @@ for the full narrative and details.
 
 ### Security
 
+- A script in `execute_code` could end the ToolMesh process. After a script
+  has ended, ToolMesh reads the value it ended with, which runs the
+  script's code once more: the getters of a returned object and the
+  `toString` of a thrown value. A failure in that code was not caught, and
+  when the client had asked for a streamed response (`Accept:
+  text/event-stream`) it ended the process; without streaming the call was
+  answered with status 500. Such a run now fails with an error like any
+  other, and a getter that does not return ends at the deadline of the
+  run. A panic in a streamed tool call no longer ends the process either:
+  the client gets an internal error, and the log has the panic with its
+  stack. Composites read their result the same way and fail with an error
+  as well. Running `execute_code` requires a caller that is signed in.
 - A URL in the metadata of an error result, such as the message an API gave
   or the audit events of a composite, loses its userinfo, query and
   fragment, as the URLs in the result's text already did. `execute_code`

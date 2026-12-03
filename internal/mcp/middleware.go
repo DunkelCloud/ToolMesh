@@ -28,6 +28,7 @@ import (
 
 	"github.com/DunkelCloud/ToolMesh/internal/auth"
 	"github.com/DunkelCloud/ToolMesh/internal/blob"
+	"github.com/dop251/goja"
 )
 
 // loggedPath is the path of a request as it goes into the log. The token of
@@ -82,7 +83,7 @@ func PanicRecovery(logger *slog.Logger) func(http.Handler) http.Handler {
 			defer func() {
 				if rec := recover(); rec != nil {
 					logger.ErrorContext(r.Context(), "panic recovered in HTTP handler",
-						"panic", fmt.Sprintf("%v", rec),
+						"panic", panicText(rec),
 						"method", r.Method,
 						"path", loggedPath(r.URL.Path),
 					)
@@ -92,6 +93,17 @@ func PanicRecovery(logger *slog.Logger) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// panicText is a recovered panic for the log. A value of the JavaScript
+// engine is named by its type only: its text is made by code of the script
+// that raised it, which must not run here, where nothing bounds it.
+func panicText(rec any) string {
+	switch rec.(type) {
+	case *goja.Exception, goja.Value:
+		return fmt.Sprintf("%T raised by a script", rec)
+	}
+	return fmt.Sprintf("%v", rec)
 }
 
 // RequestLogging returns HTTP middleware that logs every request with

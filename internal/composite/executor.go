@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"time"
 
@@ -135,7 +136,22 @@ func Execute(
 // ResolvePromise extracts the resolved value from a goja Promise.
 // goja processes its microtask queue before returning from RunString,
 // so the Promise should already be fulfilled or rejected.
-func ResolvePromise(val goja.Value) (any, error) {
+//
+// Reading the value runs code of the script once more: exporting an object
+// calls its getters, and the text of a rejection is made by the toString of
+// the rejected value. No script is running then that could catch what that
+// code throws, so goja raises it as a Go panic, and so it does with the
+// interrupt that ends a getter which does not return. ResolvePromise
+// returns both as an error. An interrupt stays in the chain as a
+// *goja.InterruptedError, so that a caller tells a deadline or a stop of
+// its own from a failure of the script.
+func ResolvePromise(val goja.Value) (result any, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			result, err = nil, unreadable(p)
+		}
+	}()
+
 	if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
 		return nil, nil
 	}
@@ -161,4 +177,47 @@ func ResolvePromise(val goja.Value) (any, error) {
 	default:
 		return nil, fmt.Errorf("promise still pending after execution")
 	}
+}
+
+// unreadable is the error for what goja raised while the value a script
+// ended with was read. A fault of the Go runtime is not the script's doing
+// and goes on as the panic it is.
+func unreadable(p any) error {
+	switch v := p.(type) {
+	case runtime.Error:
+		panic(v)
+	case *goja.InterruptedError:
+		return fmt.Errorf("interrupted: %w", v)
+	case error:
+		return fmt.Errorf("the script ended with a value that could not be read: %s", ErrorText(v))
+	case goja.Value:
+		return fmt.Errorf("the script ended with a value that could not be read: %s", valueText(v))
+	}
+	return fmt.Errorf("the script ended with a value that could not be read: %v", p)
+}
+
+// unreadableText stands for the text of a thrown value that has none.
+const unreadableText = "an exception whose text could not be read"
+
+// ErrorText is err.Error() for an error goja returned or raised for a
+// script. The text of a *goja.Exception is made by the toString of the
+// thrown value: code of the script, which can throw in turn or be
+// interrupted. ErrorText then says so instead of panicking.
+func ErrorText(err error) (text string) {
+	defer func() {
+		if recover() != nil {
+			text = unreadableText
+		}
+	}()
+	return err.Error()
+}
+
+// valueText is the text of a value goja raised, with the care of ErrorText.
+func valueText(v goja.Value) (text string) {
+	defer func() {
+		if recover() != nil {
+			text = unreadableText
+		}
+	}()
+	return v.String()
 }

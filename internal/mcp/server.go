@@ -29,6 +29,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -631,6 +632,10 @@ func (s *Server) handleToolsCall(w http.ResponseWriter, ctx context.Context, req
 // error before the real result arrives.
 const sseKeepaliveInterval = 10 * time.Second
 
+// errToolCallPanicked is the outcome of a streaming tool call that ended in
+// a panic. The caller is told what it is told for any other internal error.
+var errToolCallPanicked = errors.New("tool call ended in a panic")
+
 // handleToolsCallStreaming executes a tool call while holding the HTTP response
 // open as an MCP Streamable HTTP SSE stream. It flushes the response headers
 // immediately, emits a keepalive comment every sseKeepaliveInterval while the
@@ -657,6 +662,19 @@ func (s *Server) handleToolsCallStreaming(w http.ResponseWriter, ctx context.Con
 	}
 	resCh := make(chan callResult, 1)
 	go func() {
+		// The PanicRecovery middleware guards the goroutine of the request,
+		// not this one: a panic here would end the process. The caller gets
+		// the answer of a failed call instead, and the log gets the stack.
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.logger.ErrorContext(ctx, "panic recovered in streaming tool call",
+					"panic", panicText(rec),
+					logKeyTool, name,
+					"stack", string(debug.Stack()),
+				)
+				resCh <- callResult{nil, errToolCallPanicked}
+			}
+		}()
 		result, callErr := s.handler.HandleToolCall(ctx, name, arguments)
 		resCh <- callResult{result, callErr}
 	}()
@@ -735,6 +753,10 @@ func writeSSEMessage(w http.ResponseWriter, flusher http.Flusher, payload map[st
 	return nil
 }
 
+// msgInternalError is what a client is told about a failure whose details
+// stay in the log.
+const msgInternalError = "Internal error"
+
 // toolCallErrorMessage maps a handler error to a client-safe JSON-RPC message.
 // Timeouts and cancellations get a specific, actionable message; every other
 // error stays generic so internal details are not leaked (M-17).
@@ -745,7 +767,7 @@ func toolCallErrorMessage(err error) string {
 	case errors.Is(err, context.Canceled):
 		return "Tool call was canceled"
 	default:
-		return "Internal error"
+		return msgInternalError
 	}
 }
 

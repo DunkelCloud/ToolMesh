@@ -493,6 +493,134 @@ func TestCodeRunner_SandboxViolation_Fetch(t *testing.T) {
 	}
 }
 
+// TestCodeRunner_DataKeyNamedLikeGlobal reads keys of a tool result that are
+// named like blocked globals: a composer.json's "require" section and a
+// device's "os" field are data and pass the static analysis, while the same
+// names on `this` stay refused.
+func TestCodeRunner_DataKeyNamedLikeGlobal(t *testing.T) {
+	mb := &codeRunnerTestBackend{
+		handler: func(_ string, _ map[string]any) (*backend.ToolResult, error) {
+			return &backend.ToolResult{
+				Content: []any{map[string]any{
+					contentKeyType: contentKeyText,
+					contentKeyText: `{"require": {"php": ">=8.1"}, "os": "linux"}`,
+				}},
+			}, nil
+		},
+	}
+	runner := newTestCodeRunner(t, mb)
+
+	code := `
+		const j = await toolmesh.test_foo({});
+		return j.require?.php + " " + j["require"].php + " " + j.os;
+	`
+	result, err := runner.Execute(testCtx(), code)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	text := extractText(t, result)
+	if result.IsError {
+		t.Fatalf("script refused: %s", text)
+	}
+	var results []map[string]any
+	if err := json.Unmarshal([]byte(text), &results); err != nil {
+		t.Fatalf("failed to unmarshal results: %v", err)
+	}
+	if got := results[len(results)-1][resultKeyReturn]; got != ">=8.1 >=8.1 linux" {
+		t.Errorf("return = %v, want \">=8.1 >=8.1 linux\"", got)
+	}
+
+	refused, err := runner.Execute(testCtx(), `return this.require;`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !refused.IsError || !strings.Contains(extractText(t, refused), "forbidden access to this.require") {
+		t.Errorf("this.require: IsError = %v, text = %q, want a refusal", refused.IsError, extractText(t, refused))
+	}
+}
+
+// TestCodeRunner_ThisIsNotTheGlobalObject pins what lets the static analysis
+// pass data.require: a script runs in strict mode, so no form of `this`
+// yields the global object, and no value `this` can have carries one of the
+// names that are dangerous only as a global. The names are read through a
+// computed key, which the static analysis does not see. A script cannot
+// leave strict mode by closing the function it runs in, see
+// TestCodeRunner_WrapperBreakoutRefused.
+func TestCodeRunner_ThisIsNotTheGlobalObject(t *testing.T) {
+	runner := newTestCodeRunner(t, &codeRunnerTestBackend{})
+	code := `
+		const names = ["fetch", "XMLHttpRequest", "require", "import", "process",
+			"fs", "os", "child_process", "globalThis", "setTimeout", "setInterval",
+			"setImmediate", "clearTimeout", "clearInterval", "clearImmediate",
+			"window", "self", "global"];
+		const forms = [this, (function () { return this; })(), (() => this)()];
+		const bound = names.filter(n => forms.some(o => o != null && typeof o[n] !== "undefined"));
+		return forms.map(o => typeof o).join(",") + ";" + bound.join(",");
+	`
+	result, err := runner.Execute(testCtx(), code)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	text := extractText(t, result)
+	if result.IsError {
+		t.Fatalf("script refused: %s", text)
+	}
+	if want := `"undefined,undefined,undefined;"`; text != want {
+		t.Errorf("result = %s, want %s", text, want)
+	}
+}
+
+// TestCodeRunner_WrapperBreakoutRefused keeps a script inside the strict
+// function it runs in. A script that closes that function early and goes on
+// at script level would run sloppy code there, in which a plain function
+// call has the global object as `this`; the static analysis refuses it
+// before anything runs.
+func TestCodeRunner_WrapperBreakoutRefused(t *testing.T) {
+	runner := newTestCodeRunner(t, &codeRunnerTestBackend{})
+	scripts := map[string]string{
+		"statements after the wrapper": "return 1;\n})();\n" +
+			"var out = (function(){ var g = (function(){ return this; })(); " +
+			"return typeof g + ' ' + Object.getOwnPropertyNames(g).join(' '); })();\n" +
+			"(async function(){ return out;",
+		"with at script level": "return 1;\n})();\n" +
+			"var out = (function(){ var g = (function(){ return this; })(); with (g) { return typeof toolmesh; } })();\n" +
+			"(async function(){ return out;",
+		"one expression":               "})(), (async function(){ return typeof (function(){ return this; })(); })() || (async function(){",
+		"argument of the wrapper call": "})(console.log(typeof (function(){ return this; })()), function(){",
+	}
+	for name, code := range scripts {
+		t.Run(name, func(t *testing.T) {
+			result, err := runner.Execute(testCtx(), code)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			text := extractText(t, result)
+			if !result.IsError || !strings.Contains(text, "closes the function it runs in") {
+				t.Errorf("IsError = %v, text = %q, want a refusal by the static analysis", result.IsError, text)
+			}
+		})
+	}
+}
+
+// TestCodeRunner_UnparsableScriptRefused checks that the static analysis
+// fails closed: a script it cannot parse is refused before it runs, with the
+// line of the script, not run without the scan.
+func TestCodeRunner_UnparsableScriptRefused(t *testing.T) {
+	mb := &codeRunnerTestBackend{}
+	runner := newTestCodeRunner(t, mb)
+	result, err := runner.Execute(testCtx(), "await toolmesh.test_foo({});\nconst x = ;")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	text := extractText(t, result)
+	if !result.IsError || !strings.Contains(text, "the script does not parse") || !strings.Contains(text, "Line 2:") {
+		t.Errorf("IsError = %v, text = %q, want a parse refusal at line 2", result.IsError, text)
+	}
+	if len(mb.calls) != 0 {
+		t.Errorf("tool calls = %d, want none", len(mb.calls))
+	}
+}
+
 func TestCodeRunner_MultipleCallsResultFormat(t *testing.T) {
 	mb := &codeRunnerTestBackend{}
 	runner := newTestCodeRunner(t, mb)

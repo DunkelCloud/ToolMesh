@@ -76,6 +76,7 @@ const (
 const (
 	backendTypeREST = "rest"
 	paramInPath     = "path"
+	paramInQuery    = "query"
 	paramInBody     = "body"
 	paramInHeader   = "header"
 )
@@ -543,9 +544,10 @@ func validateNotReadyOn(name string, tool *ToolDef, defaults *DefaultsConfig) er
 // CheckToolPathAuthority returns an error when an absolute tool path has a
 // {placeholder} in its scheme, host or port. A parameter value there would
 // let the caller choose the host the request goes to, with the backend's
-// credentials; url.PathEscape does not escape "@" or ":", so even a
-// placeholder inside a host name ("{region}.example.com") can turn into
-// userinfo or a port. Placeholders belong in the path and query only.
+// credentials; a path parameter is escaped as a path segment, which keeps
+// "@" and ":", so even a placeholder inside a host name
+// ("{region}.example.com") can turn into userinfo or a port. Placeholders
+// belong in the path and query only.
 func CheckToolPathAuthority(path string) error {
 	i := strings.Index(path, "://")
 	if i < 0 {

@@ -289,7 +289,9 @@ func NewRetryer(strategy RetryStrategyConfig, logger *slog.Logger) *Retryer {
 	return &Retryer{strategy: strategy, logger: logger}
 }
 
-// Do executes fn with retries on retryable errors. Respects max_retries and backoff.
+// Do calls fn and, while it fails, calls it again: at most max_retries times
+// after the first call, with the backoff wait before each retry. It returns
+// the first success, or the last error once the retries are used up.
 func (r *Retryer) Do(ctx context.Context, fn func() (*http.Response, error)) (*http.Response, error) {
 	resp, err := fn()
 	if err == nil {

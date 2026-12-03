@@ -425,6 +425,15 @@ for the full narrative and details.
   `const {constructor: c} = obj`, `const {require: r} = this` and
   `function f(a = fetch)` are refused like `obj.constructor`, `this.require`
   and `fetch`. See [Code Mode](docs/architecture.md#1-code-mode).
+- `execute_code` refuses a script that closes the function it runs in and
+  goes on outside it (`return 1; })(); ...`). Such a script ran the rest at
+  script level outside strict mode, where a plain function call gets the
+  global object as `this`. That object binds none of the blocked globals, so
+  the script gained no access by it. A script the static analysis cannot
+  parse is now refused by the analysis, with the line of the script, before
+  anything runs; until now the runtime refused it with its own syntax error.
+  `lint-dadl` refuses a DADL composite that closes its function the same
+  way, and names the line of the composite in a parse error.
 - A policy's refusal in a preflight is no longer logged as the warning
   `policy rejected request`, only at debug level as `policy rejected
   preflight`. Until now one overview of `tell_me_my_rights` wrote a warning

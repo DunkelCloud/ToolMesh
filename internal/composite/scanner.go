@@ -15,6 +15,7 @@
 package composite
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/dop251/goja/ast"
@@ -81,8 +82,25 @@ var scanPropertyBlocklist = map[unistring.String]bool{
 	"Reflect":                   true,
 }
 
+// scriptPrefix and scriptSuffix enclose a script as the body of a strict
+// async function that is called at once, so that `await` works at the top
+// of the script; see WrapScript.
+const (
+	scriptPrefix      = "(async function() {\n\"use strict\";\n"
+	scriptSuffix      = "\n})()"
+	scriptPrefixLines = 2 // the lines of scriptPrefix before the script
+)
+
+// WrapScript returns a script of execute_code or of a DADL composite as the
+// runtime runs it. ScanCode parses the same text, so that what it checks is
+// what runs.
+func WrapScript(code string) string {
+	return scriptPrefix + code + scriptSuffix
+}
+
 // ScanCode performs static analysis on composite JavaScript code.
 // It parses the code and walks the AST looking for:
+//   - A script that closes the function it runs in, see checkWrapper
 //   - Identifier nodes matching the blocklist
 //   - CallExpression nodes calling eval/Function
 //   - DotExpression nodes accessing globalThis/window/self
@@ -103,27 +121,119 @@ var scanPropertyBlocklist = map[unistring.String]bool{
 // so no base, the global object included, yields one, and LockdownRuntime
 // clears the constructor slots that lead to the Function constructors.
 //
-// Returns a list of violations with line numbers.
+// Returns a list of violations with line numbers. A script that does not
+// parse yields an error, with the line numbers of the script.
 func ScanCode(code, compositeName string) ([]Violation, error) {
-	// Wrap in async IIFE to allow await at top level (mirrors runtime behavior)
-	wrappedCode := "(async function() {\n" + code + "\n})()"
+	wrappedCode := WrapScript(code)
 	fileSet := &file.FileSet{}
 	program, err := parser.ParseFile(fileSet, compositeName, wrappedCode, 0)
 	if err != nil {
+		var list parser.ErrorList
+		if errors.As(err, &list) {
+			for _, e := range list {
+				e.Position.Line = scriptLine(e.Position.Line)
+			}
+		}
 		return nil, fmt.Errorf("parse composite %s: %w", compositeName, err)
 	}
 
 	var violations []Violation
+	checkWrapper(program, len(wrappedCode), fileSet, &violations)
 	walkNode(program, fileSet, &violations)
 
-	// Adjust line numbers to account for the wrapper (line 1 = async function wrapper)
 	for i := range violations {
-		if violations[i].Line > 0 {
-			violations[i].Line--
-		}
+		violations[i].Line = scriptLine(violations[i].Line)
 	}
 
 	return violations, nil
+}
+
+// scriptLine maps a line of the wrapped script to the line of the script.
+func scriptLine(line int) int {
+	if line > scriptPrefixLines {
+		return line - scriptPrefixLines
+	}
+	return line
+}
+
+// checkWrapper reports a script that closes the function it runs in.
+// WrapScript makes that function strict, and with it every function of the
+// script, so that `this` is never the global object; that holds only as long
+// as the script stays inside. A script such as
+//
+//	return 1; })(); var g = (function(){ return this; })(); (async function(){
+//
+// ends the function early and runs the rest at script level in sloppy mode,
+// where a function called plainly gets the global object as `this` and
+// `with` is allowed. The program must therefore be the one call of the
+// wrapper's function, and the body of that function must end at the closing
+// brace of scriptSuffix. The wrapper's function is the first in the program,
+// as every program the scan parses starts with scriptPrefix.
+func checkWrapper(program *ast.Program, size int, fileSet *file.FileSet, violations *[]Violation) {
+	closing := file.Idx(program.File.Base() + size - len(scriptSuffix) + 1)
+	fn := leadingFunction(program)
+	if len(program.Body) == 1 && fn != nil && fn.Body != nil && fn.Body.RightBrace == closing {
+		return
+	}
+	// Point at the brace that closes the function early, or else at the
+	// start of the script.
+	idx := file.Idx(program.File.Base() + len(scriptPrefix))
+	if fn != nil && fn.Body != nil {
+		idx = fn.Body.RightBrace
+	}
+	pos := resolvePosition(fileSet, idx)
+	*violations = append(*violations, Violation{
+		Line:    pos.Line,
+		Column:  pos.Column,
+		Message: "the script closes the function it runs in: a `}` ends that function before the script ends",
+	})
+}
+
+// leadingFunction returns the function literal the program starts with, the
+// leftmost operand of its first statement, or nil if there is none.
+func leadingFunction(program *ast.Program) *ast.FunctionLiteral {
+	if len(program.Body) == 0 {
+		return nil
+	}
+	stmt, ok := program.Body[0].(*ast.ExpressionStatement)
+	if !ok {
+		return nil
+	}
+	expr := stmt.Expression
+	for {
+		switch e := expr.(type) {
+		case *ast.FunctionLiteral:
+			return e
+		case *ast.CallExpression:
+			expr = e.Callee
+		case *ast.DotExpression:
+			expr = e.Left
+		case *ast.BracketExpression:
+			expr = e.Left
+		case *ast.BinaryExpression:
+			expr = e.Left
+		case *ast.ConditionalExpression:
+			expr = e.Test
+		case *ast.AssignExpression:
+			expr = e.Left
+		case *ast.Optional:
+			expr = e.Expression
+		case *ast.OptionalChain:
+			expr = e.Expression
+		case *ast.SequenceExpression:
+			if len(e.Sequence) == 0 {
+				return nil
+			}
+			expr = e.Sequence[0]
+		case *ast.TemplateLiteral:
+			if e.Tag == nil {
+				return nil
+			}
+			expr = e.Tag
+		default:
+			return nil
+		}
+	}
 }
 
 // walkNode recursively walks an AST node and collects violations.

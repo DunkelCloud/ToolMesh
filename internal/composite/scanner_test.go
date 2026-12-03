@@ -183,6 +183,19 @@ func TestScanCode_MemberAccessBypass(t *testing.T) {
 		{"assignment pattern this require", `let q; ({require: q} = this);`, true},
 		{"assignment array pattern default", `let a; [a = fetch] = [];`, true},
 		{"with statement", `with (obj) { require; }`, true},
+		// A script that closes the function it runs in would run the rest in
+		// sloppy mode, where `this` in a plain call is the global object.
+		{"wrapper closed, statements after", "return 1;\n})();\nvar g = (function(){ return this; })();\n(async function(){ return g;", true},
+		{"wrapper closed, with after", "return 1;\n})();\nvar o = (function(){ with ((function(){ return this; })()) { return typeof toolmesh; } })();\n(async function(){ return o;", true},
+		{"wrapper closed in one expression", "})(), (async function(){ return typeof (function(){ return this; })(); })() || (async function(){", true},
+		{"wrapper closed in an argument", "})((function(){ return this; })(), function(){", true},
+		{"wrapper closed, member call", "}).call((function(){ return this; })(), function(){", true},
+		// Functions, blocks and braces in strings and comments inside the
+		// script keep it in the wrapper.
+		{"nested async function", "const f = async function() { return 1; };\nreturn await f();", false},
+		{"brace in a string and a comment", "const s = \"})();\"; // })();\nreturn s;", false},
+		{"brace in a template", "return `})(); (async function(){`;", false},
+		{"non-ASCII text and CRLF", "const s = \"Grüße € 😀\";\r\nreturn s;\r\n", false},
 		// Destructuring a global name out of a data object reads data.
 		{"object pattern composer require", `const {require: deps} = pkg;`, false},
 		{"object pattern device os", `const {os: platform} = device;`, false},
@@ -312,5 +325,30 @@ func TestScanCode_InvalidSyntax(t *testing.T) {
 	_, err := ScanCode("function {{{", "test")
 	if err == nil {
 		t.Fatal("expected parse error, got nil")
+	}
+}
+
+// TestScanCode_ParseErrorLine pins that a parse error names the line of the
+// script, not the line of the wrapper around it.
+func TestScanCode_ParseErrorLine(t *testing.T) {
+	_, err := ScanCode("const a = 1;\nconst b = ;", "test")
+	if err == nil || !strings.Contains(err.Error(), "Line 2:") {
+		t.Errorf("err = %v, want a parse error at line 2", err)
+	}
+}
+
+// TestScanCode_WrapperBreakoutMessage pins the message and the position of a
+// script that closes the function it runs in: the brace that closes it.
+func TestScanCode_WrapperBreakoutMessage(t *testing.T) {
+	violations, err := ScanCode("const a = 1;\n  return a;\n  })();\n(async function(){", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(violations) != 1 {
+		t.Fatalf("violations = %v, want one", violations)
+	}
+	v := violations[0]
+	if v.Line != 3 || v.Column != 3 || !strings.Contains(v.Message, "closes the function it runs in") {
+		t.Errorf("violation = %+v, want line 3 column 3, closes the function it runs in", v)
 	}
 }

@@ -662,7 +662,7 @@ func (u *uploadRun) retryStrategy() dadl.RetryStrategyConfig {
 // the defaults of spec §8.2.
 func (u *uploadRun) errorMapper() *dadl.ErrorMapper {
 	if cfg := u.a.effectiveErrorConfig(u.tool); cfg != nil {
-		return dadl.NewErrorMapper(*cfg)
+		return u.a.toolErrorMapper(u.tool, cfg)
 	}
 	return dadl.NewErrorMapper(dadl.ErrorConfig{})
 }
@@ -921,7 +921,7 @@ func (u *uploadRun) readBody(resp *http.Response, limit int64) ([]byte, error) {
 	if int64(len(b)) > limit {
 		return nil, u.a.responseTooLarge(u.ctx, u.tool, resp, int64(len(b)), limit, false)
 	}
-	return u.a.auth.RedactEchoedCredentials(resp, b), nil
+	return u.a.redactEchoed(u.tool, resp, b), nil
 }
 
 // transientStatus reports whether a status says the request may succeed

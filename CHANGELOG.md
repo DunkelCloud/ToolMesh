@@ -220,6 +220,32 @@ for the full narrative and details.
   (tool `toolmesh_auth_config`, status `config_reloaded` or
   `config_reload_refused`). See
   [Changing Users and API Keys](docs/configuration.md#changing-users-and-api-keys).
+- XML responses. A DADL tool with `response.format: xml` returns the API's
+  XML answer as JSON: `result_path`, `transform` and `redact` read the
+  converted answer, and `errors.message_path` and `errors.code_path` read
+  XML error answers (also with `errors.format: xml`). Elements become
+  objects, text becomes strings, attributes `@name` members; namespaces
+  are dropped and repeated elements become arrays. `response.xml_arrays`
+  names the elements that are always arrays, such as S3 `Contents` or IAM
+  `member`. A redact path matches however often an element occurs, also
+  with `[*]`, `[0]` or `.*` after a name or at the start of a path that
+  follows `result_path`, and matches a name with a dot written with that
+  dot, so an STS `GetSessionToken` or `AssumeRole` tool with `redact` on
+  `SecretAccessKey` and `SessionToken` returns neither, and an answer that
+  cannot be converted fails such a tool, with an error that quotes nothing
+  of it, instead of passing the XML on. `result_path` reaches elements by
+  the same rules, its `[*]` and `.*` selecting whole elements, also one
+  that occurs once; a `transform` sees the answer as converted, so on a
+  tool with `redact` the elements it iterates belong in `xml_arrays`. With
+  `auth.type: sigv4` the session token is also searched for in the
+  converted error answer, where character references are decoded.
+  Document type declarations are refused, so no entity is expanded;
+  nesting depth and the number of elements are bounded. `format` and
+  `xml_arrays` under `defaults.response` apply also to tools with a
+  response block of their own. A tool without the key behaves as before.
+  A file that uses it must list `xml_response` in `requires.features`; it
+  is a ToolMesh extension that DADL spec v0.2 does not define. See
+  [XML responses](docs/configuration.md#xml-responses).
 - AWS Signature Version 4. A DADL with `auth.type: sigv4` signs every
   request with an access key and secret key from the credential store, for
   the `region` and `service` it names (`s3`, `iam`, `sts`, ...): S3, IAM,
@@ -478,6 +504,10 @@ for the full narrative and details.
   It never had roots to list. A backend that answers a tool call by asking
   the client for input now fails that call with a message that says so.
 - The MCP Go SDK is at v1.8.0.
+- A DADL whose `defaults.response` declares `redact` is refused when a
+  tool's own response block is `binary` or `type: file_url`. Such an answer
+  is stored without the response pipeline, so the redact list could never
+  apply to it; the same combination within one block was already refused.
 
 ### Fixed
 

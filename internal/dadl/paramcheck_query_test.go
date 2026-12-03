@@ -239,6 +239,11 @@ func TestQueryListProblem_ElementRule(t *testing.T) {
 		{"float32 NaN", []float32{1, float32(math.NaN())}, "element 1 is NaN"},
 		{"float64 slice with NaN", []float64{math.NaN()}, "element 0 is NaN"},
 		{"finite float slice", []float64{1.5, -2}, ""},
+		// A json.Number is text and passes only as a finite decimal.
+		{"json.Number NaN", []any{json.Number("7"), json.Number("NaN")}, "element 1 is NaN, but a query carries only finite numbers"},
+		{"json.Number Infinity", []any{json.Number("-Infinity")}, "element 0 is -Infinity"},
+		{"json.Number beyond float64", []any{json.Number("1e400")}, "element 0 is 1e400"},
+		{"json.Number decimal", []any{json.Number("-2.5e3"), json.Number("0.1")}, ""},
 		// A Code Mode Uint8Array or Uint8ClampedArray arrives as []uint8,
 		// which JSON writes as base64 text; other typed arrays are lists.
 		{"byte slice", []uint8{7, 8, 9}, "a byte array (such as a Uint8Array) is base64 text in JSON"},

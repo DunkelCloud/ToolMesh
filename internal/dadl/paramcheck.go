@@ -299,6 +299,11 @@ func QueryListProblem(val any) string {
 		if isNumeric(elem) && !isFiniteNumber(elem) {
 			return fmt.Sprintf("element %d is %s, but a query carries only finite numbers", i, FormatScalar(elem))
 		}
+		// A json.Number is text: it counts as a finite number only in the
+		// form a number parameter takes, so "NaN" or "1e400" is refused too.
+		if n, isNumber := elem.(json.Number); isNumber && !isDecimalLiteral(string(n)) {
+			return fmt.Sprintf("element %d is %s, but a query carries only finite numbers", i, n)
+		}
 	}
 	return ""
 }

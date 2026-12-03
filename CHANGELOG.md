@@ -462,14 +462,23 @@ for the full narrative and details.
   field holds in many places is copied in full the first time; copies of it
   beyond 10,000 values are written as the text `"[truncated]"`.
 - In `execute_code`, a call refused for want of a hint proof ends the run
-  also when the runtime made it as the script's last step, as a promise
-  reaction such as `p.then(toolmesh.svc_write)` or as a getter of the return
-  value, and no call is made after it. Until now such a run reported
-  success, without the hint and its proof. Reading a `Map` of the return
-  value no longer runs the promise reactions the script left pending.
+  also when the runtime made it rather than the script: as a promise
+  reaction such as `p.then(toolmesh.svc_write)`, as a getter of the return
+  value or of another call's arguments, as an iterator or as the `toString`
+  of a value the script threw. No call is made after it, also not the call
+  whose arguments hold the getter. Until now such a run reported success,
+  or the error the runtime went on to, without the hint and its proof.
+  Reading a `Map` of the return value no longer runs the promise reactions
+  the script left pending.
 - A getter of the return value of a composite tool or a unit that throws,
   or still runs when its time is up, is the error of the call. Until now
   the request ended with an internal error.
+- A script of `execute_code`, a composite tool or a unit whose promise is
+  rejected with a value that has no text, such as `Object.create(null)` or
+  an object whose `toString` throws, ends with the error `promise rejected:
+  a thrown value without a text form`; `execute_code` lists the calls the
+  script made. Until now the request ended with an internal error, and over
+  a stream (`Accept: text/event-stream`) it ended the ToolMesh process.
 - A panic during a tool call that is answered as a stream (`Accept:
   text/event-stream`) is the error of the call, a JSON-RPC internal error
   as on the buffered path. Until now it ended the ToolMesh process.

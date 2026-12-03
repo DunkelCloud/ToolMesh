@@ -29,6 +29,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/DunkelCloud/ToolMesh/internal/composite"
 	"github.com/dop251/goja"
 )
 
@@ -175,7 +176,7 @@ func scriptReturn(ctx context.Context, sb *scriptSandbox, v goja.Value) (out any
 		}
 	}()
 	if ex := sb.rt.Try(func() { out, err = scriptJSON(ctx, sb, v) }); ex != nil {
-		return nil, fmt.Errorf("execute_code: return value: %w", ex)
+		return nil, fmt.Errorf("execute_code: return value: %w", composite.ThrownError(ex))
 	}
 	var refusal *scriptValueError
 	switch {
@@ -442,7 +443,8 @@ func (c *scriptConverter) iterable(obj *goja.Object) (any, error) {
 
 // mapEntries returns the entries of the Map obj as [key, value] arrays,
 // read with the sandbox's own Map.prototype.forEach. It takes no more of
-// them than maxScriptValues leaves room for.
+// them than maxScriptValues leaves room for: an entry is at least three
+// values, its array, its key and its value.
 func (c *scriptConverter) mapEntries(obj *goja.Object) ([]goja.Value, error) {
 	if c.sb.mapForEach == nil {
 		return nil, c.refuse("is a Map that cannot be read, " + problemNoJSON)
@@ -450,7 +452,7 @@ func (c *scriptConverter) mapEntries(obj *goja.Object) ([]goja.Value, error) {
 	var entries []goja.Value
 	full := false
 	collect := func(call goja.FunctionCall) goja.Value {
-		if len(entries) >= maxScriptValues-c.values {
+		if 3*(len(entries)+1) > maxScriptValues-c.values {
 			full = true
 		} else {
 			entries = append(entries, c.sb.rt.NewArray(call.Argument(1), call.Argument(0)))

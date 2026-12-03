@@ -480,8 +480,9 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 	// stoppedRun is the error of the run's hint stop, nil if there was none.
 	// The interrupt that carries the stop takes effect at the next step of
 	// the script. When goja itself called the refused function, as a promise
-	// reaction or as a getter of the return value, there may be none: the
-	// run looks here as well, and makes no further call.
+	// reaction, as a getter of the return value or of another call's
+	// arguments, there may be none: the run looks here as well, and makes no
+	// further call.
 	stoppedRun := func() error {
 		mu.Lock()
 		defer mu.Unlock()
@@ -547,6 +548,10 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 			toolParams, err := scriptArgs(ctx, sandbox, call)
 			if err != nil {
 				panic(rt.NewGoError(argumentRefused(sn, err)))
+			}
+			// A getter of the arguments may have been the refused call.
+			if stoppedRun() != nil {
+				return goja.Undefined()
 			}
 
 			r.logger.DebugContext(ctx, "execute_code dispatching",
@@ -702,6 +707,9 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 			if err != nil {
 				panic(rt.NewGoError(argumentRefused(mn, err)))
 			}
+			if stoppedRun() != nil {
+				return goja.Undefined()
+			}
 			result := mfn(ctx, params)
 			entry := map[string]any{logKeyTool: mn, resultKeyResult: result}
 			if result == nil || result.IsError {
@@ -764,38 +772,45 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 	// Wrap code in async IIFE so `await` works on toolmesh.* calls
 	wrappedCode := fmt.Sprintf("(async function() {\n\"use strict\";\n%s\n})()", code)
 
+	// fail ends a run that did not complete with err, or with its hint stop
+	// if it had one. goja may have called the refused function itself, as an
+	// iterator or as the toString of the value the script threw, and gone on
+	// to another error before the interrupt took effect; the stop is what
+	// the caller has to act on.
+	fail := func(err error) (*backend.ToolResult, error) {
+		outcome = failedOutcome(ctx)
+		if stop := stoppedRun(); stop != nil {
+			err = stop
+		}
+		return r.errorResult(results, console), err
+	}
+
 	val, err := rt.RunString(wrappedCode)
 	if err != nil {
-		outcome = failedOutcome(ctx)
 		var interrupt *goja.InterruptedError
 		if errors.As(err, &interrupt) {
-			return r.errorResult(results, console), interruptedRun(interrupt)
+			return fail(interruptedRun(interrupt))
 		}
-		return r.errorResult(results, console),
-			fmt.Errorf("execute_code: %w", err)
+		return fail(fmt.Errorf("execute_code: %w", composite.ThrownError(err)))
 	}
 	if err := stoppedRun(); err != nil {
-		outcome = failedOutcome(ctx)
-		return r.errorResult(results, console), err
+		return fail(err)
 	}
 
 	// Resolve promise
 	settled, err := composite.SettledValue(val)
 	if err != nil {
-		outcome = failedOutcome(ctx)
-		return r.errorResult(results, console),
-			fmt.Errorf("execute_code: %w", err)
+		return fail(fmt.Errorf("execute_code: %w", err))
 	}
 	// The return value as JSON. One without a JSON form, such as NaN, ends
 	// the run with an error that names the path to it; the calls the
 	// script made are listed in full, since their projection is missing.
 	retVal, err := scriptReturn(ctx, sandbox, settled)
-	if stop := stoppedRun(); stop != nil {
-		err = stop
+	if err == nil {
+		err = stoppedRun()
 	}
 	if err != nil {
-		outcome = failedOutcome(ctx)
-		return r.errorResult(results, console), err
+		return fail(err)
 	}
 
 	// The script ran to completion. Each failed tool call it saw was handed

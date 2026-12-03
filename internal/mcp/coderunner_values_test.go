@@ -35,6 +35,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/executor"
 	"github.com/DunkelCloud/ToolMesh/internal/gate"
 	"github.com/DunkelCloud/ToolMesh/internal/tsdef"
+	"github.com/dop251/goja"
 )
 
 // Fixture names of the argument value tests: a REST backend with a tool
@@ -351,6 +352,35 @@ return {get late() { toolmesh["test_" + "foo"]({title: "From a getter"}); return
 	})
 }
 
+// TestCodeMode_ThrownValueWithoutText pins that a run whose script throws a
+// value without a text form, such as an object without a prototype or one
+// whose toString throws, ends with an error that says so, with the calls
+// the script made listed; a toString that still runs at the end of the
+// run's time ends it like any timeout. Before, goja handed what the toString
+// threw over as a panic: for a rejection it left ExecuteWithOptions and the
+// request ended with an internal error, elsewhere the error read as fmt's
+// marker of a panic.
+func TestCodeMode_ThrownValueWithoutText(t *testing.T) {
+	const noText = "a thrown value without a text form"
+	for _, tc := range []struct{ code, want string }{
+		{`throw Object.create(null);`, "execute_code: promise rejected: " + noText},
+		{`await Promise.reject({toString() { throw new Error("no text"); }});`, "promise rejected: " + noText},
+		{`return {get a() { throw {toString() { throw new Error("inner"); }}; }};`, "execute_code: return value: " + noText},
+		{"})();\nthrow {toString() { throw new Error(\"outside\"); }};\n(async function() {", "execute_code: " + noText},
+		{`throw {toString() { for (;;) {} }};`, "deadline exceeded"},
+	} {
+		f := newAVFixture(t, false)
+		f.runner.timeout = 300 * time.Millisecond
+		res, err := f.runner.Execute(f.ctx, "toolmesh.valuesvc_lookup({term: \"before-throw\"});\n"+tc.code)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: error = %v, want %q", tc.code, err, tc.want)
+		}
+		if res == nil || !strings.Contains(ecResultText(t, res), `"tool":"`+avLookup+`"`) {
+			t.Errorf("%s: result = %v, want the call the script made listed", tc.code, res)
+		}
+	}
+}
+
 // TestCodeMode_ReturnValueMapRunsNoScript pins that reading a Map of the
 // return value runs no code of the script, also not a promise reaction a
 // getter left pending. Before, goja ran such reactions when the Map was
@@ -411,6 +441,26 @@ func TestPathText_CutShort(t *testing.T) {
 	}
 	if got := pathText([]pathStep{indexStep(2), keyStep("short")}); got != "[2].short" {
 		t.Errorf("short path = %q", got)
+	}
+}
+
+// TestMapEntries_Budget pins that a Map is read no further than the values
+// left allow, at three per entry: its array, its key and its value. Before,
+// a Map of up to 1,000,000 entries was read in full, an array made for
+// each, before it was found too large.
+func TestMapEntries_Budget(t *testing.T) {
+	rt := goja.New()
+	sb := newScriptSandbox(rt)
+	m, err := rt.RunString(`const sevenEntries = new Map(); for (let i = 0; i < 7; i++) sevenEntries.set(i, i); sevenEntries`)
+	if err != nil {
+		t.Fatalf("make the Map: %v", err)
+	}
+	for left, wantErr := range map[int]bool{21: false, 20: true} {
+		c := &scriptConverter{ctx: context.Background(), sb: sb, onPath: map[*goja.Object]struct{}{}, values: maxScriptValues - left}
+		entries, err := c.mapEntries(m.(*goja.Object))
+		if gotErr := err != nil; gotErr != wantErr || !wantErr && len(entries) != 7 {
+			t.Errorf("%d values left: %d entries, error %v; want an error: %v", left, len(entries), err, wantErr)
+		}
 	}
 }
 

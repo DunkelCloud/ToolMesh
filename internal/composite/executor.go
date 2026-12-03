@@ -127,9 +127,10 @@ func Execute(
 // ResolvePromise extracts the resolved value from a goja Promise.
 // goja processes its microtask queue before returning from RunString,
 // so the Promise should already be fulfilled or rejected. The export runs
-// the getters of the value, outside the script: what one throws, and an
-// interrupt or a call stack grown too deep while one runs, which goja hands
-// over as a panic there, is an error.
+// the getters of the value, outside the script: what one throws, an error
+// goja raises itself while one runs, such as a TypeError, and an interrupt
+// or a call stack grown too deep, which goja hands over as a panic there,
+// is an error.
 func ResolvePromise(val goja.Value) (out any, err error) {
 	result, err := SettledValue(val)
 	if result == nil || err != nil {
@@ -138,10 +139,8 @@ func ResolvePromise(val goja.Value) (out any, err error) {
 	defer func() {
 		switch stop := recover().(type) {
 		case nil:
-		case *goja.Exception:
-			out, err = nil, fmt.Errorf("return value: %w", stop)
-		case *goja.StackOverflowError:
-			out, err = nil, fmt.Errorf("return value: %w", stop)
+		case *goja.Exception, goja.Value, *goja.StackOverflowError:
+			out, err = nil, fmt.Errorf("return value: %w", ThrownError(stop))
 		case *goja.InterruptedError:
 			out, err = nil, fmt.Errorf("interrupted: %s", stop.Value())
 		default:
@@ -184,8 +183,38 @@ func SettledValue(val goja.Value) (goja.Value, error) {
 		if result == nil {
 			return nil, fmt.Errorf("promise rejected with nil")
 		}
-		return nil, fmt.Errorf("promise rejected: %s", result.String())
+		return nil, fmt.Errorf("promise rejected: %w", ThrownError(result))
 	default:
 		return nil, fmt.Errorf("promise still pending after execution")
+	}
+}
+
+// noTextForm is the text of a thrown value whose text cannot be taken.
+const noTextForm = "a thrown value without a text form"
+
+// ThrownError is what a script threw, a goja Exception or the value itself,
+// as an error with its text, taken here once. goja takes the text of an
+// object with its toString or valueOf, which run outside the script when Go
+// asks: what they throw, an error goja raises itself, as for an object that
+// has neither, and a call stack grown too deep come as a panic there, and
+// the error then says that the value has no text. An interrupt while they
+// run is the error instead.
+func ThrownError(thrown any) (err error) {
+	defer func() {
+		switch stop := recover().(type) {
+		case nil:
+		case *goja.InterruptedError:
+			err = fmt.Errorf("interrupted: %s", stop.Value())
+		default:
+			err = errors.New(noTextForm)
+		}
+	}()
+	switch x := thrown.(type) {
+	case goja.Value:
+		return errors.New(x.String())
+	case error:
+		return errors.New(x.Error())
+	default:
+		return fmt.Errorf("%v", x)
 	}
 }

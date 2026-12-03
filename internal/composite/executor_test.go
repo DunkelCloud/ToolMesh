@@ -181,16 +181,40 @@ func TestExecute(t *testing.T) {
 }
 
 // TestExecute_ReturnValueGetters pins that a getter of the return value
-// that throws, or still runs at the end of the composite's time, is the
-// error of the run. Before, goja's export handed it over as a panic, which
-// left Execute.
+// that throws, also an error goja raises itself or a value without a text
+// form, or that still runs at the end of the composite's time, is the error
+// of the run. Before, goja's export handed it over as a panic, which left
+// Execute.
 func TestExecute_ReturnValueGetters(t *testing.T) {
 	for code, want := range map[string]string{
-		`return {get broken() { throw new Error("getter broke"); }};`: "return value: Error: getter broke",
-		`return {get endless() { for (;;) {} }};`:                     "deadline exceeded",
+		`return {get broken() { throw new Error("getter broke"); }};`:                          "return value: Error: getter broke",
+		`return {get endless() { for (;;) {} }};`:                                              "deadline exceeded",
+		`return Object.defineProperty({}, "a", {get: Map.prototype.clear, enumerable: true});`: "return value: TypeError: ",
+		`return {get a() { throw Object.create(null); }};`:                                     "return value: " + noTextForm,
 	} {
 		comp := dadl.CompositeDef{Code: code, Timeout: "300ms"}
 		_, err := Execute(context.Background(), &comp, "getters", nil, mockExecutor(nil), map[string]any{})
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: error = %v, want %q", code, err, want)
+		}
+	}
+}
+
+// TestExecute_RejectionWithoutText pins that a composite whose promise is
+// rejected with a value without a text form, such as an object without a
+// prototype or one whose toString throws, ends with an error that says so,
+// and one whose toString still runs at the end of its time like any
+// timeout. Before, goja handed what the toString threw over as a panic,
+// which left Execute.
+func TestExecute_RejectionWithoutText(t *testing.T) {
+	for code, want := range map[string]string{
+		`throw Object.create(null);`:                                 "promise rejected: " + noTextForm,
+		`throw {toString() { throw new Error("rejection text"); }};`: "promise rejected: " + noTextForm,
+		`throw {toString() { for (;;) {} }};`:                        "promise rejected: interrupted: composite rejections: ",
+		`throw new Error("plain rejection");`:                        "promise rejected: Error: plain rejection",
+	} {
+		comp := dadl.CompositeDef{Code: code, Timeout: "300ms"}
+		_, err := Execute(context.Background(), &comp, "rejections", nil, mockExecutor(nil), map[string]any{})
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: error = %v, want %q", code, err, want)
 		}

@@ -1611,46 +1611,36 @@ func (a *RESTAdapter) buildPath(tool *dadl.ToolDef, params map[string]any) (stri
 		// /projects/{id}/issues with id ".." reaching /issues. Such values
 		// are refused whatever their position, also where they could not
 		// form a segment of their own ({id}.json), and so are values that a
-		// server or proxy could read as one: see checkPathParamValue.
-		if err := checkPathParamValue(name, str); err != nil {
+		// server or proxy could read as one, or as an empty segment: see
+		// checkPathParamValue. A single trailing "/" (an S3 folder marker
+		// such as "reports/") is taken only for a greedy label that ends
+		// the tool path and is the parameter's only placeholder.
+		greedy := "{" + name + "+}"
+		plain := "{" + name + "}"
+		template, _, _ := strings.Cut(tool.Path, "?")
+		trailingSlash := strings.HasSuffix(template, greedy) && !strings.Contains(tool.Path, plain)
+		if err := checkPathParamValue(name, str, trailingSlash); err != nil {
 			return "", err
 		}
-		if greedy := "{" + name + "+}"; strings.Contains(path, greedy) {
-			template, _, _ := strings.Cut(tool.Path, "?")
-			escaped, err := escapeGreedyPathValue(name, str, strings.HasSuffix(template, greedy))
-			if err != nil {
-				return "", err
-			}
-			path = strings.ReplaceAll(path, greedy, escaped)
-		}
-		path = strings.ReplaceAll(path, "{"+name+"}", escapePathSegment(str))
+		path = fillPathPlaceholder(path, greedy, func(whole bool) string { return escapeGreedyPathValue(str, whole) })
+		path = fillPathPlaceholder(path, plain, func(whole bool) string { return escapePathSegment(str, whole) })
 	}
 	return path, nil
 }
 
 // escapeGreedyPathValue escapes the value of a greedy label ({name+}, as AWS
 // writes it for S3 object keys: /{Bucket}/{Key+}): a "/" in the value stays
-// a path separator, every segment between them is escaped like any path
-// parameter, and a segment that is "." or ".." (white space around it
-// included) is refused, so the value cannot walk up the path.
-//
-// An empty segment is refused as well, so the value cannot start with "/"
-// or hold "//": a server or proxy that merges slashes would read
-// /bucket// as /bucket/, the bucket instead of an object, as it would an
-// empty value. A single trailing "/" (an S3 folder marker such as
-// "reports/") is taken when the label ends the tool path (trailingSlash).
-func escapeGreedyPathValue(name, value string, trailingSlash bool) (string, error) {
+// a path separator, and every segment between them is escaped like any path
+// parameter. checkPathParamValue has refused a value with a "." or ".."
+// segment, so the value cannot walk up the path, and one with an empty
+// segment: a server or proxy that merges slashes would read /bucket// as
+// /bucket/, the bucket instead of an object, as it would an empty value.
+func escapeGreedyPathValue(value string, whole bool) string {
 	segments := strings.Split(value, "/")
 	for i, segment := range segments {
-		if segment == "" && (i == 0 || i < len(segments)-1 || !trailingSlash) {
-			return "", fmt.Errorf("path parameter %q cannot have an empty segment (a leading \"/\" or \"//\")", name)
-		}
-		if isDotSegment(segment) {
-			return "", fmt.Errorf("path parameter %q cannot have a %q segment", name, segment)
-		}
-		segments[i] = escapePathSegment(segment)
+		segments[i] = escapePathSegment(segment, whole)
 	}
-	return strings.Join(segments, "/"), nil
+	return strings.Join(segments, "/")
 }
 
 func (a *RESTAdapter) buildQuery(tool *dadl.ToolDef, params map[string]any) string {

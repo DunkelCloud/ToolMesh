@@ -41,12 +41,20 @@ const (
 	ppUnicode = "Grüße 日本"
 	// ppDotDotAdmin steps up the path once a proxy decodes its "%2F".
 	ppDotDotAdmin = "../admin"
+	// ppQuotedKey would add a second key to an OData style key predicate
+	// such as ('{id}') if its quote and comma were sent as they are.
+	ppQuotedKey = "1',Tenant='other"
+	// ppAuthSigV4 is the auth type of a backend that signs its requests
+	// with AWS Signature Version 4.
+	ppAuthSigV4 = "sigv4"
 )
 
-// TestEscapePathSegment pins how a path parameter value goes into the URL:
-// what RFC 3986 allows in a path segment stays as it is, except ";", and
-// everything else is percent-encoded, a "%" of the value included, so a
-// pre-encoded value reaches the API as the text it is.
+// TestEscapePathSegment pins how a path parameter value goes into the URL
+// where it fills a whole segment: what RFC 3986 allows in a path segment
+// stays as it is, except ";", and everything else is percent-encoded, a
+// "%" of the value included, so a pre-encoded value reaches the API as the
+// text it is. Where the value shares its segment with text of the tool
+// path, it is encoded as url.PathEscape encodes it.
 func TestEscapePathSegment(t *testing.T) {
 	tests := []struct{ name, in, want string }{
 		{"RouterOS ID", ppRouterOSID, ppRouterOSID},
@@ -67,9 +75,9 @@ func TestEscapePathSegment(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := escapePathSegment(tt.in)
+			got := escapePathSegment(tt.in, true)
 			if got != tt.want {
-				t.Errorf("escapePathSegment(%q) = %q, want %q", tt.in, got, tt.want)
+				t.Errorf("escapePathSegment(%q, true) = %q, want %q", tt.in, got, tt.want)
 			}
 			if back, err := url.PathUnescape(got); err != nil || back != tt.in {
 				t.Errorf("url.PathUnescape(%q) = %q, %v; want %q", got, back, err, tt.in)
@@ -77,15 +85,38 @@ func TestEscapePathSegment(t *testing.T) {
 		})
 	}
 
-	// Every byte: kept as it is, or encoded with upper-case hex digits.
+	// Inside a segment with other text, the sub-delims that could close a
+	// quote or a parenthesis of the tool path, or add a key or a list
+	// entry to it, stay encoded.
+	embedded := []struct{ name, in, want string }{
+		{"RouterOS ID", ppRouterOSID, "%2A3D"},
+		{"quoted key", ppQuotedKey, "1%27%2CTenant=%27other"},
+		{"parentheses and bang", "(1)!", "%281%29%21"},
+		{"what url.PathEscape keeps", "$&+=:@", "$&+=:@"},
+		{"slash", "x/y", "x%2Fy"},
+	}
+	for _, tt := range embedded {
+		t.Run("embedded "+tt.name, func(t *testing.T) {
+			if got := escapePathSegment(tt.in, false); got != tt.want {
+				t.Errorf("escapePathSegment(%q, false) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+
+	// Every byte: kept as it is, or encoded with upper-case hex digits; and
+	// inside a segment with other text, encoded as url.PathEscape encodes
+	// it, as every value was before sub-delims were sent as they are.
 	for c := byte(0); ; c++ {
 		in := string([]byte{c})
 		want := fmt.Sprintf("%%%02X", c)
 		if strings.IndexByte(ppKept, c) >= 0 {
 			want = in
 		}
-		if got := escapePathSegment(in); got != want {
-			t.Errorf("escapePathSegment(%q) = %q, want %q", in, got, want)
+		if got := escapePathSegment(in, true); got != want {
+			t.Errorf("escapePathSegment(%q, true) = %q, want %q", in, got, want)
+		}
+		if got, want := escapePathSegment(in, false), url.PathEscape(in); got != want {
+			t.Errorf("escapePathSegment(%q, false) = %q, want %q as url.PathEscape", in, got, want)
 		}
 		if c == 0xff {
 			break
@@ -93,26 +124,105 @@ func TestEscapePathSegment(t *testing.T) {
 	}
 }
 
+// TestBuildPath_PlaceholderPosition checks that a placeholder that fills a
+// whole path segment sends sub-delims as they are, and one that shares its
+// segment with text of the tool path, such as "{id}.json" or an OData key
+// "('{id}')", keeps them encoded, so a value cannot close a quote of the
+// template and add a key of its own.
+func TestBuildPath_PlaceholderPosition(t *testing.T) {
+	a := &RESTAdapter{}
+	idParam := map[string]dadl.ParamDef{"id": {Type: schemaTypeString, In: paramInPath, Required: true}}
+	tests := []struct{ path, value, want string }{
+		{"/interface/ethernet/{id}", ppRouterOSID, "/interface/ethernet/*3D"},
+		{"/items/{id}/sub", "(1)", "/items/(1)/sub"},
+		{"/items/{id}?x=1", ppRouterOSID, "/items/*3D?x=1"},
+		{"/items/{id}.json", ppRouterOSID, "/items/%2A3D.json"},
+		{"/items/v{id}", ppRouterOSID, "/items/v%2A3D"},
+		{"/items/{id};v=1", ppRouterOSID, "/items/%2A3D;v=1"},
+		{"/Orders(Tenant='acme',Id='{id}')", ppQuotedKey, "/Orders(Tenant='acme',Id='1%27%2CTenant=%27other')"},
+		{"/a/{id}/b/{id}.json", ppRouterOSID, "/a/*3D/b/%2A3D.json"},
+		// The start of a relative tool path counts as text, as for a
+		// greedy label.
+		{"{id}/x", ppRouterOSID, "%2A3D/x"},
+	}
+	for _, tt := range tests {
+		got, err := a.buildPath(&dadl.ToolDef{Path: tt.path, Params: idParam}, map[string]any{"id": tt.value})
+		if err != nil {
+			t.Errorf("%s with %q: %v", tt.path, tt.value, err)
+			continue
+		}
+		if got != tt.want {
+			t.Errorf("%s with %q = %q, want %q", tt.path, tt.value, got, tt.want)
+		}
+	}
+
+	// Two placeholders next to each other share a segment, whichever is
+	// filled first (the parameters come from a map).
+	two := map[string]dadl.ParamDef{
+		"a": {Type: schemaTypeString, In: paramInPath, Required: true},
+		"b": {Type: schemaTypeString, In: paramInPath, Required: true},
+	}
+	for range 20 {
+		got, err := a.buildPath(&dadl.ToolDef{Path: "/{a}{b}/{a}/{b}", Params: two}, map[string]any{"a": "*", "b": "(1)"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "/%2A%281%29/*/(1)"; got != want {
+			t.Fatalf("buildPath = %q, want %q", got, want)
+		}
+	}
+
+	// A greedy label is a whole segment by rule (dadl.CheckGreedyLabels);
+	// its value is escaped segment by segment in either mode.
+	if got, want := escapeGreedyPathValue("dir/(1)*.txt", false), "dir/%281%29%2A.txt"; got != want {
+		t.Errorf("escapeGreedyPathValue embedded = %q, want %q", got, want)
+	}
+}
+
 // TestCheckPathParamValue pins which path parameter values are refused:
 // those that are a dot segment or hold one between "/", also once trimmed,
-// with "+" read as a space or percent-decoded once or several times, and
+// with "+" read as a space or percent-decoded once or several times, those
+// with an empty part between or around "/", also once percent-decoded, and
 // those with ";", "\" or a control character, also once percent-decoded.
 // IDs with other punctuation, with dots inside a segment or with a "%" that
-// decodes to nothing of the kind pass.
+// decodes to nothing of the kind pass. A single trailing "/" passes only
+// where it is allowed, for a greedy label at the end of the tool path.
 func TestCheckPathParamValue(t *testing.T) {
 	const (
-		dot     = "cannot be"
-		segment = "segment"
-		semi    = `cannot contain ";"`
-		bslash  = `cannot contain "\\"`
-		control = "control characters"
-		deep    = "rounds of decoding"
+		dot       = "cannot be"
+		segment   = "segment"
+		empty     = "empty segment"
+		semi      = `cannot contain ";"`
+		bslash    = `cannot contain "\\"`
+		control   = "control characters"
+		deep      = "rounds of decoding"
+		folder    = "reports/"
+		folderEnc = "reports%2F"
 	)
 	tests := []struct {
-		value   string
-		wantErr string // empty: the value passes
-		decoded bool   // the refusal comes from a percent-decoded form
+		value    string
+		wantErr  string // empty: the value passes
+		decoded  bool   // the refusal comes from a percent-decoded form
+		trailing bool   // a single trailing "/" is allowed
 	}{
+		{value: "/", wantErr: empty},
+		{value: "a/", wantErr: empty},
+		{value: "/a", wantErr: empty},
+		{value: "a//b", wantErr: empty},
+		{value: "%2F", wantErr: empty, decoded: true},
+		{value: "a%2F", wantErr: empty, decoded: true},
+		{value: "a%2F%2Fb", wantErr: empty, decoded: true},
+		{value: "a/%2F/b", wantErr: empty, decoded: true},
+		{value: "%252F", wantErr: empty, decoded: true},
+		{value: folder, wantErr: empty},
+		{value: folderEnc, wantErr: empty, decoded: true},
+		{value: folder, trailing: true},
+		{value: folderEnc, trailing: true},
+		{value: "/", wantErr: empty, trailing: true},
+		{value: "a//", wantErr: empty, trailing: true},
+		{value: "a/%2F", wantErr: empty, decoded: true, trailing: true},
+		{value: "/a/", wantErr: empty, trailing: true},
+
 		{value: ".", wantErr: dot},
 		{value: "..", wantErr: dot},
 		{value: " .. ", wantErr: dot},
@@ -162,29 +272,37 @@ func TestCheckPathParamValue(t *testing.T) {
 		{value: ppUnicode},
 	}
 	for _, tt := range tests {
-		t.Run(tt.value, func(t *testing.T) {
-			err := checkPathParamValue("id", tt.value)
+		t.Run(fmt.Sprintf("%s trailing=%v", tt.value, tt.trailing), func(t *testing.T) {
+			err := checkPathParamValue("id", tt.value, tt.trailing)
 			if tt.wantErr == "" {
 				if err != nil {
-					t.Fatalf("checkPathParamValue(%q) = %v, want nil", tt.value, err)
+					t.Fatalf("checkPathParamValue(%q, %v) = %v, want nil", tt.value, tt.trailing, err)
 				}
 				return
 			}
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("checkPathParamValue(%q) = %v, want an error with %q", tt.value, err, tt.wantErr)
+				t.Fatalf("checkPathParamValue(%q, %v) = %v, want an error with %q", tt.value, tt.trailing, err, tt.wantErr)
 			}
 			if got := strings.Contains(err.Error(), "after percent-decoding"); got != tt.decoded {
-				t.Errorf("checkPathParamValue(%q) = %v; refusal of a decoded form: %v, want %v", tt.value, err, got, tt.decoded)
+				t.Errorf("checkPathParamValue(%q, %v) = %v; refusal of a decoded form: %v, want %v", tt.value, tt.trailing, err, got, tt.decoded)
 			}
 		})
 	}
 }
 
-// TestRESTAdapter_PathParamWireForm checks the request target an API
-// receives for a path parameter: an ID with sub-delims such as the RouterOS
-// "*3D" arrives as it is, not as "%2A3D", which RouterOS does not find, and
-// a pre-encoded value arrives encoded once more.
-func TestRESTAdapter_PathParamWireForm(t *testing.T) {
+// ppWireCase is a call and the request target the API should receive for
+// it.
+type ppWireCase struct {
+	tool string
+	args map[string]any
+	want string
+}
+
+// ppCheckWireForms builds a REST adapter for the spec that newSpec returns
+// for the URL of a test API, runs every case through Execute and checks the
+// request target the API received.
+func ppCheckWireForms(t *testing.T, newSpec func(baseURL string) *dadl.Spec, creds *testCredStore, cases []ppWireCase) {
+	t.Helper()
 	var mu sync.Mutex
 	var targets []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -196,50 +314,113 @@ func TestRESTAdapter_PathParamWireForm(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	const tool = "get_interface"
-	spec := &dadl.Spec{
-		Spec: testDADLSpecURL,
-		Backend: dadl.BackendDef{
-			Name:    testBackendNameAPI,
-			Type:    transportTypeREST,
-			BaseURL: srv.URL + "/rest",
-			Tools: map[string]dadl.ToolDef{
-				tool: {Method: testMethodGET, Path: "/interface/ethernet/{id}", Params: map[string]dadl.ParamDef{
-					"id": {Type: schemaTypeString, In: paramInPath, Required: true},
-				}},
-			},
-		},
-	}
-	a, err := NewRESTAdapter(spec, &testCredStore{}, slog.Default(), testRESTOpts)
+	a, err := NewRESTAdapter(newSpec(srv.URL), creds, slog.Default(), testRESTOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	const prefix = "/rest/interface/ethernet/"
-	tests := []struct{ value, want string }{
-		{ppRouterOSID, prefix + ppRouterOSID},
-		{"%2A3D", prefix + "%252A3D"},
-		{ppSubDelims, prefix + ppSubDelims},
-		{"ether 1/2", prefix + "ether%201%2F2"},
-		{"a?b#c", prefix + "a%3Fb%23c"},
-		{ppUnicode, prefix + "Gr%C3%BC%C3%9Fe%20%E6%97%A5%E6%9C%AC"},
-	}
-	for _, tt := range tests {
+	for _, tt := range cases {
 		mu.Lock()
 		targets = nil
 		mu.Unlock()
-		result, err := a.Execute(context.Background(), tool, map[string]any{"id": tt.value})
+		result, err := a.Execute(context.Background(), tt.tool, tt.args)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if result.IsError {
-			t.Errorf("id %q was refused: %v", tt.value, result.Content)
+			t.Errorf("%s %v was refused: %v", tt.tool, tt.args, result.Content)
 			continue
 		}
 		mu.Lock()
 		if len(targets) != 1 || targets[0] != tt.want {
-			t.Errorf("id %q: API received %q, want %q", tt.value, targets, tt.want)
+			t.Errorf("%s %v: API received %q, want %q", tt.tool, tt.args, targets, tt.want)
 		}
 		mu.Unlock()
 	}
+}
+
+// TestRESTAdapter_PathParamWireForm checks the request target an API
+// receives for a path parameter: an ID with sub-delims such as the RouterOS
+// "*3D" arrives as it is, not as "%2A3D", which RouterOS does not find, and
+// a pre-encoded value arrives encoded once more. A placeholder that shares
+// its segment with text of the tool path keeps the sub-delims encoded.
+func TestRESTAdapter_PathParamWireForm(t *testing.T) {
+	const (
+		whole    = "get_interface"
+		jsonTool = "get_interface_json"
+		order    = "get_order"
+	)
+	idParam := map[string]dadl.ParamDef{"id": {Type: schemaTypeString, In: paramInPath, Required: true}}
+	newSpec := func(baseURL string) *dadl.Spec {
+		return &dadl.Spec{
+			Spec: testDADLSpecURL,
+			Backend: dadl.BackendDef{
+				Name:    testBackendNameAPI,
+				Type:    transportTypeREST,
+				BaseURL: baseURL + "/rest",
+				Tools: map[string]dadl.ToolDef{
+					whole:    {Method: testMethodGET, Path: "/interface/ethernet/{id}", Params: idParam},
+					jsonTool: {Method: testMethodGET, Path: "/interface/ethernet/{id}.json", Params: idParam},
+					order:    {Method: testMethodGET, Path: "/Orders(Tenant='acme',Id='{id}')", Params: idParam},
+				},
+			},
+		}
+	}
+
+	const prefix = "/rest/interface/ethernet/"
+	id := func(v string) map[string]any { return map[string]any{"id": v} }
+	ppCheckWireForms(t, newSpec, &testCredStore{}, []ppWireCase{
+		{whole, id(ppRouterOSID), prefix + ppRouterOSID},
+		{whole, id("%2A3D"), prefix + "%252A3D"},
+		{whole, id(ppSubDelims), prefix + ppSubDelims},
+		{whole, id("ether 1/2"), prefix + "ether%201%2F2"},
+		{whole, id("a?b#c"), prefix + "a%3Fb%23c"},
+		{whole, id(ppUnicode), prefix + "Gr%C3%BC%C3%9Fe%20%E6%97%A5%E6%9C%AC"},
+		{jsonTool, id(ppRouterOSID), prefix + "%2A3D.json"},
+		{order, id(ppQuotedKey), "/rest/Orders(Tenant='acme',Id='1%27%2CTenant=%27other')"},
+	})
+}
+
+// TestRESTAdapter_PathParamWireFormSigV4 checks that a sigv4 backend sends
+// the sub-delims of a path parameter encoded, as the SigV4 canonical path
+// it signs has them, for s3 and for another service: a path sent as the
+// escaping writes it ("*3D") would differ from the signed path ("%2A3D").
+func TestRESTAdapter_PathParamWireFormSigV4(t *testing.T) {
+	const (
+		object = "get_object"
+		item   = "get_item"
+	)
+	pathParam := dadl.ParamDef{Type: schemaTypeString, In: paramInPath, Required: true}
+	newSpec := func(service string) func(baseURL string) *dadl.Spec {
+		return func(baseURL string) *dadl.Spec {
+			return &dadl.Spec{
+				Spec: testDADLSpecURL,
+				Backend: dadl.BackendDef{
+					Name:    "signed",
+					Type:    transportTypeREST,
+					BaseURL: baseURL,
+					Auth: dadl.AuthConfig{
+						Type:                ppAuthSigV4,
+						AccessKeyCredential: glAccessKey,
+						SecretKeyCredential: glSecretKey,
+						Region:              "eu-central-1",
+						Service:             service,
+					},
+					Tools: map[string]dadl.ToolDef{
+						object: {Method: testMethodGET, Path: "/{bucket}/{key+}", Params: map[string]dadl.ParamDef{glBucket: pathParam, glKey: pathParam}},
+						item:   {Method: testMethodGET, Path: "/items/{id}", Params: map[string]dadl.ParamDef{"id": pathParam}},
+					},
+				},
+			}
+		}
+	}
+	creds := &testCredStore{creds: map[string]string{glAccessKey: "AKIDEXAMPLE", glSecretKey: "test-signing-key"}}
+
+	ppCheckWireForms(t, newSpec("s3"), creds, []ppWireCase{
+		{object, map[string]any{glBucket: glBkt, glKey: "dir/(1)*.txt"}, "/bkt/dir/%281%29%2A.txt"},
+		{item, map[string]any{"id": ppRouterOSID}, "/items/%2A3D"},
+	})
+	ppCheckWireForms(t, newSpec("execute-api"), creds, []ppWireCase{
+		{item, map[string]any{"id": ppRouterOSID}, "/items/%2A3D"},
+		{item, map[string]any{"id": "k:v,w=x"}, "/items/k%3Av%2Cw%3Dx"},
+	})
 }

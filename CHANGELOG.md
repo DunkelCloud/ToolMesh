@@ -72,13 +72,19 @@ for the full narrative and details.
   policy saw.
 - A path parameter value is also refused when it holds `.` or `..`
   between two `/` (`../admin`), when it is `.` or `..` with `+` around it,
-  which a server that form-decodes its path reads as a space, and when it
-  breaks one of these rules once percent-decoded (`%2e%2e`, `..%3B`,
-  `a%2F..%2Fb`), checked through four rounds of decoding; a value that
-  still holds escapes after the fourth is refused. ToolMesh sends `%` as
-  `%25` and `/` as `%2F`, but a proxy that forwards the decoded path to a
-  server that decodes it again would read `%2e%2e` as `..`, and one that
-  decodes `%2F` would read `..%2Fadmin` as a step up the path.
+  which a server that form-decodes its path reads as a space, when it has
+  a `/` with an empty part at either end or between two `/` (`/`, `a/`,
+  `a//b`; until now refused only for a greedy label), and when it breaks
+  one of these rules once percent-decoded (`%2e%2e`, `..%3B`,
+  `a%2F..%2Fb`, `%2F`), checked through four rounds of decoding; a value
+  that still holds escapes after the fourth is refused. ToolMesh sends `%`
+  as `%25` and `/` as `%2F`, but a proxy that forwards the decoded path to
+  a server that decodes it again would read `%2e%2e` as `..`, one that
+  decodes `%2F` would read `..%2Fadmin` as a step up the path, and one that
+  also merges slashes would read `/projects/%2F` as the collection
+  `/projects/`. An object whose name holds such text, such as an S3 key
+  `report%3Bfinal.pdf` or `a%0Ab`, can no longer be addressed through
+  ToolMesh.
 - A DADL tool path with a `{placeholder}` after `?` or `#`, such as
   `/search?q={q}`, is refused when the DADL is parsed and when the backend
   is loaded; `lint-dadl` reports it. A path parameter is escaped as a path
@@ -420,14 +426,20 @@ for the full narrative and details.
 ### Fixed
 
 - A path parameter value with `!`, `'`, `(`, `)`, `*` or `,` is sent as it
-  is, as RFC 3986 allows in a path segment, instead of percent-encoded. An
-  API that matches the path before it decodes it could not find such an
-  ID: the RouterOS REST API answered `400` to `/interface/ethernet/%2A3D`
-  for the ID `*3D`, so a record it knows only by such an ID could not be
-  read, changed or deleted. `/`, `?`, `#`, `%`, `;`, white space, control
-  characters and bytes outside ASCII are encoded as before, and an API
-  that decodes the path sees the same value as before. No DADL in the
-  registry relies on the old encoding. See
+  is, as RFC 3986 allows in a path segment, instead of percent-encoded,
+  where its placeholder fills a whole segment of the tool path
+  (`/interface/ethernet/{id}`). An API that matches the path before it
+  decodes it could not find such an ID: the RouterOS REST API answered
+  `400` to `/interface/ethernet/%2A3D` for the ID `*3D`, so a record it
+  knows only by such an ID could not be read, changed or deleted. Where
+  the placeholder shares its segment with other text (`{id}.json`,
+  `Orders(Id='{id}')`), these characters stay encoded, so a value cannot
+  close a quote of the tool path and add a key of its own; a backend with
+  `auth.type: sigv4` sends them encoded, as its signature covers them.
+  `/`, `?`, `#`, `%`, `;`, white space, control characters and bytes
+  outside ASCII are encoded as before, and an API that decodes the path
+  sees the same value as before for every value that is not refused (see
+  Security). No DADL in the registry relies on the old encoding. See
   [Requests to REST backends](docs/configuration.md#requests-to-rest-backends).
 - A policy's refusal in a preflight is no longer logged as the warning
   `policy rejected request`, only at debug level as `policy rejected

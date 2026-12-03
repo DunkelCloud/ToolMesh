@@ -397,6 +397,12 @@ func Validate(spec *Spec) error {
 	if err := validateGreedyLabels(spec); err != nil {
 		return err
 	}
+	if err := validateXMLResponse(spec); err != nil {
+		return err
+	}
+	if err := validateInheritedRedact(spec); err != nil {
+		return err
+	}
 
 	// Validate composites
 	for name, comp := range b.Composites {
@@ -694,6 +700,9 @@ func validateResponse(rc *ResponseConfig, prefix string) error {
 	case "", streamHandlingCollect, streamHandlingSkip:
 	default:
 		return fmt.Errorf("%s.stream_handling must be collect or skip; got %q", prefix, rc.StreamHandling)
+	}
+	if err := validateResponseFormat(rc, prefix); err != nil {
+		return err
 	}
 	if len(rc.Redact) > 0 {
 		// Binary and file_url responses bypass the transform pipeline, so a

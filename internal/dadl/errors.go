@@ -158,11 +158,23 @@ func DefaultSemanticCode(status int) string {
 // ErrorMapper checks HTTP responses against error configuration and extracts error messages.
 type ErrorMapper struct {
 	config ErrorConfig
+	// xml, when set, converts an XML error answer to JSON before
+	// message_path and code_path read it (see ErrorXMLOptions).
+	xml *XMLOptions
 }
 
 // NewErrorMapper creates an ErrorMapper from an ErrorConfig.
 func NewErrorMapper(config ErrorConfig) *ErrorMapper {
 	return &ErrorMapper{config: config}
+}
+
+// ReadXML makes the mapper read error answers of an API that answers in XML:
+// message_path and code_path are applied to the JSON form XMLToJSON makes of
+// the answer (S3: $.Error.Code, $.Error.Message). An answer that is not
+// XML, such as a proxy's HTML page, is read as before. It returns m.
+func (m *ErrorMapper) ReadXML(opts XMLOptions) *ErrorMapper {
+	m.xml = &opts
+	return m
 }
 
 // semanticCode resolves the §8.2 semantic code for a status: errors.map
@@ -185,11 +197,17 @@ func (m *ErrorMapper) CheckResponse(statusCode int, body []byte) (err error, ret
 		return nil, false
 	}
 
+	pathBody := body
+	if m.xml != nil {
+		if converted, convErr := XMLToJSON(body, *m.xml); convErr == nil {
+			pathBody = converted
+		}
+	}
 	apiErr := &APIError{
 		Code:         m.semanticCode(statusCode),
 		HTTPStatus:   statusCode,
-		Message:      m.extractMessage(body),
-		ProviderCode: m.extractProviderCode(body),
+		Message:      m.extractMessage(pathBody, body),
+		ProviderCode: m.extractProviderCode(pathBody),
 	}
 
 	// Only statuses the DADL lists in retry_on are retried.
@@ -208,13 +226,16 @@ func (m *ErrorMapper) CheckResponse(statusCode int, body []byte) (err error, ret
 // maxErrorMessageLen is the maximum length of error messages passed to clients (M-16).
 const maxErrorMessageLen = 1024
 
-func (m *ErrorMapper) extractMessage(body []byte) string {
-	if len(body) == 0 || m.config.MessagePath == "" {
+// extractMessage pulls the message via errors.message_path from pathBody,
+// the answer in the form the paths read. When the path does not match, the
+// message is the answer as the API sent it, raw.
+func (m *ErrorMapper) extractMessage(pathBody, raw []byte) string {
+	if len(raw) == 0 || m.config.MessagePath == "" {
 		return "(no message)"
 	}
-	val, ok := extractPathValue(body, m.config.MessagePath)
+	val, ok := extractPathValue(pathBody, m.config.MessagePath)
 	if !ok {
-		return truncateMessage(string(body))
+		return truncateMessage(string(raw))
 	}
 	return truncateMessage(fmt.Sprintf("%v", val))
 }

@@ -905,7 +905,7 @@ func (a *RESTAdapter) execute(ctx context.Context, toolName string, params map[s
 	errConfig := a.effectiveErrorConfig(&tool)
 	var mapper *dadl.ErrorMapper
 	if errConfig != nil {
-		mapper = dadl.NewErrorMapper(*errConfig)
+		mapper = a.toolErrorMapper(&tool, errConfig)
 	}
 	classify := func(status int, b []byte) (retryable bool, apiErr error) {
 		if notReady := tool.NotReadyError(status); notReady != nil {
@@ -1027,12 +1027,12 @@ func (a *RESTAdapter) execute(ctx context.Context, toolName string, params map[s
 
 // finishResult runs a successful response body through the response
 // pipeline and returns the tool result: transform, then redact (DADL spec
-// §9.3 pipeline order: result_path → transform → redact). Redaction is
-// fail-closed: with a redact list declared, neither a transform error
-// (paths are relative to the transformed result — positions would be
-// unverifiable) nor a redact error may leak the unredacted body. An
-// expression that cannot be parsed fails the call in any case (see
-// transformResponse).
+// §9.3 pipeline order: result_path → transform → redact; an XML answer is
+// converted to JSON before all of them). Redaction is fail-closed: with a
+// redact list declared, neither a conversion or transform error (paths are
+// relative to the transformed result — positions would be unverifiable)
+// nor a redact error may leak the unredacted body. An expression that
+// cannot be parsed fails the call in any case (see transformResponse).
 func (a *RESTAdapter) finishResult(ctx context.Context, toolName string, tool *dadl.ToolDef, status int, body []byte) *ToolResult {
 	body, err := a.transformResponse(tool, body)
 	var exprErr *dadl.ExpressionError
@@ -1047,7 +1047,11 @@ func (a *RESTAdapter) finishResult(ctx context.Context, toolName string, tool *d
 				IsError: true,
 			}
 		}
-		body, err = dadl.RedactResult(body, redactPaths)
+		redact := dadl.RedactResult
+		if _, isXML := a.xmlOptions(tool); isXML {
+			redact = dadl.RedactXMLResult
+		}
+		body, err = redact(body, redactPaths)
 		if err != nil {
 			return &ToolResult{
 				Content: []any{textContent(fmt.Sprintf("Error: response redaction failed: %s", err))},
@@ -2112,6 +2116,24 @@ func (a *RESTAdapter) effectiveResponseConfig(tool *dadl.ToolDef) *dadl.Response
 	return a.spec.Backend.Defaults.Response
 }
 
+// xmlOptions returns the XML settings of the tool's answers and whether
+// they are XML (response.format: xml, see dadl.EffectiveXMLOptions).
+func (a *RESTAdapter) xmlOptions(tool *dadl.ToolDef) (dadl.XMLOptions, bool) {
+	return dadl.EffectiveXMLOptions(tool.Response, a.spec.Backend.Defaults.Response)
+}
+
+// toolErrorMapper returns the mapper for the error answers of tool under
+// its effective error config cfg. It reads them as XML where the DADL says
+// so (see dadl.ErrorXMLOptions), so that message_path and code_path apply
+// to an XML error answer.
+func (a *RESTAdapter) toolErrorMapper(tool *dadl.ToolDef, cfg *dadl.ErrorConfig) *dadl.ErrorMapper {
+	mapper := dadl.NewErrorMapper(*cfg)
+	if opts, ok := dadl.ErrorXMLOptions(cfg, tool.Response, a.spec.Backend.Defaults.Response); ok {
+		mapper.ReadXML(opts)
+	}
+	return mapper
+}
+
 // effectiveRedactPaths merges redact lists additively across defaults and
 // tool level (DADL spec §9.3): unlike the rest of the response config — where
 // a tool-level block replaces the defaults wholesale — a tool can extend the
@@ -2480,9 +2502,11 @@ func marshallResults(results []json.RawMessage) []byte {
 	return data
 }
 
-// transformResponse runs the tool's response pipeline over body: result_path,
+// transformResponse runs the tool's response pipeline over body: the
+// conversion of an XML answer to JSON (response.format: xml), result_path,
 // then transform. It returns the shaped body, or the body as far as the
-// pipeline got together with the error that stopped it.
+// pipeline got together with the error that stopped it; an XML answer that
+// cannot be converted is returned as the API sent it.
 //
 // Two kinds of failure are told apart. An expression that cannot be parsed
 // or compiled is a *dadl.ExpressionError: a defect of the DADL that fails on
@@ -2505,6 +2529,16 @@ func (a *RESTAdapter) transformResponse(tool *dadl.ToolDef, body []byte) ([]byte
 	}
 	if respConfig == nil || len(bytes.TrimSpace(body)) == 0 {
 		return body, nil
+	}
+
+	// An API that answers in XML: convert first, so that the rest of the
+	// pipeline, and redact after it, read JSON.
+	if opts, isXML := a.xmlOptions(tool); isXML {
+		converted, err := dadl.XMLToJSON(body, opts)
+		if err != nil {
+			return body, fmt.Errorf("convert XML answer: %w", err)
+		}
+		body = converted
 	}
 
 	// Extract via result_path

@@ -43,6 +43,8 @@ var implementedFeatures = map[string]bool{
 	FeatureResumableUpload: true,
 	// ToolMesh extension: greedy path labels ({name+})
 	FeatureGreedyPath: true,
+	// ToolMesh extension: XML answers converted to JSON (response.format)
+	FeatureXMLResponse: true,
 }
 
 // checkRequires enforces the file's requires block (DADL spec §15.3,

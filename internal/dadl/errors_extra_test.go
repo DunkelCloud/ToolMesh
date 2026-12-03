@@ -43,7 +43,8 @@ func TestTruncateMessage(t *testing.T) {
 
 func TestExtractMessage_InvalidJSON(t *testing.T) {
 	m := NewErrorMapper(ErrorConfig{Format: testJSONFormat, MessagePath: testJSONPathMessage})
-	msg := m.extractMessage([]byte("not json"))
+	body := []byte("not json")
+	msg := m.extractMessage(body, body)
 	if msg != "not json" {
 		t.Errorf("fallback msg = %q", msg)
 	}
@@ -51,7 +52,8 @@ func TestExtractMessage_InvalidJSON(t *testing.T) {
 
 func TestExtractMessage_InvalidJSONPath(t *testing.T) {
 	m := NewErrorMapper(ErrorConfig{Format: testJSONFormat, MessagePath: "not a jsonpath"})
-	msg := m.extractMessage([]byte(`{"x":1}`))
+	body := []byte(`{"x":1}`)
+	msg := m.extractMessage(body, body)
 	// With invalid path, extractMessage returns a truncated version of the body.
 	if msg == "" {
 		t.Error("expected non-empty fallback")

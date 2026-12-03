@@ -906,7 +906,7 @@ func (a *RESTAdapter) execute(ctx context.Context, toolName string, params map[s
 	errConfig := a.effectiveErrorConfig(&tool)
 	var mapper *dadl.ErrorMapper
 	if errConfig != nil {
-		mapper = dadl.NewErrorMapper(*errConfig)
+		mapper = a.toolErrorMapper(&tool, errConfig)
 	}
 	classify := func(status int, b []byte) (retryable bool, apiErr error) {
 		if notReady := tool.NotReadyError(status); notReady != nil {
@@ -1024,12 +1024,12 @@ func (a *RESTAdapter) execute(ctx context.Context, toolName string, params map[s
 
 // finishResult runs a successful response body through the response
 // pipeline and returns the tool result: transform, then redact (DADL spec
-// §9.3 pipeline order: result_path → transform → redact). Redaction is
-// fail-closed: with a redact list declared, neither a transform error
-// (paths are relative to the transformed result — positions would be
-// unverifiable) nor a redact error may leak the unredacted body. An
-// expression that cannot be parsed fails the call in any case (see
-// transformResponse).
+// §9.3 pipeline order: result_path → transform → redact; an XML answer is
+// converted to JSON before all of them). Redaction is fail-closed: with a
+// redact list declared, neither a conversion or transform error (paths are
+// relative to the transformed result — positions would be unverifiable)
+// nor a redact error may leak the unredacted body. An expression that
+// cannot be parsed fails the call in any case (see transformResponse).
 func (a *RESTAdapter) finishResult(ctx context.Context, toolName string, tool *dadl.ToolDef, status int, body []byte) *ToolResult {
 	body, err := a.transformResponse(tool, body)
 	var exprErr *dadl.ExpressionError
@@ -1044,7 +1044,11 @@ func (a *RESTAdapter) finishResult(ctx context.Context, toolName string, tool *d
 				IsError: true,
 			}
 		}
-		body, err = dadl.RedactResult(body, redactPaths)
+		redact := dadl.RedactResult
+		if _, isXML := a.xmlOptions(tool); isXML {
+			redact = dadl.RedactXMLResult
+		}
+		body, err = redact(body, redactPaths)
 		if err != nil {
 			return &ToolResult{
 				Content: []any{textContent(fmt.Sprintf("Error: response redaction failed: %s", err))},
@@ -1224,7 +1228,7 @@ func (a *RESTAdapter) doRequest(ctx context.Context, tool *dadl.ToolDef, params 
 	}
 	// An API may quote a credential of the request in its answer (S3 quotes
 	// the session token in some error answers); it never reaches the caller.
-	body = a.auth.RedactEchoedCredentials(resp, body)
+	body = a.redactEchoed(tool, resp, body)
 
 	return resp, body, nil
 }
@@ -2153,6 +2157,81 @@ func (a *RESTAdapter) effectiveResponseConfig(tool *dadl.ToolDef) *dadl.Response
 	return a.spec.Backend.Defaults.Response
 }
 
+// xmlOptions returns the XML settings of the tool's answers and whether
+// they are XML (response.format: xml, see dadl.EffectiveXMLOptions).
+func (a *RESTAdapter) xmlOptions(tool *dadl.ToolDef) (dadl.XMLOptions, bool) {
+	return dadl.EffectiveXMLOptions(tool.Response, a.spec.Backend.Defaults.Response)
+}
+
+// redactEchoed replaces, in an answer to a request of tool, the credentials
+// of the request that the answer quotes (see
+// dadl.RestAuth.RedactEchoedCredentials). When the tool's answers or error
+// answers are read as XML, the converted answer is searched too (see
+// dadl.RestAuth.RedactEchoedCredentialsXML), since the conversion decodes
+// forms of a credential the search of the answer as sent cannot see. An
+// answer the search replaces by its converted form gets the tool's
+// response.redact at once (see redactConverted).
+func (a *RESTAdapter) redactEchoed(tool *dadl.ToolDef, resp *http.Response, body []byte) []byte {
+	body, _ = a.redactEchoedXML(tool, resp, body)
+	return body
+}
+
+// redactEchoedXML is redactEchoed that also returns the error of the
+// conversion when an answer read as XML was searched for a credential and
+// could not be converted (see readStreamErrorBody).
+func (a *RESTAdapter) redactEchoedXML(tool *dadl.ToolDef, resp *http.Response, body []byte) ([]byte, error) {
+	opts, isXML := a.xmlOptions(tool)
+	if !isXML {
+		if cfg := a.effectiveErrorConfig(tool); cfg != nil {
+			opts, isXML = dadl.ErrorXMLOptions(cfg, tool.Response, a.spec.Backend.Defaults.Response)
+		}
+	}
+	if !isXML {
+		return a.auth.RedactEchoedCredentials(resp, body), nil
+	}
+	body, replaced, err := a.auth.RedactEchoedCredentialsXML(resp, body, opts)
+	if replaced {
+		body = a.redactConverted(tool, body)
+	}
+	return body, err
+}
+
+// redactConverted applies the response.redact of tool to body, an error
+// answer that dadl.RestAuth.RedactEchoedCredentialsXML replaced by its
+// converted form. The error text of the call or the errors paths may quote
+// such an answer, and what the tool redacts in its results must not show
+// there either. The paths apply by the rules of an XML tool, as finishResult
+// applies them (dadl.RedactXMLResult), so that they match however often an
+// element occurs. On a tool with result_path or transform the paths name
+// positions in the shaped result, not in the answer; such an answer, and
+// one the paths cannot be applied to, is replaced by the placeholder whole.
+func (a *RESTAdapter) redactConverted(tool *dadl.ToolDef, body []byte) []byte {
+	paths := a.effectiveRedactPaths(tool)
+	if len(paths) == 0 {
+		return body
+	}
+	if rc := a.effectiveResponseConfig(tool); rc != nil && (rc.ResultPath != "" || rc.Transform != "") {
+		return []byte(dadl.RedactedPlaceholder)
+	}
+	redacted, err := dadl.RedactXMLResult(body, paths)
+	if err != nil {
+		return []byte(dadl.RedactedPlaceholder)
+	}
+	return redacted
+}
+
+// toolErrorMapper returns the mapper for the error answers of tool under
+// its effective error config cfg. It reads them as XML where the DADL says
+// so (see dadl.ErrorXMLOptions), so that message_path and code_path apply
+// to an XML error answer.
+func (a *RESTAdapter) toolErrorMapper(tool *dadl.ToolDef, cfg *dadl.ErrorConfig) *dadl.ErrorMapper {
+	mapper := dadl.NewErrorMapper(*cfg)
+	if opts, ok := dadl.ErrorXMLOptions(cfg, tool.Response, a.spec.Backend.Defaults.Response); ok {
+		mapper.ReadXML(opts)
+	}
+	return mapper
+}
+
 // effectiveRedactPaths merges redact lists additively across defaults and
 // tool level (DADL spec §9.3): unlike the rest of the response config — where
 // a tool-level block replaces the defaults wholesale — a tool can extend the
@@ -2326,9 +2405,10 @@ func (a *RESTAdapter) executeStreamingBinary(ctx context.Context, tool *dadl.Too
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// Redact before statusErrorResult cuts the body, so a quoted
 		// credential that crosses the cut is replaced whole and not
-		// returned in part.
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, errorBodyRedactLimit))
-		body = a.auth.RedactEchoedCredentials(resp, body)
+		// returned in part. readStreamErrorBody searches the answer the
+		// way doRequest does for a buffered call, the converted form of
+		// an XML error answer included.
+		body := a.readStreamErrorBody(tool, resp, errorBodyRedactLimit)
 		return a.statusErrorResult(tool, resp.StatusCode, body), nil
 	}
 
@@ -2400,6 +2480,27 @@ func (a *RESTAdapter) doRequestRaw(ctx context.Context, tool *dadl.ToolDef, para
 		return nil, fmt.Errorf("http request: %w", redactTransportError(err))
 	}
 	return resp, nil
+}
+
+// readStreamErrorBody reads at most limit bytes of resp, the error answer
+// to a streamed call of tool, and replaces the credentials of the request
+// it quotes, as doRequest does for a buffered call (see redactEchoed). When
+// the tool's error answers are read as XML, an answer longer than limit, or
+// one whose read breaks off, is not read whole and cannot be converted, so
+// a credential it quotes in a form only the conversion decodes cannot be
+// found in it; when one is searched for, streamErrorBodyCut takes the place
+// of such an answer.
+func (a *RESTAdapter) readStreamErrorBody(tool *dadl.ToolDef, resp *http.Response, limit int64) []byte {
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	cut := readErr != nil || int64(len(body)) > limit
+	if int64(len(body)) > limit {
+		body = body[:limit]
+	}
+	body, err := a.redactEchoedXML(tool, resp, body)
+	if cut && err != nil {
+		return []byte(streamErrorBodyCut)
+	}
+	return body
 }
 
 // The error text of a failed call quotes at most errorBodyLimit bytes of the
@@ -2480,6 +2581,13 @@ func (a *RESTAdapter) errorBodyText(tool *dadl.ToolDef, body []byte) string {
 	}
 	return string(body[:cut]) + "... (truncated)"
 }
+
+// streamErrorBodyCut stands for an error answer of a streamed call that was
+// not read whole, because it is longer than ToolMesh reads of it or its
+// read broke off, and that could not be converted when it was searched for
+// a credential (see readStreamErrorBody). That holds for any such answer of
+// a tool whose error answers are read as XML, whatever its format.
+const streamErrorBodyCut = "(body not shown: the error answer was not read whole, so it could not be searched for the credentials it may quote)"
 
 // byteCounter wraps an io.Reader and counts bytes read through it.
 type byteCounter struct {
@@ -2596,9 +2704,11 @@ func marshallResults(results []json.RawMessage) []byte {
 	return data
 }
 
-// transformResponse runs the tool's response pipeline over body: result_path,
+// transformResponse runs the tool's response pipeline over body: the
+// conversion of an XML answer to JSON (response.format: xml), result_path,
 // then transform. It returns the shaped body, or the body as far as the
-// pipeline got together with the error that stopped it.
+// pipeline got together with the error that stopped it; an XML answer that
+// cannot be converted is returned as the API sent it.
 //
 // Two kinds of failure are told apart. An expression that cannot be parsed
 // or compiled is a *dadl.ExpressionError: a defect of the DADL that fails on
@@ -2623,9 +2733,23 @@ func (a *RESTAdapter) transformResponse(tool *dadl.ToolDef, body []byte) ([]byte
 		return body, nil
 	}
 
+	// An API that answers in XML: convert first, so that the rest of the
+	// pipeline, and redact after it, read JSON. result_path then reaches
+	// the same elements however often one occurs (see
+	// dadl.ExtractXMLResult).
+	extract := dadl.ExtractResult
+	if opts, isXML := a.xmlOptions(tool); isXML {
+		converted, err := dadl.XMLToJSON(body, opts)
+		if err != nil {
+			return body, fmt.Errorf("convert XML answer: %w", err)
+		}
+		body = converted
+		extract = dadl.ExtractXMLResult
+	}
+
 	// Extract via result_path
 	if respConfig.ResultPath != "" {
-		extracted, err := dadl.ExtractResult(body, respConfig.ResultPath)
+		extracted, err := extract(body, respConfig.ResultPath)
 		if err != nil {
 			return body, fmt.Errorf("extract result_path: %w", err)
 		}

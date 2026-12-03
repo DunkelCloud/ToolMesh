@@ -45,6 +45,8 @@ var implementedFeatures = map[string]bool{
 	FeatureGreedyPath: true,
 	// ToolMesh extension: array query params as one pair per element
 	FeatureArrayQuery: true,
+	// ToolMesh extension: XML answers converted to JSON (response.format)
+	FeatureXMLResponse: true,
 }
 
 // FeatureArrayQuery is the requires.features identifier for the form an

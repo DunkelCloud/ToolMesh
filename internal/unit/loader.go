@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
@@ -138,8 +139,23 @@ func LoadUnit(ctx context.Context, dir, dadlDir string, creds credentials.Creden
 	if err := backend.CheckUserCredentialsYAML(data); err != nil {
 		return nil, fmt.Errorf("%s: %w", cfgPath, err)
 	}
+	// Two backends with one name would replace each other below without a
+	// trace, and a restriction written in the earlier one would read as in
+	// force while it is not; refused before any of them is connected, as
+	// in backends.yaml.
+	if err := backend.CheckBackendNames(data); err != nil {
+		return nil, fmt.Errorf("%s: %w", cfgPath, err)
+	}
 	if cfg.Unit == "" {
 		return nil, fmt.Errorf("%s: unit name is required", cfgPath)
+	}
+	// The unit name is the prefix of the unit's tool names, and the
+	// collision checks against the other backends compare it as written:
+	// "items " would be registered beside a backend "items". Refused, as a
+	// backend name with white space around it is.
+	if strings.TrimSpace(cfg.Unit) != cfg.Unit {
+		return nil, fmt.Errorf("%s: line %d: unit %w: %q; remove them (tool names should not contain them)",
+			cfgPath, unitNameLine(data), backend.ErrBackendNameSpaces, cfg.Unit)
 	}
 	if cfg.Implementation == "" {
 		return nil, fmt.Errorf("%s: implementation path is required", cfgPath)
@@ -190,6 +206,18 @@ func LoadUnit(ctx context.Context, dir, dadlDir string, creds credentials.Creden
 		return nil, err
 	}
 	return &LoadResult{Backend: b, Adapter: adapter}, nil
+}
+
+// unitNameLine returns the line of the unit name in the unit.yaml data, for
+// messages, or 0 when the data cannot be read.
+func unitNameLine(data []byte) int {
+	var doc struct {
+		Unit yaml.Node `yaml:"unit"`
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return 0
+	}
+	return doc.Unit.Line
 }
 
 // loadRESTSubBackend parses the DADL file referenced by the unit entry

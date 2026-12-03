@@ -121,7 +121,7 @@ func loadUserBackend(t *testing.T) (*userCredentialSetup, *userBackendRegistry, 
 		t.Fatalf("newUserCredentialSetup = %v, %v", users, err)
 	}
 	named := make(map[string]backend.ToolBackend)
-	loadRESTBackendsInto(named, backendsPath, dir, nil, credentials.NewEmbeddedStore(), nil, nil, quietLogger(), nil, nil, nil, users)
+	loadRESTBackendsInto(named, readBackendsFile(t, backendsPath), dir, nil, credentials.NewEmbeddedStore(), nil, nil, quietLogger(), nil, nil, nil, users)
 	reg := &userBackendRegistry{}
 	reg.set(named)
 	if _, ok := reg.get(pageBackend); !ok {
@@ -153,7 +153,7 @@ func TestLoadRESTBackends_UserCredentialRefusalIsReported(t *testing.T) {
 	}
 	buf := &capturedWriter{}
 	named := make(map[string]backend.ToolBackend)
-	_, refused := loadRESTBackendsInto(named, backendsPath, dir, nil, credentials.NewEmbeddedStore(), nil, nil, slog.New(slog.NewTextHandler(buf, nil)), nil, nil, nil, nil)
+	_, refused := loadRESTBackendsInto(named, readBackendsFile(t, backendsPath), dir, nil, credentials.NewEmbeddedStore(), nil, nil, slog.New(slog.NewTextHandler(buf, nil)), nil, nil, nil, nil)
 	if len(refused) != 1 || refused[0] != pageBackend {
 		t.Errorf("refused = %v, want the backend with user_credentials", refused)
 	}

@@ -1,7 +1,8 @@
 # This file is parsed strictly: a key no backend field claims aborts startup
 # with the offending line, rather than being ignored. A silently dropped
 # "expose_tool" typo would otherwise read as an active restriction that is not
-# actually in force.
+# actually in force. Two entries with the same name abort startup as well,
+# with the lines of both: every entry needs a name of its own.
 
 backends:
   # MCP server over HTTP (Streamable HTTP or legacy SSE)

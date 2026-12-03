@@ -16,10 +16,15 @@ package composite
 
 import (
 	"context"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
+	"github.com/dop251/goja"
+	"github.com/dop251/goja/token"
 )
 
 // TestSandbox_LockdownRuntimeRuns exercises the LockdownRuntime code path
@@ -53,6 +58,7 @@ func TestSandbox_ConstructorChainBlocked(t *testing.T) {
 		`({}).constructor.constructor("return 11")()`,
 		`(function*(){}).constructor("return 9")()`,
 		`(async function(){}).constructor("return 10")()`,
+		`Object.getPrototypeOf(async function(){}).constructor("return 12")()`,
 	}
 	for _, p := range payloads {
 		code := `try { var r = ` + p + `; return "BYPASS:" + r; } catch (e) { return "blocked"; }`
@@ -64,6 +70,95 @@ func TestSandbox_ConstructorChainBlocked(t *testing.T) {
 		}
 		if got, _ := r.Value.(string); got != "blocked" {
 			t.Errorf("constructor-chain bypass not blocked for %q: got %v", p, r.Value)
+		}
+	}
+}
+
+// runSandboxed runs code in the locked-down composite runtime, without the
+// static scan, and returns the script's value.
+func runSandboxed(t *testing.T, code string) any {
+	t.Helper()
+	comp := dadl.CompositeDef{Description: "x", Code: code, Timeout: "5s"}
+	r, err := Execute(context.Background(), &comp, "test", nil, mockExecutor(nil), nil)
+	if err != nil {
+		t.Fatalf("%q: %v", code, err)
+	}
+	return r.Value
+}
+
+// globalOnlyNames returns the names of scanBlocklist that are dangerous only
+// as a global, the names the scanner lets pass as the key of a data object.
+func globalOnlyNames() []string {
+	var names []string
+	for name := range scanBlocklist {
+		if !scanPropertyBlocklist[name] {
+			names = append(names, string(name))
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+// TestSandbox_GlobalNamesUnbound is the runtime side of the narrowed member
+// check: the scanner lets data.require pass because no name that is
+// dangerous only as a global is bound in the sandbox. It checks the runtime
+// that composite code runs in, as newRuntime builds it with its own globals
+// (params, api, console), and runs the names through Execute without the
+// scan: as a variable and as a key of every value `this` can have. The
+// global object is the only object on which such a name means the global; it
+// holds none of them, and strict code never sees it as `this`.
+func TestSandbox_GlobalNamesUnbound(t *testing.T) {
+	var (
+		calls   int
+		mu      sync.Mutex
+		events  []AuditEvent
+		console []string
+	)
+	rt, err := newRuntime(context.Background(), "test", []string{"probe"}, mockExecutor(nil), nil,
+		&calls, MaxAPICalls, &mu, &events, &console)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range globalOnlyNames() {
+		if v := rt.GlobalObject().Get(name); v != nil && !goja.IsUndefined(v) {
+			t.Errorf("global %s is bound in the composite runtime: %v", name, v)
+		}
+	}
+
+	const want = "undefined,undefined,undefined,undefined"
+	for _, name := range globalOnlyNames() {
+		if keyword, _ := token.IsKeyword(name); keyword != 0 { // import: a reserved word, never a variable
+			continue
+		}
+		code := `const forms = [this, (function () { return this; })(), (() => this)()];` +
+			`return [typeof ` + name + `, ...forms.map(o => o == null ? "undefined" : typeof o[` + strconv.Quote(name) + `])].join(",");`
+		if got := runSandboxed(t, code); got != want {
+			t.Errorf("%s: typeof as a variable and on this = %v, want %s", name, got, want)
+		}
+	}
+}
+
+// TestSandbox_AliasedAndComputedForms runs the forms the scanner cannot see
+// in the composite runtime: aliases of `this` and computed keys yield
+// nothing, and a global name on a data object is the data.
+func TestSandbox_AliasedAndComputedForms(t *testing.T) {
+	const jsTypeUndefined = "undefined"
+	tests := []struct {
+		code string
+		want any
+	}{
+		{`return typeof this;`, jsTypeUndefined},
+		{`return typeof (function(){ return this; })();`, jsTypeUndefined},
+		{`return typeof (() => this)();`, jsTypeUndefined},
+		{`try { return typeof (0, this).require; } catch (e) { return e.name; }`, "TypeError"},
+		{`const g = this; try { return typeof g["req" + "uire"]; } catch (e) { return e.name; }`, "TypeError"},
+		{`return typeof ({})["req" + "uire"];`, jsTypeUndefined},
+		{`const j = JSON.parse('{"require":{"php":">=8.1"}}'); return j.require?.php + " " + j["require"].php;`, ">=8.1 >=8.1"},
+		{`const j = JSON.parse('{"constructor":"x"}'); return Object.entries(j).find(([k]) => k === "constructor")?.[1];`, "x"},
+	}
+	for _, tt := range tests {
+		if got := runSandboxed(t, tt.code); got != tt.want {
+			t.Errorf("%q = %v, want %v", tt.code, got, tt.want)
 		}
 	}
 }

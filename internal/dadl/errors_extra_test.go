@@ -17,6 +17,7 @@ package dadl
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -98,6 +99,48 @@ func TestRetryer_RetriesThenFails(t *testing.T) {
 	}
 	if calls != 3 { // initial + 2 retries
 		t.Errorf("calls = %d, want 3", calls)
+	}
+}
+
+// TestRetryer_DoCountAndWait pins the contract of Do: the first call and at
+// most max_retries more, each of them after the backoff wait, and an error
+// that names max_retries once they are used up.
+func TestRetryer_DoCountAndWait(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+	errBoom := errors.New("boom")
+	const wait = 20 * time.Millisecond
+
+	for _, maxRetries := range []int{1, 2, 3} {
+		t.Run(fmt.Sprintf("max_retries %d", maxRetries), func(t *testing.T) {
+			r := NewRetryer(RetryStrategyConfig{MaxRetries: maxRetries, InitialDelay: wait.String(), Backoff: backoffFixed}, logger)
+			var gaps []time.Duration
+			var last time.Time
+			calls := 0
+			_, err := r.Do(context.Background(), func() (*http.Response, error) { //nolint:bodyclose // fn never returns a response
+				now := time.Now()
+				if calls > 0 {
+					gaps = append(gaps, now.Sub(last))
+				}
+				last = now
+				calls++
+				return nil, errBoom
+			})
+			if calls != 1+maxRetries {
+				t.Errorf("calls = %d, want the first one and %d retries", calls, maxRetries)
+			}
+			if !errors.Is(err, errBoom) {
+				t.Errorf("error = %v, want it to wrap the last failure", err)
+			}
+			if want := fmt.Sprintf("max retries (%d) exceeded", maxRetries); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("error = %v, want it to contain %q", err, want)
+			}
+			// The lower bound leaves room for a coarse clock.
+			for i, gap := range gaps {
+				if gap < wait*3/4 {
+					t.Errorf("retry %d came %v after the call before it, want a wait of %v", i+1, gap, wait)
+				}
+			}
+		})
 	}
 }
 

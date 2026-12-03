@@ -70,6 +70,21 @@ for the full narrative and details.
   suffix off a path segment or read a backslash as `/`: `..;` would then
   walk up the path, and `42;x` name another object than the one a gate
   policy saw.
+- A path parameter value is also refused when it holds `.` or `..`
+  between two `/` (`../admin`), when it is `.` or `..` with `+` around it,
+  which a server that form-decodes its path reads as a space, when it has
+  a `/` with an empty part at either end or between two `/` (`/`, `a/`,
+  `a//b`; until now refused only for a greedy label), and when it breaks
+  one of these rules once percent-decoded (`%2e%2e`, `..%3B`,
+  `a%2F..%2Fb`, `%2F`), checked through four rounds of decoding; a value
+  that still holds escapes after the fourth is refused. ToolMesh sends `%`
+  as `%25` and `/` as `%2F`, but a proxy that forwards the decoded path to
+  a server that decodes it again would read `%2e%2e` as `..`, one that
+  decodes `%2F` would read `..%2Fadmin` as a step up the path, and one that
+  also merges slashes would read `/projects/%2F` as the collection
+  `/projects/`. An object whose name holds such text, such as an S3 key
+  `report%3Bfinal.pdf` or `a%0Ab`, can no longer be addressed through
+  ToolMesh.
 - A DADL tool path with a `{placeholder}` after `?` or `#`, such as
   `/search?q={q}`, is refused when the DADL is parsed and when the backend
   is loaded; `lint-dadl` reports it. A path parameter is escaped as a path
@@ -160,9 +175,37 @@ for the full narrative and details.
   `url` (`?api_key=...`) reached the log that way whenever the backend
   could not be reached. The lines now name scheme, host and path. The
   error a caller gets and the audit entry were already free of it.
+- The error of a REST call that failed on a status outside `2xx`, on a
+  tool without an `errors` block, quoted the API's whole answer and passed
+  `response.redact` by: a field that the DADL redacts in results reached
+  the caller there as the API sent it. The quote is now redacted with the
+  tool's paths, or left out when they cannot be applied to it (an answer
+  that is not JSON or larger than 64 KiB, or a tool with `result_path` or
+  `transform`, whose result the paths refer to). It is also cut at 4 KiB;
+  a binary tool could put up to 100 MB of an answer into the error
+  text. See
+  [Requests to REST backends](docs/configuration.md#requests-to-rest-backends).
 
 ### Added
 
+- Tool annotations. `tools/list` gives the tools the MCP behavior hints
+  (`readOnlyHint`, `destructiveHint`, `openWorldHint`) by which a client
+  decides whether to ask its user before a call. `discover_tools` and
+  `tell_me_my_rights` are read-only; `execute_code`, `request_grant`,
+  `upload_file` and `create_upload_url` are not. A tool under
+  `expose_tools` gets the hints of its DADL `access` class: `read` is
+  read-only; `write` is not, and keeps the protocol's default,
+  destructive, since DADLs classify updates and deletions as `write` as
+  well; `admin` and `dangerous` are destructive; other classes and tools
+  without one get none. A client that asks before every tool not marked
+  read-only, as ChatGPT does, no longer asks before the read-only ones,
+  also not before one that sends its input outside, such as a web search;
+  leave such a tool out of `expose_tools` where the user should be asked.
+  The hints an MCP
+  server backend declares for its own tools are passed on only for an
+  entry with `trust_annotations: true` in `backends.yaml`, since a tool
+  marked read-only can run without the user being asked. See
+  [Tool annotations](docs/configuration.md#tool-annotations).
 - `users.yaml` and `apikeys.yaml` are applied without a restart. ToolMesh
   reads both every 5 seconds and puts a change in force once two reads agree
   on it: a removed or disabled user, or a removed key, stops working with
@@ -396,6 +439,34 @@ for the full narrative and details.
 
 ### Changed
 
+- Two entries in `backends.yaml` with the same `name`, whatever their
+  transports, stop ToolMesh at startup with an error that names the lines
+  of both, such as `entries share a name: "wiki" in lines 12 and 48`. A
+  reload with such a file keeps the previous backends and logs `hot-reload
+  failed, keeping current backends`. Until now, of two REST entries or two
+  MCP entries, the later one replaced the earlier one without a word in the
+  log: a restriction written in the earlier entry, such as `include_tools`,
+  `allowed_hosts` or `credentials`, read as in force while it was not, and
+  the backend's health check could be polled twice. Of a REST and an MCP
+  entry, calls reached only the REST backend. Names are compared as
+  written, so `github` and `GitHub` are still two backends. A quoted name
+  with white space around it, such as `"wiki "`, is refused as well, with
+  its line: the credential namespaces ignore that white space, so `wiki`
+  and `"wiki "` were two backends that both owned the credentials of
+  `wiki`, each with only its own restrictions. The same holds for the
+  `backends` list of a `unit.yaml`: a unit with two backends of one name,
+  or with a name with white space around it, is not loaded, and the log
+  line `failed to load unit` names the lines; so is a unit whose `unit`
+  name has white space around it, which was registered beside a backend
+  of that name without it. A backend of a unit may still have the name of
+  a `backends.yaml` entry or of a backend of another unit: as before, it
+  then shares that entry's credentials, each with the restrictions of its
+  own entry, as the documentation now states. **Upgrading:** a
+  `backends.yaml` with such entries no longer starts, and such a unit no
+  longer loads. Remove or rename all but one of them before you upgrade;
+  of two REST or two MCP entries, the one further down the file is the one
+  that was in force. See
+  [Backend Configuration](docs/configuration.md#backend-configuration).
 - With `TOOLMESH_CORS_ORIGINS` set, a request to `/mcp` whose `Origin`
   header names a page outside the list is answered `403`. Until now such a
   request only got no CORS headers. Clients that are no browser send no
@@ -410,6 +481,56 @@ for the full narrative and details.
 
 ### Fixed
 
+- A path parameter value with `!`, `'`, `(`, `)`, `*` or `,` is sent as it
+  is, as RFC 3986 allows in a path segment, instead of percent-encoded,
+  where its placeholder fills a whole segment of the tool path
+  (`/interface/ethernet/{id}`). An API that matches the path before it
+  decodes it could not find such an ID: the RouterOS REST API answered
+  `400` to `/interface/ethernet/%2A3D` for the ID `*3D`, so a record it
+  knows only by such an ID could not be read, changed or deleted. Where
+  the placeholder shares its segment with other text (`{id}.json`,
+  `Orders(Id='{id}')`), these characters stay encoded, so a value cannot
+  close a quote of the tool path and add a key of its own; a backend with
+  `auth.type: sigv4` sends them encoded, as its signature covers them.
+  `/`, `?`, `#`, `%`, `;`, white space, control characters and bytes
+  outside ASCII are encoded as before, and an API that decodes the path
+  sees the same value as before for every value that is not refused (see
+  Security). No DADL in the registry relies on the old encoding. See
+  [Requests to REST backends](docs/configuration.md#requests-to-rest-backends).
+- A tool under `expose_tools` whose name is the name of one of ToolMesh's
+  own tools, such as `execute_code` or `upload_file`, is listed under its
+  full name, `<backend>_<tool>`, and the log warns once. Until now
+  `tools/list` carried the name twice, and a call of the name reached the
+  promoted tool instead of the built-in one. A promoted tool whose full
+  name is itself the name of a built-in tool, such as the tool `code` of a
+  backend or unit named `execute`, is no longer listed, and the log warns
+  once: until now `tools/list` listed it as `code`, or as a second
+  `execute_code`, while a call of it reached the built-in tool. See
+  [Tool annotations](docs/configuration.md#tool-annotations).
+- A Code Mode script can read keys of data that are named like a global of
+  Node.js or a browser. The static analysis of `execute_code` and of DADL
+  composites refused these names as a property of any object, so
+  `pkg.require?.php` on a parsed `composer.json`, `device.os` or
+  `links.self.href` ended in `forbidden property access`. Such a name is now
+  refused as a variable (`require("fs")`) and as a member of `this`,
+  `globalThis`, `window`, `self` or `global`, and allowed on other objects:
+  the sandbox binds none of these globals. `constructor`, `__proto__`,
+  `getOwnPropertyDescriptor`, `getOwnPropertyDescriptors` and `Reflect` stay
+  refused on every object, now also as a template key (``obj[`constructor`]``).
+  The static analysis now also reads the heads of `for` loops, default values
+  of parameters and destructuring patterns, which it skipped until now:
+  `const {constructor: c} = obj`, `const {require: r} = this` and
+  `function f(a = fetch)` are refused like `obj.constructor`, `this.require`
+  and `fetch`. See [Code Mode](docs/architecture.md#1-code-mode).
+- `execute_code` refuses a script that closes the function it runs in and
+  goes on outside it (`return 1; })(); ...`). Such a script ran the rest at
+  script level outside strict mode, where a plain function call gets the
+  global object as `this`. That object binds none of the blocked globals, so
+  the script gained no access by it. A script the static analysis cannot
+  parse is now refused by the analysis, with the line of the script, before
+  anything runs; until now the runtime refused it with its own syntax error.
+  `lint-dadl` refuses a DADL composite that closes its function the same
+  way, and names the line of the composite in a parse error.
 - A query parameter of type `array` goes out as one pair per element under
   its declared name, in the order given: `ids: [7, 9]` as `ids=7&ids=9`,
   `"tags[]": ["a", "b"]` as `tags[]=a&tags[]=b`. With `auth.type: sigv4`
@@ -436,6 +557,7 @@ for the full narrative and details.
   A DADL can list `array_query` in `requires.features` so that an older
   ToolMesh refuses it instead of sending the old form. See
   [Array query parameters](docs/configuration.md#array-query-parameters).
+
 - A policy's refusal in a preflight is no longer logged as the warning
   `policy rejected request`, only at debug level as `policy rejected
   preflight`. Until now one overview of `tell_me_my_rights` wrote a warning
@@ -516,9 +638,20 @@ for the full narrative and details.
 - The first retry of a REST call waits `errors.retry_strategy.initial_delay`
   like every later one, and `max_retries` is the number of retries. Until
   now the first retry went out at once, and one request more than declared
-  was sent.
+  was sent. A call that keeps failing now sends the API one request fewer;
+  the waits add up to the same time as before.
 - A REST call that ends on a terminal error after a retry reports the
   message of that response, not of the first one.
+- A REST tool without an `errors` block passed a `3xx` that ToolMesh did
+  not follow, such as `304 Not Modified` or a redirect without a `Location`
+  header, on as its result, with the body of that response. Such a call now
+  fails with the error code `unexpected_status`, as it already did on a tool
+  with an `errors` block and as DADL spec v0.2 section 8 requires. A
+  streamed binary response with such a status is no longer stored as the
+  file, and the error of a streamed binary call that fails now carries its
+  error code too. A later page of an `auto` pagination with such a status
+  ends the pagination, as a `4xx` there does, instead of adding its body
+  to the result. See [Requests to REST backends](docs/configuration.md#requests-to-rest-backends).
 - Embedded authorization: closing the engine while a check was in flight,
   or right after one, could panic inside OpenFGA (`sync: WaitGroup is reused
   before previous Wait has returned`). ToolMesh closes the engine when it
@@ -562,6 +695,16 @@ for the full narrative and details.
   returned, so no call is cut off, and a shutdown ends the sessions in use.
   A reload that fails keeps the running sessions. See
   [Backend Configuration](docs/configuration.md#backend-configuration).
+- A reload of `config/backends.yaml` reads the file once. Until now it read
+  the file again for the REST and SSH backends and for the division of the
+  credential names, after connecting the MCP backends, which can take
+  seconds. A change saved in that time went into the same reload: when it
+  did not load, such as an entry copied and not yet renamed, the reload was
+  logged as successful but left out every REST and SSH backend, and the
+  credentials of a `backends.yaml` entry could go to a unit backend whose
+  name is a prefix of the entry's name. The next reload refused the change
+  and kept that state. A change saved during a reload is now loaded by the
+  next one.
 - An MCP backend that returns its tool list in pages lost every tool after
   the first page, without a line in the log. ToolMesh now follows the cursor
   to the end of the list, for at most 100 pages; a backend that returns a

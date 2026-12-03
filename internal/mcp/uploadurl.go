@@ -197,5 +197,8 @@ func createUploadURLToolDefinition() ToolDefinition {
 				},
 			},
 		},
+		// Creates an upload URL of ToolMesh's own file broker, whose file
+		// takes quota; it overwrites nothing and fetches nothing.
+		Annotations: &backend.ToolAnnotations{ReadOnlyHint: new(false), DestructiveHint: new(false), OpenWorldHint: new(false)},
 	}
 }

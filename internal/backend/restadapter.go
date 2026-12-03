@@ -32,7 +32,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-	"unicode"
+	"unicode/utf8"
 
 	"github.com/DunkelCloud/ToolMesh/internal/blob"
 	"github.com/DunkelCloud/ToolMesh/internal/composite"
@@ -983,18 +983,14 @@ func (a *RESTAdapter) execute(ctx context.Context, toolName string, params map[s
 			return a.apiErrorResult(apiErr), nil
 		}
 	}
-	if mapper == nil && resp.StatusCode >= 400 {
+	if mapper == nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
 		// No errors config: no retry semantics, but the §8.2 semantic code
-		// still applies so error-handling code can branch uniformly.
-		code := dadl.DefaultSemanticCode(resp.StatusCode)
-		return &ToolResult{
-			Content: []any{textContent(fmt.Sprintf("[%s] HTTP %d: %s", code, resp.StatusCode, string(body)))},
-			IsError: true,
-			Metadata: map[string]any{
-				metadataKeyErrorCode:  code,
-				metadataKeyStatusCode: resp.StatusCode,
-			},
-		}, nil
+		// still applies so error-handling code can branch uniformly. Every
+		// status outside 2xx is an error (spec §8), a 3xx included: the
+		// client follows redirects, so a 3xx that arrives here is one it
+		// did not follow (304, 300, no Location, a body it cannot send
+		// again), and its body is not the API's answer.
+		return a.statusErrorResult(&tool, resp.StatusCode, body), nil
 	}
 
 	// Check for binary/file_url response — skip pagination/transform, route
@@ -1549,7 +1545,7 @@ func joinURL(baseURL, toolPath string) (string, error) {
 // checkPathStaysRelative refuses a tool path that is an absolute URL only
 // after its parameters were filled in. joinURL sends an absolute path to
 // the host it names, which is meant for a DADL that writes that host
-// itself. url.PathEscape leaves ":" as it is, so a template such as
+// itself. escapePathSegment leaves ":" as it is, so a template such as
 // "{a}//{b}/x" turns into "https://other.example/x" with the values
 // "https:" and "other.example": a URL on a host of the caller's choosing.
 // The credential binding would keep the backend's credentials from going
@@ -1611,71 +1607,41 @@ func (a *RESTAdapter) buildPath(tool *dadl.ToolDef, params map[string]any) (stri
 		if str == "" {
 			return "", fmt.Errorf("path parameter %q cannot be empty", name)
 		}
-		// url.PathEscape keeps "." and "..", and URL resolution would then
+		// The escaping keeps "." and "..", and URL resolution would then
 		// turn them into dot segments that walk up the path, e.g.
-		// /projects/{id}/issues with id ".." reaching /issues. The value is
-		// refused whatever its position, also where it could not form a
-		// segment of its own ({id}.json); such values are not legitimate
-		// IDs. An encoded slash in a value (a%2F..%2Fb) stays one segment
-		// here; see the DADL docs on proxies that decode %2F.
-		// The same holds for a dot segment with white space around it,
-		// which a server or proxy may trim.
-		if trimmed := strings.TrimSpace(str); trimmed == "." || trimmed == ".." {
-			return "", fmt.Errorf("path parameter %q cannot be %q", name, str)
+		// /projects/{id}/issues with id ".." reaching /issues. Such values
+		// are refused whatever their position, also where they could not
+		// form a segment of their own ({id}.json), and so are values that a
+		// server or proxy could read as one, or as an empty segment: see
+		// checkPathParamValue. A single trailing "/" (an S3 folder marker
+		// such as "reports/") is taken only for a greedy label that ends
+		// the tool path and is the parameter's only placeholder.
+		greedy := "{" + name + "+}"
+		plain := "{" + name + "}"
+		template, _, _ := strings.Cut(tool.Path, "?")
+		trailingSlash := strings.HasSuffix(template, greedy) && !strings.Contains(tool.Path, plain)
+		if err := checkPathParamValue(name, str, trailingSlash); err != nil {
+			return "", err
 		}
-		// No ID holds a control character, and a layer that cuts a value at
-		// a NUL or drops such characters would see another value, ".."
-		// among them.
-		if strings.IndexFunc(str, unicode.IsControl) >= 0 {
-			return "", fmt.Errorf("path parameter %q cannot contain control characters", name)
-		}
-		// A server can read more into a segment than the URL says. Many
-		// (Tomcat, Jetty and what is built on them) cut a ";..." suffix off
-		// every segment before they route, and some read "\" as "/".
-		// url.PathEscape sends the two as %3B and %5C; a server, or a proxy
-		// in front of it, that decodes them first would read "..;" and
-		// "..\" as the dot segments refused above, and "42;x" as another ID
-		// than the one a policy has seen. Both characters are refused
-		// wherever they stand in the value.
-		if i := strings.IndexAny(str, `;\`); i >= 0 {
-			return "", fmt.Errorf("path parameter %q cannot contain %q", name, str[i:i+1])
-		}
-		if greedy := "{" + name + "+}"; strings.Contains(path, greedy) {
-			template, _, _ := strings.Cut(tool.Path, "?")
-			escaped, err := escapeGreedyPathValue(name, str, strings.HasSuffix(template, greedy))
-			if err != nil {
-				return "", err
-			}
-			path = strings.ReplaceAll(path, greedy, escaped)
-		}
-		path = strings.ReplaceAll(path, "{"+name+"}", url.PathEscape(str))
+		path = fillPathPlaceholder(path, greedy, func(whole bool) string { return escapeGreedyPathValue(str, whole) })
+		path = fillPathPlaceholder(path, plain, func(whole bool) string { return escapePathSegment(str, whole) })
 	}
 	return path, nil
 }
 
 // escapeGreedyPathValue escapes the value of a greedy label ({name+}, as AWS
 // writes it for S3 object keys: /{Bucket}/{Key+}): a "/" in the value stays
-// a path separator, every segment between them is escaped like any path
-// parameter, and a segment that is "." or ".." (white space around it
-// included) is refused, so the value cannot walk up the path.
-//
-// An empty segment is refused as well, so the value cannot start with "/"
-// or hold "//": a server or proxy that merges slashes would read
-// /bucket// as /bucket/, the bucket instead of an object, as it would an
-// empty value. A single trailing "/" (an S3 folder marker such as
-// "reports/") is taken when the label ends the tool path (trailingSlash).
-func escapeGreedyPathValue(name, value string, trailingSlash bool) (string, error) {
+// a path separator, and every segment between them is escaped like any path
+// parameter. checkPathParamValue has refused a value with a "." or ".."
+// segment, so the value cannot walk up the path, and one with an empty
+// segment: a server or proxy that merges slashes would read /bucket// as
+// /bucket/, the bucket instead of an object, as it would an empty value.
+func escapeGreedyPathValue(value string, whole bool) string {
 	segments := strings.Split(value, "/")
 	for i, segment := range segments {
-		if segment == "" && (i == 0 || i < len(segments)-1 || !trailingSlash) {
-			return "", fmt.Errorf("path parameter %q cannot have an empty segment (a leading \"/\" or \"//\")", name)
-		}
-		if trimmed := strings.TrimSpace(segment); trimmed == "." || trimmed == ".." {
-			return "", fmt.Errorf("path parameter %q cannot have a %q segment", name, segment)
-		}
-		segments[i] = url.PathEscape(segment)
+		segments[i] = escapePathSegment(segment, whole)
 	}
-	return strings.Join(segments, "/"), nil
+	return strings.Join(segments, "/")
 }
 
 // buildQuery renders the `in: query` parameters of a call as an encoded
@@ -2355,18 +2321,15 @@ func (a *RESTAdapter) executeStreamingBinary(ctx context.Context, tool *dadl.Too
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode >= 400 {
-		// Redact before cutting, so a quoted credential that crosses the
-		// cut is replaced whole and not returned in part.
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, streamErrorReadLimit))
+	// Only a 2xx body is the file: a 3xx the client did not follow is no
+	// more the API's answer than a 4xx or 5xx.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Redact before statusErrorResult cuts the body, so a quoted
+		// credential that crosses the cut is replaced whole and not
+		// returned in part.
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, errorBodyRedactLimit))
 		body = a.auth.RedactEchoedCredentials(resp, body)
-		if len(body) > streamErrorBodyLimit {
-			body = body[:streamErrorBodyLimit]
-		}
-		return &ToolResult{
-			Content: []any{textContent(fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(body)))},
-			IsError: true,
-		}, nil
+		return a.statusErrorResult(tool, resp.StatusCode, body), nil
 	}
 
 	contentType := resp.Header.Get("Content-Type")
@@ -2439,13 +2402,84 @@ func (a *RESTAdapter) doRequestRaw(ctx context.Context, tool *dadl.ToolDef, para
 	return resp, nil
 }
 
-// A streamed call that fails returns at most streamErrorBodyLimit bytes of
-// the error answer. streamErrorReadLimit bytes are read so that credentials
-// the answer quotes are redacted before it is cut.
+// The error text of a failed call quotes at most errorBodyLimit bytes of the
+// API's answer. The response.redact paths of a tool are applied to an answer
+// of at most errorBodyRedactLimit bytes: parsing JSON costs many times its
+// size in memory, the answer of a binary tool may be as large as
+// maxStreamingBytes, and the quote keeps only its first few KiB. A streamed
+// call reads errorBodyRedactLimit bytes of the answer, so that credentials
+// it quotes are redacted before it is cut.
 const (
-	streamErrorBodyLimit = 4096
-	streamErrorReadLimit = 64 << 10
+	errorBodyLimit       = 4096
+	errorBodyRedactLimit = 64 << 10
 )
+
+// errorBodyWithheld stands in the error text for an answer whose body is not
+// quoted (see errorBodyText).
+const errorBodyWithheld = "(body not shown: the response.redact of the tool cannot be applied to it)"
+
+// statusErrorResult builds the error result of a call answered with a status
+// outside 2xx when no errors block maps it (a tool without one, and a
+// streamed binary call, which does not read the body as an error message):
+// the §8.2 default semantic code and the status, in the text and in the
+// metadata, so that error-handling code can branch on them, and as much of
+// the body as errorBodyText quotes.
+func (a *RESTAdapter) statusErrorResult(tool *dadl.ToolDef, status int, body []byte) *ToolResult {
+	code := dadl.DefaultSemanticCode(status)
+	return &ToolResult{
+		Content: []any{textContent(fmt.Sprintf("[%s] HTTP %d: %s", code, status, a.errorBodyText(tool, body)))},
+		IsError: true,
+		Metadata: map[string]any{
+			metadataKeyErrorCode:  code,
+			metadataKeyStatusCode: status,
+		},
+	}
+}
+
+// errorBodyText returns what the error text of a failed call quotes of the
+// body of the API's answer. The body is no result, so the response pipeline
+// does not shape it, but response.redact still holds for it (DADL spec §9.3:
+// nothing unredacted becomes visible): on a tool that declares it, the redact
+// paths are applied to the body as it came, and the body is left out when
+// they cannot be. That is the case when it is not JSON, when the tool has a
+// result_path or transform, since the paths then name positions in the
+// shaped result and not in the body, and when the body is larger than
+// errorBodyRedactLimit, which it is not worth the memory to parse. The body
+// is cut to errorBodyLimit bytes after the redaction, so that a replaced
+// value is not split, and so that a large body, such as that of a binary
+// tool, does not fill the error text.
+func (a *RESTAdapter) errorBodyText(tool *dadl.ToolDef, body []byte) string {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return ""
+	}
+	if paths := a.effectiveRedactPaths(tool); len(paths) > 0 {
+		if rc := a.effectiveResponseConfig(tool); rc != nil && (rc.ResultPath != "" || rc.Transform != "") {
+			return errorBodyWithheld
+		}
+		if len(body) > errorBodyRedactLimit {
+			return errorBodyWithheld
+		}
+		redacted, err := dadl.RedactResult(body, paths)
+		if err != nil {
+			return errorBodyWithheld
+		}
+		body = redacted
+	}
+	if len(body) <= errorBodyLimit {
+		return string(body)
+	}
+	// Cut before the character that crosses the limit. Its first byte is
+	// at most utf8.UTFMax-1 bytes back; a body without one there is no
+	// UTF-8 text and is cut at the limit.
+	cut := errorBodyLimit
+	for cut > errorBodyLimit-(utf8.UTFMax-1) && !utf8.RuneStart(body[cut]) {
+		cut--
+	}
+	if !utf8.RuneStart(body[cut]) {
+		cut = errorBodyLimit
+	}
+	return string(body[:cut]) + "... (truncated)"
+}
 
 // byteCounter wraps an io.Reader and counts bytes read through it.
 type byteCounter struct {
@@ -2527,7 +2561,9 @@ func (a *RESTAdapter) paginateResults(ctx context.Context, tool *dadl.ToolDef, p
 			return marshallResults(allResults), fmt.Errorf("pagination page %d: %w", page+1, err)
 		}
 
-		if resp.StatusCode >= 400 {
+		// Only a 2xx page belongs to the result: the body of a 3xx the
+		// client did not follow is no more a page than that of a 4xx.
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			break
 		}
 

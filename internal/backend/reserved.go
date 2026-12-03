@@ -64,3 +64,44 @@ func IsReservedClientToolName(name string) bool {
 	_, ok := reservedClientToolNames[name]
 	return ok
 }
+
+// Names of ToolMesh's own MCP tools, which the mcp package defines and
+// answers itself.
+const (
+	builtinDiscoverTools   = "discover_tools"
+	builtinExecuteCode     = "execute_code"
+	builtinTellMeMyRights  = "tell_me_my_rights"
+	builtinRequestGrant    = "request_grant"
+	builtinUploadFile      = "upload_file"
+	builtinCreateUploadURL = "create_upload_url"
+	builtinDebugEcho       = "debug_echo"
+	builtinDebugGenerate   = "debug_generate"
+)
+
+// builtinToolNames holds the names of ToolMesh's own MCP tools, whether an
+// instance offers the tool or not. A tool promoted under one of them would
+// be listed a second time under the name, with other hints, and a call of
+// the name would reach the promoted tool instead of the built-in one. The
+// composite lists such a tool under its canonical "<backend>_<tool>" name
+// instead, and does not promote a tool whose canonical name is itself in
+// this set. The mcp package tests that every built-in tool it lists is in
+// this set.
+var builtinToolNames = map[string]struct{}{
+	builtinDiscoverTools:   {},
+	builtinExecuteCode:     {},
+	builtinTellMeMyRights:  {},
+	builtinRequestGrant:    {},
+	builtinUploadFile:      {},
+	builtinCreateUploadURL: {},
+	builtinDebugEcho:       {},
+	builtinDebugGenerate:   {},
+}
+
+// IsBuiltinToolName reports whether name is the name of one of ToolMesh's
+// own MCP tools (discover_tools, execute_code, ...). A bare expose_tools
+// alias with such a name falls back to the canonical "<backend>_<tool>"
+// form, as one reserved by a client does.
+func IsBuiltinToolName(name string) bool {
+	_, ok := builtinToolNames[name]
+	return ok
+}

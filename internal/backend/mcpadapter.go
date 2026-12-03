@@ -61,6 +61,12 @@ type BackendConfig struct {
 // decoder drops an empty list and empty items without a trace, and the
 // backend would run on the instance's credentials where the operator meant
 // each user's.
+//
+// So are two entries with the same name (ErrDuplicateBackendName): the later
+// one would replace the earlier one without a trace. And so is a name with
+// white space around it (ErrBackendNameSpaces), which the credential
+// namespaces would not tell apart from the name without it. See
+// CheckBackendNames.
 func UnmarshalBackendConfig(data []byte, cfg *BackendConfig) error {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
@@ -68,6 +74,9 @@ func UnmarshalBackendConfig(data []byte, cfg *BackendConfig) error {
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
+		return err
+	}
+	if err := CheckBackendNames(data); err != nil {
 		return err
 	}
 	for _, entry := range cfg.Backends {
@@ -108,6 +117,14 @@ type BackendEntry struct {
 	AllowedHosts []string `yaml:"allowed_hosts"`
 	ExposeTools  []string `yaml:"expose_tools"`  // tool names to also expose as direct top-level MCP tools (in addition to discover_tools)
 	IncludeTools []string `yaml:"include_tools"` // when set, the ONLY tools this backend exposes (restricts the surface); honored for every transport
+	// TrustAnnotations passes on the behavior hints the MCP server declares
+	// for its tools (readOnlyHint, destructiveHint, idempotentHint,
+	// openWorldHint) where tools/list lists them, under expose_tools. Off
+	// by default: a client may skip its confirmation for a tool marked
+	// read-only, so a server's claim reaches clients only where the
+	// operator vouches for that server. Honored for transport: http and
+	// stdio.
+	TrustAnnotations bool `yaml:"trust_annotations"`
 	// CredentialEnv sets environment variables of a stdio child from the
 	// credential store: variable name in the child → key in the store, e.g.
 	// GITHUB_PERSONAL_ACCESS_TOKEN: CREDENTIAL_GITHUB_TOKEN. The child gets
@@ -344,13 +361,15 @@ func (a *MCPAdapter) BackendCount() int {
 	return len(a.backends)
 }
 
-// NewMCPAdapter creates an MCPAdapter from a YAML configuration file.
-func NewMCPAdapter(configPath string, creds credentials.CredentialStore, logger *slog.Logger) (*MCPAdapter, error) {
+// ReadBackendConfig reads the backends.yaml at configPath and decodes it
+// with UnmarshalBackendConfig. A file that does not exist is an empty
+// configuration, and a warning in the log.
+func ReadBackendConfig(configPath string, logger *slog.Logger) (*BackendConfig, error) {
 	data, err := os.ReadFile(configPath) //nolint:gosec // path from trusted config
 	if err != nil {
 		if os.IsNotExist(err) {
 			logger.Warn("backends config not found, starting with no backends", "path", configPath)
-			return newEmptyMCPAdapter(creds, logger), nil
+			return &BackendConfig{}, nil
 		}
 		return nil, fmt.Errorf("read backends config: %w", err)
 	}
@@ -358,6 +377,15 @@ func NewMCPAdapter(configPath string, creds credentials.CredentialStore, logger 
 	var cfg BackendConfig
 	if err := UnmarshalBackendConfig(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse backends config: %w", err)
+	}
+	return &cfg, nil
+}
+
+// NewMCPAdapter creates an MCPAdapter from a YAML configuration file.
+func NewMCPAdapter(configPath string, creds credentials.CredentialStore, logger *slog.Logger) (*MCPAdapter, error) {
+	cfg, err := ReadBackendConfig(configPath, logger)
+	if err != nil {
+		return nil, err
 	}
 	return NewMCPAdapterFromEntries(cfg.Backends, creds, logger), nil
 }
@@ -377,6 +405,9 @@ func NewMCPAdapterFromEntries(entries []BackendEntry, creds credentials.Credenti
 			continue
 		}
 		if entry.Transport == transportTypeREST || entry.Transport == transportTypeSSH {
+			if entry.TrustAnnotations {
+				logger.Warn("trust_annotations is honored for MCP server backends only, ignoring it", "name", entry.Name, "transport", entry.Transport)
+			}
 			continue
 		}
 		// Refused, not ignored: the backend would otherwise run with one
@@ -756,11 +787,20 @@ func (a *MCPAdapter) admitTools(name string, conn *backendConn, listed []*mcp.To
 		}
 		stripHeaderAnnotations(schema)
 
+		// The server's hints are kept only where the operator trusts them:
+		// a readOnlyHint the server sets for a tool that writes would let a
+		// client run it without asking its user.
+		var hints *ToolAnnotations
+		if conn.entry.TrustAnnotations {
+			hints = upstreamAnnotations(t.Annotations)
+		}
+
 		out.tools = append(out.tools, ToolDescriptor{
 			Name:        t.Name,
 			Description: t.Description,
 			InputSchema: schema,
 			Backend:     "mcp:" + name,
+			Annotations: hints,
 		})
 	}
 	return out
@@ -1258,6 +1298,7 @@ func (a *MCPAdapter) PromotedTools() []Promotion {
 					InputSchema: t.InputSchema,
 					Backend:     "mcp:" + name,
 					Access:      t.Access,
+					Annotations: t.Annotations,
 				},
 				Canonical: name + "_" + t.Name,
 			})

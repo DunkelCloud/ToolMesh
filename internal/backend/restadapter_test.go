@@ -1287,15 +1287,18 @@ func TestBuildPath_URLEncoding(t *testing.T) {
 		},
 	}
 
-	path, err := adapter.buildPath(tool, map[string]any{"id": "../admin"})
+	path, err := adapter.buildPath(tool, map[string]any{"id": "team/admin"})
 	if err != nil {
 		t.Fatalf("buildPath: %v", err)
 	}
-	if strings.Contains(path, "../admin") {
-		t.Errorf("path contains unencoded traversal: %s", path)
-	}
-	if !strings.Contains(path, "..%2Fadmin") {
+	if path != "/users/team%2Fadmin/items" {
 		t.Errorf("path not properly encoded: %s", path)
+	}
+
+	// A "/" goes out encoded, but a proxy that decodes "%2F" would still
+	// read "..%2Fadmin" as a traversal: such a value is refused.
+	if path, err := adapter.buildPath(tool, map[string]any{"id": ppDotDotAdmin}); err == nil {
+		t.Errorf("buildPath with id \"../admin\" = %q, want a refusal", path)
 	}
 }
 
@@ -1387,8 +1390,8 @@ func TestBuildPath_SubstitutesAllRequiredParams(t *testing.T) {
 // TestBuildPath_IntegerIDsViaJSON ensures that integer IDs arriving as
 // json-decoded float64 are substituted into the URL as plain decimal digits.
 // Without explicit type handling, fmt.Sprintf("%v", float64(1234567)) emits
-// "1.234567e+06", which url.PathEscape turns into "1.234567e%2B06" — a URL
-// the backend cannot route, producing confusing 404s. Linode firewall and
+// "1.234567e+06", which would put /networking/firewalls/1.234567e+06 into
+// the URL — a path the backend cannot route, producing confusing 404s. Linode firewall and
 // instance IDs routinely exceed 1e6, so this path is hot.
 func TestBuildPath_IntegerIDsViaJSON(t *testing.T) {
 	spec := &dadl.Spec{

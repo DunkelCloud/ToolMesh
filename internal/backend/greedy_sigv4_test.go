@@ -64,6 +64,8 @@ func TestBuildPath_GreedyLabel(t *testing.T) {
 		{name: "dot segment", bucket: glBkt, key: "./a", wantErr: glSegment},
 		{name: "padded dot-dot segment", bucket: glBkt, key: "a/ .. /b", wantErr: glSegment},
 		{name: "whole value dot-dot", bucket: glBkt, key: "..", wantErr: "cannot be"},
+		{name: "encoded dot-dot segment", bucket: glBkt, key: "a/%2e%2e/b", wantErr: glSegment},
+		{name: "sub-delims stay", bucket: glBkt, key: "dir/(1)*.txt", want: "/bkt/dir/(1)*.txt"},
 	}
 	// A trailing slash leaves an empty segment in the middle of a path
 	// that goes on after the label.
@@ -140,7 +142,7 @@ func TestStreamingError_SigV4TokenAcrossCut(t *testing.T) {
 	const token = "session-token-of-the-streaming-test" //nolint:gosec // test fixture
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
-		pad := strings.Repeat("x", streamErrorBodyLimit-10)
+		pad := strings.Repeat("x", errorBodyLimit-10)
 		_, _ = w.Write([]byte(pad + r.Header.Get("X-Amz-Security-Token") + "</Error>")) //nolint:gosec // G705: test server
 	}))
 	defer srv.Close()

@@ -791,10 +791,18 @@ func buildBackends(ctx context.Context, bc *buildBackendsConfig) (*backendsResul
 		filtered := debuglog.NewFilteredTeeHandler(bc.baseHandler, bc.debugFile, bc.debugSet)
 		mcpLogger = slog.New(mcp.NewContextHandler(filtered))
 	}
-	mcpAdapter, err := backend.NewMCPAdapter(bc.cfg.BackendsConfigPath, bc.credStore, mcpLogger)
+	// Read backends.yaml once for the whole build: the MCP adapter, the
+	// division of the credential names and the REST and SSH loaders all
+	// work from this reading. The MCP connects below take seconds, and a
+	// file read again after them may be a later version saved meanwhile;
+	// the build would then mix two versions, or, when the later one does
+	// not load, come out without its REST and SSH backends. A version saved
+	// during the build is loaded by the next one.
+	backendsCfg, err := backend.ReadBackendConfig(bc.cfg.BackendsConfigPath, mcpLogger)
 	if err != nil {
 		return nil, fmt.Errorf("create MCP adapter: %w", err)
 	}
+	mcpAdapter := backend.NewMCPAdapterFromEntries(backendsCfg.Backends, bc.credStore, mcpLogger)
 
 	if err := mcpAdapter.Connect(ctx); err != nil {
 		bc.logger.Error("failed to connect MCP backends", "error", err)
@@ -811,14 +819,14 @@ func buildBackends(ctx context.Context, bc *buildBackendsConfig) (*backendsResul
 	// configuration gives them to anyway, while the removed entry's own
 	// adapter, still running, owns nothing any more. If the rebuild fails,
 	// the running adapters keep the division of the file as written now.
-	bc.owners.Set(credentialOwnerNames(bc.cfg.BackendsConfigPath, bc.cfg.UnitsDir))
+	bc.owners.Set(credentialOwnerNames(backendsCfg, bc.cfg.UnitsDir))
 
 	// Build named REST backends from DADL files
 	named := make(map[string]backend.ToolBackend)
-	healthTargets, refused := loadRESTBackendsInto(named, bc.cfg.BackendsConfigPath, bc.cfg.DADLDir, bc.blobStore, bc.credStore, bc.owners, bc.tc, bc.logger, bc.baseHandler, bc.debugFile, bc.debugSet, bc.users)
+	healthTargets, refused := loadRESTBackendsInto(named, backendsCfg, bc.cfg.DADLDir, bc.blobStore, bc.credStore, bc.owners, bc.tc, bc.logger, bc.baseHandler, bc.debugFile, bc.debugSet, bc.users)
 
 	// Build named SSH backends from command files
-	healthTargets = append(healthTargets, loadSSHBackendsInto(named, bc.cfg.BackendsConfigPath, bc.credStore, bc.logger, bc.baseHandler, bc.debugFile, bc.debugSet)...)
+	healthTargets = append(healthTargets, loadSSHBackendsInto(named, backendsCfg, filepath.Dir(bc.cfg.BackendsConfigPath), bc.credStore, bc.logger, bc.baseHandler, bc.debugFile, bc.debugSet)...)
 
 	return &backendsResult{
 		named:         named,
@@ -885,28 +893,18 @@ func backendLogger(name string, globalLogger *slog.Logger, stdoutHandler slog.Ha
 	return globalLogger
 }
 
-// loadRESTBackendsInto scans the backends config for transport: rest entries,
-// parses their DADL files, and populates the named map. It returns the
-// backends whose DADL declares a health check (spec §4.6) and whose
-// monitoring the operator has not turned off.
+// loadRESTBackendsInto takes the transport: rest entries of the backends
+// config cfg, parses their DADL files, and populates the named map. It
+// returns the backends whose DADL declares a health check (spec §4.6) and
+// whose monitoring the operator has not turned off.
 //
 // users is the store for credentials of users; nil when that store is off,
 // and a backend that declares user_credentials is then not loaded.
-func loadRESTBackendsInto(named map[string]backend.ToolBackend, backendsConfigPath, dadlDir string, blobStore *blob.Store, creds credentials.CredentialStore, owners *dadl.CredentialOwners, tc *telemetry.Collector, logger *slog.Logger, stdoutHandler slog.Handler, debugFile *os.File, debugSet map[string]bool, users *userCredentialSetup) (healthTargets []health.Target, refused []string) {
-	data, err := os.ReadFile(backendsConfigPath) //nolint:gosec // path from trusted config
-	if err != nil {
-		return nil, nil // no config = no REST backends
-	}
-
-	var cfg backend.BackendConfig
-	if err := backendsYAMLUnmarshal(data, &cfg); err != nil {
-		logger.Error("failed to parse backends config for REST entries", "error", err)
-		return nil, nil
-	}
+func loadRESTBackendsInto(named map[string]backend.ToolBackend, cfg *backend.BackendConfig, dadlDir string, blobStore *blob.Store, creds credentials.CredentialStore, owners *dadl.CredentialOwners, tc *telemetry.Collector, logger *slog.Logger, stdoutHandler slog.Handler, debugFile *os.File, debugSet map[string]bool, users *userCredentialSetup) (healthTargets []health.Target, refused []string) {
 	// Callers without units (tests) pass nil: the entries of this file then
 	// divide the credential names among themselves.
 	if owners == nil {
-		owners = dadl.NewCredentialOwners(backendEntryNames(&cfg)...)
+		owners = dadl.NewCredentialOwners(backendEntryNames(cfg)...)
 	}
 
 	// refused names the backends not loaded because their DADL breaks the
@@ -1155,16 +1153,10 @@ func backendEntryNames(cfg *backend.BackendConfig) []string {
 
 // credentialOwnerNames returns every configured entry name that takes part
 // in the division of the credential names (dadl.CredentialOwners): the
-// names of all backends.yaml entries, whatever their transport, and of
-// every unit and its sub-backend entries.
-func credentialOwnerNames(backendsConfigPath, unitsDir string) []string {
-	var names []string
-	if data, err := os.ReadFile(backendsConfigPath); err == nil { //nolint:gosec // path from trusted config
-		var cfg backend.BackendConfig
-		if backendsYAMLUnmarshal(data, &cfg) == nil {
-			names = backendEntryNames(&cfg)
-		}
-	}
+// names of all entries of the backends config cfg, whatever their
+// transport, and of every unit and its sub-backend entries.
+func credentialOwnerNames(cfg *backend.BackendConfig, unitsDir string) []string {
+	names := backendEntryNames(cfg)
 	if unitsDir != "" {
 		dirs, _ := unit.ScanDir(unitsDir)
 		for _, d := range dirs {
@@ -1172,14 +1164,6 @@ func credentialOwnerNames(backendsConfigPath, unitsDir string) []string {
 		}
 	}
 	return names
-}
-
-// backendsYAMLUnmarshal unmarshals backends YAML config. It shares the strict
-// decoder with the MCP adapter so both readers of backends.yaml reject the
-// same unknown keys — a config that parses for one and fails for the other
-// would be worse than either behavior alone.
-func backendsYAMLUnmarshal(data []byte, cfg *backend.BackendConfig) error {
-	return backend.UnmarshalBackendConfig(data, cfg)
 }
 
 // loadUnits scans the units directory, loads every unit it finds, and adds

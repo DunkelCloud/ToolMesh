@@ -475,7 +475,21 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 		results   []any
 		console   []string
 		failed    = map[failedCall]struct{}{}
+		stopped   *hintStop // the hint stop the run was interrupted with
 	)
+	// stoppedRun is the error of the run's hint stop, nil if there was none.
+	// The interrupt that carries the stop takes effect at the next step of
+	// the script. When goja itself called the refused function, as a promise
+	// reaction or as a getter of the return value, there may be none: the
+	// run looks here as well, and makes no further call.
+	stoppedRun := func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		if stopped == nil {
+			return nil
+		}
+		return errors.New(stopped.text)
+	}
 
 	rt := goja.New()
 	// Cap JS call-stack depth so unbounded recursion throws a catchable
@@ -509,6 +523,10 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 		sn := sanitized // capture for closure
 		cn := canonical // capture for closure
 		_ = tmObj.Set(sn, func(call goja.FunctionCall) goja.Value {
+			if stoppedRun() != nil {
+				return goja.Undefined()
+			}
+
 			// Check call count limit
 			mu.Lock()
 			callCount++
@@ -611,11 +629,13 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 					outcomeError:    "not executed: hint proof for " + hintBackend + " missing or expired",
 					resultKeyParams: executor.SanitizeParams(toolParams),
 				})
+				stopped = &hintStop{text: hintStopText(result, ran, cut)}
+				stop := stopped
 				mu.Unlock()
 				// An interrupt, not an exception: a script cannot catch it,
 				// so the run ends here whatever the script does with errors,
 				// and the refusal reaches the caller.
-				rt.Interrupt(&hintStop{text: hintStopText(result, ran, cut)})
+				rt.Interrupt(stop)
 				return goja.Undefined()
 			}
 
@@ -665,6 +685,9 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 		}
 		mn, mfn := name, fn
 		_ = tmObj.Set(mn, func(call goja.FunctionCall) goja.Value {
+			if stoppedRun() != nil {
+				return goja.Undefined()
+			}
 			mu.Lock()
 			callCount++
 			count := callCount
@@ -751,6 +774,10 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 		return r.errorResult(results, console),
 			fmt.Errorf("execute_code: %w", err)
 	}
+	if err := stoppedRun(); err != nil {
+		outcome = failedOutcome(ctx)
+		return r.errorResult(results, console), err
+	}
 
 	// Resolve promise
 	settled, err := composite.SettledValue(val)
@@ -763,6 +790,9 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 	// the run with an error that names the path to it; the calls the
 	// script made are listed in full, since their projection is missing.
 	retVal, err := scriptReturn(ctx, sandbox, settled)
+	if stop := stoppedRun(); stop != nil {
+		err = stop
+	}
 	if err != nil {
 		outcome = failedOutcome(ctx)
 		return r.errorResult(results, console), err

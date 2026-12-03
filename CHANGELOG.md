@@ -441,7 +441,10 @@ for the full narrative and details.
   converted on the spot, which did not end for a `Map` or `Set` that
   contains itself, and the members came in no fixed order. `TextDecoder`
   no longer converts the argument of `decode` before it knows that it is an
-  `ArrayBuffer` or a view onto one, for the same reason.
+  `ArrayBuffer` or a view onto one, for the same reason. An object with a
+  `buffer` but without `byteOffset` and `byteLength`, or whose offset and
+  length reach past its buffer, is refused with an error; until now the
+  request ended with an internal error.
 - The type coercion of a tool with a TypeScript definition refuses a text
   that reads as `NaN` or an infinite number, such as `"NaN"` or
   `"Infinity"`, for a number parameter, in `execute_code` and in a direct
@@ -458,6 +461,18 @@ for the full narrative and details.
   entry's modifications, as before. In such a lossy copy, a part that the
   field holds in many places is copied in full the first time; copies of it
   beyond 10,000 values are written as the text `"[truncated]"`.
+- In `execute_code`, a call refused for want of a hint proof ends the run
+  also when the runtime made it as the script's last step, as a promise
+  reaction such as `p.then(toolmesh.svc_write)` or as a getter of the return
+  value, and no call is made after it. Until now such a run reported
+  success, without the hint and its proof. Reading a `Map` of the return
+  value no longer runs the promise reactions the script left pending.
+- A getter of the return value of a composite tool or a unit that throws,
+  or still runs when its time is up, is the error of the call. Until now
+  the request ended with an internal error.
+- A panic during a tool call that is answered as a stream (`Accept:
+  text/event-stream`) is the error of the call, a JSON-RPC internal error
+  as on the buffered path. Until now it ended the ToolMesh process.
 - A policy's refusal in a preflight is no longer logged as the warning
   `policy rejected request`, only at debug level as `policy rejected
   preflight`. Until now one overview of `tell_me_my_rights` wrote a warning

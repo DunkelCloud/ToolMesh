@@ -126,12 +126,28 @@ func Execute(
 
 // ResolvePromise extracts the resolved value from a goja Promise.
 // goja processes its microtask queue before returning from RunString,
-// so the Promise should already be fulfilled or rejected.
-func ResolvePromise(val goja.Value) (any, error) {
+// so the Promise should already be fulfilled or rejected. The export runs
+// the getters of the value, outside the script: what one throws, and an
+// interrupt or a call stack grown too deep while one runs, which goja hands
+// over as a panic there, is an error.
+func ResolvePromise(val goja.Value) (out any, err error) {
 	result, err := SettledValue(val)
 	if result == nil || err != nil {
 		return nil, err
 	}
+	defer func() {
+		switch stop := recover().(type) {
+		case nil:
+		case *goja.Exception:
+			out, err = nil, fmt.Errorf("return value: %w", stop)
+		case *goja.StackOverflowError:
+			out, err = nil, fmt.Errorf("return value: %w", stop)
+		case *goja.InterruptedError:
+			out, err = nil, fmt.Errorf("interrupted: %s", stop.Value())
+		default:
+			panic(stop)
+		}
+	}()
 	return result.Export(), nil
 }
 

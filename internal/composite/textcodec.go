@@ -252,14 +252,20 @@ func bufferBytes(v goja.Value) (string, error) {
 	if whole, ok := arrayBuffer(obj); ok {
 		return string(whole.Bytes()), nil
 	}
+	// A view has an offset and a length as well; an object without them is
+	// none.
 	buf, ok := arrayBuffer(obj.Get(viewPropBuffer))
-	if !ok {
+	var offsetVal, lengthVal goja.Value
+	if ok {
+		offsetVal, lengthVal = obj.Get(viewPropByteOffset), obj.Get(viewPropByteLength)
+	}
+	if offsetVal == nil || lengthVal == nil {
 		return "", fmt.Errorf("the argument must be an ArrayBuffer or an ArrayBuffer view")
 	}
 	raw := buf.Bytes()
-	offset := int(obj.Get(viewPropByteOffset).ToInteger())
-	length := int(obj.Get(viewPropByteLength).ToInteger())
-	if offset < 0 || length < 0 || offset+length > len(raw) {
+	offset, length := offsetVal.ToInteger(), lengthVal.ToInteger()
+	// Each bound on its own: offset+length can overflow.
+	if offset < 0 || length < 0 || offset > int64(len(raw)) || length > int64(len(raw))-offset {
 		return "", fmt.Errorf("the view does not fit its buffer")
 	}
 	return string(raw[offset : offset+length]), nil

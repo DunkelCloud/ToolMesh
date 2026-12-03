@@ -228,6 +228,40 @@ func TestCodeRunner_HintRefusalAtTheCall(t *testing.T) {
 	}
 }
 
+// A refused call ends the run also when goja itself made it, as a promise
+// reaction or as a getter of the return value, with no step of the script
+// after it at which the interrupt takes effect; and no call is made after
+// it. Before, such a run reported success, without the hint and its proof,
+// and a second reaction still made its call.
+func TestCodeRunner_HintRefusalInGojasOwnCall(t *testing.T) {
+	day := time.Date(2026, 3, 14, 10, 0, 0, 0, time.UTC)
+	for name, code := range map[string]string{
+		"promise reaction": `await toolmesh.test_bar({});
+Promise.resolve({}).then(toolmesh["test_" + "foo"]);
+Promise.resolve({}).then(toolmesh.test_bar);
+return 1;`,
+		"getter of the return value": `await toolmesh.test_bar({});
+const o = {a: 1};
+Object.defineProperty(o, "late", {get: toolmesh["test_" + "foo"], enumerable: true});
+Object.defineProperty(o, "later", {get: toolmesh.test_bar, enumerable: true});
+return o;`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner, b := newProofRunner(t, day)
+			result, err := runner.Execute(ctxForUser("alice"), code)
+			if err == nil || !strings.Contains(err.Error(), proofsArg(backend.HintProof(testHintBackend, proofTestHint, day))) {
+				t.Fatalf("error = %v, want the hint stop with the proof", err)
+			}
+			if got := calledTools(b); len(got) != 1 || got[0] != testToolBar {
+				t.Errorf("backend calls = %v, want only the call before the refusal", got)
+			}
+			if result == nil {
+				t.Error("no partial result, want the calls listed")
+			}
+		})
+	}
+}
+
 // With the proof passed, a computed name runs as any other.
 func TestCodeRunner_ComputedNameWithProof(t *testing.T) {
 	day := time.Date(2026, 3, 14, 10, 0, 0, 0, time.UTC)

@@ -82,10 +82,13 @@ var (
 // scriptSandbox is the sandbox of one run as scriptJSON reads values of it:
 // the runtime, and Map.prototype.forEach as the runtime had it before the
 // script ran. A Map is read with that forEach, so that no code the script
-// gave it, such as an iterator of its own, runs.
+// gave it, such as an iterator of its own, runs. forEach is the Go function
+// goja implements it with, called directly: called through goja, with no
+// frame of the script open, as when the return value is read, it would run
+// the promise reactions the script has left pending.
 type scriptSandbox struct {
 	rt         *goja.Runtime
-	mapForEach goja.Callable
+	mapForEach func(goja.FunctionCall) goja.Value
 }
 
 // newScriptSandbox notes what scriptJSON needs of rt. It is called before
@@ -94,7 +97,9 @@ func newScriptSandbox(rt *goja.Runtime) *scriptSandbox {
 	sb := &scriptSandbox{rt: rt}
 	if ctor, ok := rt.Get("Map").(*goja.Object); ok {
 		if proto, ok := ctor.Get("prototype").(*goja.Object); ok {
-			sb.mapForEach, _ = goja.AssertFunction(proto.Get("forEach"))
+			if forEach, ok := proto.Get("forEach").(*goja.Object); ok {
+				sb.mapForEach, _ = forEach.Export().(func(goja.FunctionCall) goja.Value)
+			}
 		}
 	}
 	return sb
@@ -233,23 +238,24 @@ func sandboxValue(rt *goja.Runtime, v any) goja.Value {
 //
 // Objects, arrays, strings, booleans, null and finite numbers stay what
 // they are: of an object its own enumerable members with string keys, a
-// member or element that is undefined as null. A String, Number or Boolean
-// object becomes the value it wraps, a Date the text Date.prototype.toJSON
-// gives it, a Map the list of its [key, value] pairs and a Set the list of
-// its values, in the order they were added. A typed array of 8, 16 or 32
-// bit elements becomes the list of numbers the script reads from it; goja
-// would hand it over as a Go slice, which JSON encodes as base64 text for
-// Uint8Array. Refused, with the path to the value: NaN and ±Infinity, which
-// JSON has no form for (JSON.stringify would write null); a BigInt and the
-// 64-bit typed arrays of BigInts, since JSON.stringify refuses them too and
-// a JSON number does not hold every 64-bit integer exactly; an ArrayBuffer,
-// which holds bytes without saying how to read them (a DataView has no own
-// properties and becomes {}, as with JSON.stringify); a Symbol, also as an
-// object, a Promise, a Proxy, a function, an object that contains itself,
-// and an object with a member key that is not valid text, a lone surrogate.
-// A value of more than maxScriptValues values, or nested deeper than
-// maxScriptDepth, is refused as well; the conversion ends with ctx's error
-// once ctx is done.
+// member or element that is undefined as null. A Number or Boolean object
+// becomes the value it wraps, a String object its text as String() reads
+// it, through its toString as with JSON.stringify, a Date the text
+// Date.prototype.toJSON gives it, a Map the list of its [key, value] pairs
+// and a Set the list of its values, in the order they were added. A typed
+// array of 8, 16 or 32 bit elements becomes the list of numbers the script
+// reads from it; goja would hand it over as a Go slice, which JSON encodes
+// as base64 text for Uint8Array. Refused, with the path to the value: NaN
+// and ±Infinity, which JSON has no form for (JSON.stringify would write
+// null); a BigInt and the 64-bit typed arrays of BigInts, since
+// JSON.stringify refuses them too and a JSON number does not hold every
+// 64-bit integer exactly; an ArrayBuffer, which holds bytes without saying
+// how to read them (a DataView has no own properties and becomes {}, as
+// with JSON.stringify); a Symbol, also as an object, a Promise, a Proxy, a
+// function, an object that contains itself, and an object with a member
+// key that is not valid text, a lone surrogate. A value of more than
+// maxScriptValues values, or nested deeper than maxScriptDepth, is refused
+// as well; the conversion ends with ctx's error once ctx is done.
 func scriptJSON(ctx context.Context, sb *scriptSandbox, v goja.Value) (any, error) {
 	c := &scriptConverter{ctx: ctx, sb: sb, onPath: map[*goja.Object]struct{}{}}
 	return c.value(v)
@@ -288,7 +294,7 @@ const (
 	kindObject                     // its own enumerable members
 	kindArray                      // its elements, from 0 to length-1
 	kindIterable                   // a Map or a Set: its entries or values
-	kindString                     // a String object: the text it wraps
+	kindString                     // a String object: its text, as String() reads it
 	kindSymbol                     // a Symbol object: refused like a Symbol
 )
 
@@ -451,7 +457,8 @@ func (c *scriptConverter) mapEntries(obj *goja.Object) ([]goja.Value, error) {
 		}
 		return goja.Undefined()
 	}
-	if _, err := c.sb.mapForEach(obj, c.sb.rt.ToValue(collect)); err != nil {
+	read := goja.FunctionCall{This: obj, Arguments: []goja.Value{c.sb.rt.ToValue(collect)}}
+	if ex := c.sb.rt.Try(func() { c.sb.mapForEach(read) }); ex != nil {
 		return nil, c.refuse("is a Map that cannot be read, " + problemNoJSON)
 	}
 	if full {

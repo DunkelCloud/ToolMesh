@@ -657,6 +657,14 @@ func (s *Server) handleToolsCallStreaming(w http.ResponseWriter, ctx context.Con
 	}
 	resCh := make(chan callResult, 1)
 	go func() {
+		// A panic here is out of the reach of PanicRecovery, which guards
+		// the request's goroutine, and would end the process: the call
+		// fails with it instead, as on the buffered path.
+		defer func() {
+			if rec := recover(); rec != nil {
+				resCh <- callResult{err: fmt.Errorf("panic recovered in tool call: %v", rec)}
+			}
+		}()
 		result, callErr := s.handler.HandleToolCall(ctx, name, arguments)
 		resCh <- callResult{result, callErr}
 	}()

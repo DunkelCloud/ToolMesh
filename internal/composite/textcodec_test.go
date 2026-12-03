@@ -146,6 +146,12 @@ func TestTextCodecs_DecoderErrors(t *testing.T) {
 		// that contains itself does not end.
 		{"Map that contains itself", `(function(){ const m = new Map(); m.set(1, m); return new TextDecoder().decode(m); })()`, "must be an ArrayBuffer"},
 		{"view onto a Map that contains itself", `(function(){ const m = new Map(); m.set(1, m); return new TextDecoder().decode({buffer: m}); })()`, "or an ArrayBuffer view"},
+		// Before, Go panicked on both: a missing offset was read as a nil
+		// value, and an offset and length that overflow together passed the
+		// bounds check.
+		{"buffer without offset and length", `new TextDecoder().decode({buffer: new ArrayBuffer(4)})`, "be an ArrayBuffer or"},
+		{"offset and length past any buffer", `new TextDecoder().decode({buffer: new ArrayBuffer(4), byteOffset: 4611686018427387904, byteLength: 4611686018427387904})`, "does not fit its buffer"},
+		{"largest offset", `new TextDecoder().decode({buffer: new ArrayBuffer(4), byteOffset: 9223372036854775807, byteLength: 3})`, "view does not fit"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

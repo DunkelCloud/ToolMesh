@@ -351,6 +351,29 @@ return {get late() { toolmesh["test_" + "foo"]({title: "From a getter"}); return
 	})
 }
 
+// TestCodeMode_ReturnValueMapRunsNoScript pins that reading a Map of the
+// return value runs no code of the script, also not a promise reaction a
+// getter left pending. Before, goja ran such reactions when the Map was
+// read: one could still make a call, and the interrupt that ended an
+// endless one became a refusal of the Map.
+func TestCodeMode_ReturnValueMapRunsNoScript(t *testing.T) {
+	f := newAVFixture(t, false)
+	f.runner.timeout = 300 * time.Millisecond
+	res, err := f.runner.Execute(f.ctx, `return {
+  get a() { Promise.resolve().then(() => { toolmesh.valuesvc_lookup({term: "pending"}); for (;;) {} }); return 1; },
+  m: new Map([[1, 2]]),
+};`)
+	if err != nil {
+		t.Fatalf("execute_code: %v", err)
+	}
+	if got := ecResultText(t, res); got != `{"a":1,"m":[[1,2]]}` {
+		t.Errorf("result = %s, want the getter's value and the Map's pairs", got)
+	}
+	if got := f.requests(); len(got) != 0 {
+		t.Errorf("requests = %v, want none: the reaction does not run", got)
+	}
+}
+
 // TestCodeMode_ResultsAreScriptValues pins that what a tool,
 // toolmesh.describe and toolmesh.discover return reaches the script as its
 // own objects and arrays: a value it stores into them stays what it is,

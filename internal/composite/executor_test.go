@@ -180,6 +180,23 @@ func TestExecute(t *testing.T) {
 	}
 }
 
+// TestExecute_ReturnValueGetters pins that a getter of the return value
+// that throws, or still runs at the end of the composite's time, is the
+// error of the run. Before, goja's export handed it over as a panic, which
+// left Execute.
+func TestExecute_ReturnValueGetters(t *testing.T) {
+	for code, want := range map[string]string{
+		`return {get broken() { throw new Error("getter broke"); }};`: "return value: Error: getter broke",
+		`return {get endless() { for (;;) {} }};`:                     "deadline exceeded",
+	} {
+		comp := dadl.CompositeDef{Code: code, Timeout: "300ms"}
+		_, err := Execute(context.Background(), &comp, "getters", nil, mockExecutor(nil), map[string]any{})
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: error = %v, want %q", code, err, want)
+		}
+	}
+}
+
 func TestExecute_SandboxViolations(t *testing.T) {
 	tests := []struct {
 		name    string

@@ -396,6 +396,34 @@ for the full narrative and details.
 
 ### Changed
 
+- Two entries in `backends.yaml` with the same `name`, whatever their
+  transports, stop ToolMesh at startup with an error that names the lines
+  of both, such as `entries share a name: "wiki" in lines 12 and 48`. A
+  reload with such a file keeps the previous backends and logs `hot-reload
+  failed, keeping current backends`. Until now, of two REST entries or two
+  MCP entries, the later one replaced the earlier one without a word in the
+  log: a restriction written in the earlier entry, such as `include_tools`,
+  `allowed_hosts` or `credentials`, read as in force while it was not, and
+  the backend's health check could be polled twice. Of a REST and an MCP
+  entry, calls reached only the REST backend. Names are compared as
+  written, so `github` and `GitHub` are still two backends. A quoted name
+  with white space around it, such as `"wiki "`, is refused as well, with
+  its line: the credential namespaces ignore that white space, so `wiki`
+  and `"wiki "` were two backends that both owned the credentials of
+  `wiki`, each with only its own restrictions. The same holds for the
+  `backends` list of a `unit.yaml`: a unit with two backends of one name,
+  or with a name with white space around it, is not loaded, and the log
+  line `failed to load unit` names the lines; so is a unit whose `unit`
+  name has white space around it, which was registered beside a backend
+  of that name without it. A backend of a unit may still have the name of
+  a `backends.yaml` entry or of a backend of another unit: as before, it
+  then shares that entry's credentials, each with the restrictions of its
+  own entry, as the documentation now states. **Upgrading:** a
+  `backends.yaml` with such entries no longer starts, and such a unit no
+  longer loads. Remove or rename all but one of them before you upgrade;
+  of two REST or two MCP entries, the one further down the file is the one
+  that was in force. See
+  [Backend Configuration](docs/configuration.md#backend-configuration).
 - With `TOOLMESH_CORS_ORIGINS` set, a request to `/mcp` whose `Origin`
   header names a page outside the list is answered `403`. Until now such a
   request only got no CORS headers. Clients that are no browser send no

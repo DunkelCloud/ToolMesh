@@ -590,6 +590,29 @@ for the full narrative and details.
   A DADL can list `array_query` in `requires.features` so that an older
   ToolMesh refuses it instead of sending the old form. See
   [Array query parameters](docs/configuration.md#array-query-parameters).
+- An MCP server backend over HTTP that stops answering on its session
+  without ending it is connected again. Before each reading of its tool
+  list ToolMesh asks the session with a `ping`. A session that answers
+  neither the ping nor the reading that follows, 10 seconds each, nor a
+  call running on it, is closed, after the calls running on it have
+  returned, and the backend is connected anew. A call that ran on the
+  session when it fell silent keeps it until the call has returned, at
+  most until the call's deadline (`TOOLMESH_EXEC_TIMEOUT`), and the session
+  is asked again then: a server that handles one request at a time says
+  nothing while it works on a call. Calls that come later do not keep it.
+  Only what the backend sends counts as an answer; a ping or a call that
+  runs into `TOOLMESH_MCP_TIMEOUT` does not. A server that leaves pings
+  unanswered and answers the reading keeps its session, and its readings
+  get 60 seconds from then on. A reload of `backends.yaml` asks at once,
+  after it has closed sessions: those it replaced, or, when it is refused,
+  those it opened. Until now such a backend stayed silent until it was
+  restarted: every call ran into `TOOLMESH_MCP_TIMEOUT` while the server
+  ran the tool. This happened after a reload with servers that serve all
+  of their sessions over one connection: they answer only the session
+  opened last, and none once any session has been closed, and a reload
+  opens the new session before it closes the old one. The log line
+  `backend did not answer on its session` names the backend. See
+  [Tools that change while ToolMesh runs](docs/configuration.md#tools-that-change-while-toolmesh-runs).
 
 - A policy's refusal in a preflight is no longer logged as the warning
   `policy rejected request`, only at debug level as `policy rejected

@@ -117,6 +117,12 @@ func (a *MCPAdapter) connectOnce(ctx context.Context, client *mcp.Client, entry 
 	return session, scope.cancel, nil
 }
 
+// mcpRequestTimeout returns the setting TOOLMESH_MCP_TIMEOUT: how long a
+// request to an HTTP backend may take, 120 seconds unless it says otherwise.
+func mcpRequestTimeout() time.Duration {
+	return envDuration("TOOLMESH_MCP_TIMEOUT", 120*time.Second)
+}
+
 // sessionTransport sends the HTTP requests of one connection to a backend.
 // Every request ends with the scope of the connection, whatever context the
 // SDK sends it under.

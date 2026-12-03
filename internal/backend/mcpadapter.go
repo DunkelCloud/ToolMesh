@@ -275,6 +275,13 @@ type backendConn struct {
 	session *mcp.ClientSession
 	ended   bool
 	tools   []ToolDescriptor
+	// calls keeps track of the calls on the session in place; it is
+	// replaced with the session (see sessionCalls). closing says that a
+	// session that said nothing is being closed, and no session is opened
+	// until it is (see dropSilentSession). Both are guarded by the adapter
+	// lock.
+	calls   *sessionCalls
+	closing bool
 	// include is the include_tools allow-set, or nil when the backend places
 	// no restriction on its surface. It is built once at registration and
 	// never mutated afterwards — unlike session and tools — so it is safe to
@@ -486,6 +493,12 @@ func (a *MCPAdapter) connectLocked(ctx context.Context, name string, conn *backe
 	if a.isClosed() {
 		return errAdapterClosed
 	}
+	if a.closingSession(conn) {
+		// The watcher connects the backend once the session that said
+		// nothing is closed; a server that serves all of its sessions over
+		// one connection would not answer a session opened before.
+		return errNotConnected
+	}
 	// Close ends an attempt in progress, whoever started it: a backend that
 	// leaves the connect unanswered must not hold up a shutdown.
 	ctx, cancel := context.WithCancel(ctx)
@@ -513,7 +526,7 @@ func (a *MCPAdapter) connectLocked(ctx context.Context, name string, conn *backe
 		return errAdapterClosed
 	}
 	previous := conn.session
-	conn.session, conn.ended = session, false
+	conn.session, conn.ended, conn.calls = session, false, &sessionCalls{}
 	// A session that ends without being closed here, because the backend
 	// went away or no longer knows it, is marked as ended, and the watcher
 	// then connects the backend again without a call having to fail first.
@@ -598,7 +611,7 @@ func (a *MCPAdapter) createHTTPTransport(ctx context.Context, entry BackendEntry
 	httpClient.Transport = &sessionTransport{
 		base:    httpClient.Transport,
 		scope:   ctx,
-		timeout: envDuration("TOOLMESH_MCP_TIMEOUT", 120*time.Second),
+		timeout: mcpRequestTimeout(),
 	}
 
 	// Try SSE transport first (for legacy servers like mcp/everything),
@@ -972,9 +985,10 @@ func (a *MCPAdapter) Execute(ctx context.Context, toolName string, params map[st
 	// the tool list rewrites the one, a reconnect the other.
 	var schema map[string]any
 	var session *mcp.ClientSession
+	var calls *sessionCalls
 	if conn != nil {
 		schema = conn.inputSchema(realTool)
-		session = conn.session
+		session, calls = conn.session, conn.calls
 	}
 	a.mu.RUnlock()
 
@@ -1023,7 +1037,7 @@ func (a *MCPAdapter) Execute(ctx context.Context, toolName string, params map[st
 		"params", params,
 	)
 
-	result, err := session.CallTool(ctx, &mcp.CallToolParams{
+	result, err := calls.call(ctx, session, &mcp.CallToolParams{
 		Name:      realTool,
 		Arguments: params,
 	})
@@ -1050,7 +1064,7 @@ func (a *MCPAdapter) Execute(ctx context.Context, toolName string, params map[st
 			}
 
 			// Retry with the fresh session.
-			result, err = fresh.CallTool(ctx, &mcp.CallToolParams{
+			result, err = a.callsOn(conn, fresh).call(ctx, fresh, &mcp.CallToolParams{
 				Name:      realTool,
 				Arguments: params,
 			})

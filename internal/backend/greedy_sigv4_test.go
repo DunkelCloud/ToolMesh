@@ -140,7 +140,7 @@ func TestStreamingError_SigV4TokenAcrossCut(t *testing.T) {
 	const token = "session-token-of-the-streaming-test" //nolint:gosec // test fixture
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
-		pad := strings.Repeat("x", streamErrorBodyLimit-10)
+		pad := strings.Repeat("x", errorBodyLimit-10)
 		_, _ = w.Write([]byte(pad + r.Header.Get("X-Amz-Security-Token") + "</Error>")) //nolint:gosec // G705: test server
 	}))
 	defer srv.Close()

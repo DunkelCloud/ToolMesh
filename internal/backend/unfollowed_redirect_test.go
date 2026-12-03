@@ -15,14 +15,17 @@
 package backend
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 )
@@ -100,18 +103,7 @@ func TestRESTAdapter_UnfollowedRedirectIsAnError(t *testing.T) {
 					}
 					return
 				}
-				if !result.IsError {
-					t.Fatalf("expected an error result, got %q", text)
-				}
-				if got := result.Metadata[metadataKeyErrorCode]; got != dadl.ErrCodeUnexpectedStatus {
-					t.Errorf("error code = %v, want %q", got, dadl.ErrCodeUnexpectedStatus)
-				}
-				if got := result.Metadata[metadataKeyStatusCode]; got != tt.status {
-					t.Errorf("status = %v, want %d", got, tt.status)
-				}
-				if want := fmt.Sprintf("[%s] HTTP %d", dadl.ErrCodeUnexpectedStatus, tt.status); !strings.Contains(text, want) {
-					t.Errorf("result text = %q, want it to contain %q", text, want)
-				}
+				assertUnexpectedStatus(t, result, tt.status)
 			})
 		}
 	}
@@ -156,13 +148,312 @@ func TestRESTAdapter_UnfollowedRedirectIsNotStreamed(t *testing.T) {
 	if !result.IsError {
 		t.Fatalf("expected an error result, got %q", text)
 	}
-	if want := fmt.Sprintf("HTTP %d", http.StatusFound); !strings.Contains(text, want) {
-		t.Errorf("result text = %q, want it to contain %q", text, want)
-	}
+	assertUnexpectedStatus(t, result, http.StatusFound)
 	if got := uploads.Load(); got != 0 {
 		t.Errorf("file broker received %d upload(s), want none", got)
 	}
 	if got := requests.Load(); got != 1 {
 		t.Errorf("backend saw %d request(s), want 1", got)
+	}
+}
+
+// assertUnexpectedStatus fails the test unless result is the error of a call
+// that ended on an unfollowed status: the code unexpected_status and the
+// status, in the metadata and in the text.
+func assertUnexpectedStatus(t *testing.T, result *ToolResult, status int) {
+	t.Helper()
+	text := resultText(t, result)
+	if !result.IsError {
+		t.Fatalf("expected an error result, got %q", text)
+	}
+	if got := result.Metadata[metadataKeyErrorCode]; got != dadl.ErrCodeUnexpectedStatus {
+		t.Errorf("error code = %v, want %q", got, dadl.ErrCodeUnexpectedStatus)
+	}
+	if got := result.Metadata[metadataKeyStatusCode]; got != status {
+		t.Errorf("status = %v, want %d", got, status)
+	}
+	if want := fmt.Sprintf("[%s] HTTP %d", dadl.ErrCodeUnexpectedStatus, status); !strings.Contains(text, want) {
+		t.Errorf("result text = %q, want it to contain %q", text, want)
+	}
+}
+
+// TestRESTAdapter_UnreplayableRedirectIsAnError covers a 307 that the HTTP
+// client hands back because the request body, a streamed file_url, cannot be
+// sent again: the call fails, and the target of the redirect sees nothing.
+func TestRESTAdapter_UnreplayableRedirectIsAnError(t *testing.T) {
+	fileSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(testHeaderContentType, testContentTypePDF)
+		_, _ = w.Write([]byte("%PDF-1.7 payload of the redirect test"))
+	}))
+	t.Cleanup(fileSrv.Close)
+
+	var requests, landed atomic.Int32
+	backendSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.URL.Path == unfollowedLanding {
+			landed.Add(1)
+			_, _ = w.Write([]byte(sequenceResult))
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set(headerLocation, unfollowedLanding)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+		_, _ = w.Write([]byte(sequenceResult))
+	}))
+	t.Cleanup(backendSrv.Close)
+
+	a := newFileURLAdapter(t, tikaLikeSpec(backendSrv.URL))
+	result, err := a.Execute(context.Background(), testToolExtractText, map[string]any{
+		paramTypeFile: fileSrv.URL + "/report.pdf",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertUnexpectedStatus(t, result, http.StatusTemporaryRedirect)
+	if got := requests.Load(); got != 1 {
+		t.Errorf("backend saw %d request(s), want 1", got)
+	}
+	if got := landed.Load(); got != 0 {
+		t.Errorf("the target of the redirect saw %d request(s), want none", got)
+	}
+}
+
+// TestRESTAdapter_RedirectAfterNotReadyIsAnError covers a tool without an
+// errors block whose not_ready_on retry is answered with a 3xx the client
+// does not follow: the call ends on that answer, as an error.
+func TestRESTAdapter_RedirectAfterNotReadyIsAnError(t *testing.T) {
+	baseURL, requests := sequenceServer(t, http.StatusAccepted, http.StatusFound)
+	a := statsAdapter(t, baseURL, []int{http.StatusAccepted}, nil)
+
+	result, err := a.Execute(context.Background(), testToolStats, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertUnexpectedStatus(t, result, http.StatusFound)
+	if got := requests.Load(); got != 2 {
+		t.Errorf("backend saw %d request(s), want 2", got)
+	}
+}
+
+// TestRESTAdapter_RedirectFromForeignHostIsAnError covers a 3xx that a host
+// on another origin, reached by a followed redirect, answers without a
+// Location: the call fails, and that host's body is not the result.
+func TestRESTAdapter_RedirectFromForeignHostIsAnError(t *testing.T) {
+	var foreignHits atomic.Int32
+	foreign := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		foreignHits.Add(1)
+		w.Header().Set(testHeaderContentType, testContentTypeJSON)
+		w.WriteHeader(http.StatusFound)
+		_, _ = w.Write([]byte(sequenceResult))
+	}))
+	t.Cleanup(foreign.Close)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, foreign.URL+unfollowedLanding, http.StatusFound)
+	}))
+	t.Cleanup(origin.Close)
+
+	auth := dadl.AuthConfig{Type: redirectTestAuthType, Credential: redirectTestCredential, HeaderName: redirectTestHeader}
+	a := redirectTestAdapter(t, origin.URL, auth, foreign.URL)
+	result, err := a.Execute(context.Background(), redirectTestTool, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertUnexpectedStatus(t, result, http.StatusFound)
+	if got := foreignHits.Load(); got != 1 {
+		t.Errorf("foreign host saw %d request(s), want 1", got)
+	}
+}
+
+// errorBodySecret is the value that the error answers of the redaction test
+// carry in their redacted field.
+const errorBodySecret = "s3cr3t-value" //nolint:gosec // test fixture, not a credential
+
+// errorBodyAdapter builds an adapter whose one tool, testToolStats, has the
+// response config rc and no errors block, against a server that answers
+// every request with status and body.
+func errorBodyAdapter(t *testing.T, status int, body []byte, rc *dadl.ResponseConfig) *RESTAdapter {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(testHeaderContentType, testContentTypeJSON)
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+	spec := &dadl.Spec{
+		Spec: testDADLSpecURL,
+		Backend: dadl.BackendDef{
+			Name: testBackendNameAPI, Type: transportTypeREST, BaseURL: srv.URL,
+			Tools: map[string]dadl.ToolDef{
+				testToolStats: {Method: testMethodGET, Path: "/", Response: rc},
+			},
+		},
+	}
+	a, err := NewRESTAdapter(spec, &testCredStore{}, slog.Default(), testRESTOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+// TestRESTAdapter_ErrorBodyHonorsRedact pins DADL spec §9.3 for the error
+// text of a tool without an errors block, which quotes the API's answer: on a
+// tool with response.redact the quote is redacted, or left out when the
+// redaction cannot be applied to it, for an unfollowed 3xx as for a 4xx.
+func TestRESTAdapter_ErrorBodyHonorsRedact(t *testing.T) {
+	redact := []string{"$.token"}
+	jsonBody := []byte(`{"token":"` + errorBodySecret + `","x":1}`)
+	tests := []struct {
+		name      string
+		status    int
+		body      []byte
+		rc        *dadl.ResponseConfig
+		wantCode  string
+		wantQuote string // "" = the body is left out
+	}{
+		{name: "3xx, redact", status: http.StatusMultipleChoices, body: jsonBody,
+			rc: &dadl.ResponseConfig{Redact: redact}, wantCode: dadl.ErrCodeUnexpectedStatus, wantQuote: `"x":1`},
+		{name: "4xx, redact", status: http.StatusNotFound, body: jsonBody,
+			rc: &dadl.ResponseConfig{Redact: redact}, wantCode: dadl.ErrCodeNotFound, wantQuote: `"x":1`},
+		{name: "redact after a transform", status: http.StatusFound, body: jsonBody,
+			rc: &dadl.ResponseConfig{Transform: "{token: .token}", Redact: redact}, wantCode: dadl.ErrCodeUnexpectedStatus},
+		{name: "redact after a result_path", status: http.StatusFound, body: jsonBody,
+			rc: &dadl.ResponseConfig{ResultPath: "$.payload", Redact: redact}, wantCode: dadl.ErrCodeUnexpectedStatus},
+		{name: "redact on a body that is not JSON", status: http.StatusFound, body: []byte("token=" + errorBodySecret),
+			rc: &dadl.ResponseConfig{Redact: redact}, wantCode: dadl.ErrCodeUnexpectedStatus},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := errorBodyAdapter(t, tt.status, tt.body, tt.rc)
+			result, err := a.Execute(context.Background(), testToolStats, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := resultText(t, result)
+			if !result.IsError {
+				t.Fatalf("expected an error result, got %q", text)
+			}
+			if got := result.Metadata[metadataKeyErrorCode]; got != tt.wantCode {
+				t.Errorf("error code = %v, want %q", got, tt.wantCode)
+			}
+			if strings.Contains(text, errorBodySecret) {
+				t.Errorf("result text = %q carries the redacted value", text)
+			}
+			wantQuote := tt.wantQuote
+			if wantQuote == "" {
+				wantQuote = errorBodyWithheld
+			} else if !strings.Contains(text, dadl.RedactedPlaceholder) {
+				t.Errorf("result text = %q, want the placeholder of the redacted value", text)
+			}
+			if !strings.Contains(text, wantQuote) {
+				t.Errorf("result text = %q, want it to contain %q", text, wantQuote)
+			}
+		})
+	}
+
+	// Without response.redact the answer is quoted as it came.
+	a := errorBodyAdapter(t, http.StatusMultipleChoices, jsonBody, nil)
+	result, err := a.Execute(context.Background(), testToolStats, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text := resultText(t, result); !result.IsError || !strings.Contains(text, string(jsonBody)) {
+		t.Errorf("result = %q (error %v), want an error that quotes the answer", text, result.IsError)
+	}
+}
+
+// TestRESTAdapter_ErrorBodyIsCut pins that the error text of a tool without
+// an errors block quotes at most errorBodyLimit bytes of the answer, also the
+// large body of a binary tool, and cuts it between characters.
+func TestRESTAdapter_ErrorBodyIsCut(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		body   []byte
+		rc     *dadl.ResponseConfig
+	}{
+		{name: "binary tool, 3xx", status: http.StatusFound, body: bytes.Repeat([]byte("A"), 1<<20),
+			rc: &dadl.ResponseConfig{Binary: true, ContentType: testContentTypeAudioMPEG}},
+		{name: "5xx", status: http.StatusInternalServerError, body: bytes.Repeat([]byte("B"), 64<<10)},
+		{name: "multi-byte characters across the cut", status: http.StatusBadRequest,
+			body: []byte("x" + strings.Repeat("é", errorBodyLimit))},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := errorBodyAdapter(t, tt.status, tt.body, tt.rc)
+			result, err := a.Execute(context.Background(), testToolStats, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := resultText(t, result)
+			if !result.IsError {
+				t.Fatalf("expected an error result, got %d bytes", len(text))
+			}
+			if len(text) > errorBodyLimit+100 {
+				t.Errorf("error text is %d bytes long, want at most about %d", len(text), errorBodyLimit)
+			}
+			if !strings.HasSuffix(text, "(truncated)") {
+				t.Errorf("error text ends in %q, want a mark of the cut", text[max(0, len(text)-40):])
+			}
+			if !utf8.ValidString(text) {
+				t.Error("error text is cut inside a character")
+			}
+		})
+	}
+}
+
+// TestRESTAdapter_RedirectOnLaterPageIsNoPage pins that a later page of an
+// auto pagination that is answered with a 3xx the client does not follow
+// ends the pagination like a 4xx, without its body in the result.
+func TestRESTAdapter_RedirectOnLaterPageIsNoPage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(testHeaderContentType, testContentTypeJSON)
+		switch r.URL.Query().Get(testParamPage) {
+		case "", "1":
+			_, _ = w.Write([]byte(`[{"id":1},{"id":2}]`))
+		case "2":
+			w.WriteHeader(http.StatusFound)
+			_, _ = w.Write([]byte(`[{"id":99}]`))
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	spec := &dadl.Spec{
+		Spec: testDADLSpecURL,
+		Backend: dadl.BackendDef{
+			Name: testBackendNameAPI, Type: transportTypeREST, BaseURL: srv.URL,
+			Defaults: dadl.DefaultsConfig{
+				Pagination: &dadl.PaginationConfig{
+					Strategy: testParamPage,
+					Request:  dadl.PaginationRequest{PageParam: testParamPage},
+					Behavior: testPaginationAuto,
+					MaxPages: 5,
+				},
+			},
+			Tools: map[string]dadl.ToolDef{
+				testToolStats: {
+					Method: testMethodGET, Path: "/",
+					Params: map[string]dadl.ParamDef{
+						testParamPage: {Type: schemaTypeInteger, In: paramInQuery},
+					},
+				},
+			},
+		},
+	}
+	a, err := NewRESTAdapter(spec, &testCredStore{}, slog.Default(), testRESTOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := a.Execute(context.Background(), testToolStats, map[string]any{testParamPage: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := resultText(t, result)
+	if result.IsError || !strings.Contains(text, `"id":2`) {
+		t.Fatalf("result = %q (error %v), want the first page", text, result.IsError)
+	}
+	if strings.Contains(text, `"id":99`) {
+		t.Errorf("result = %q carries the body of the 3xx page", text)
 	}
 }

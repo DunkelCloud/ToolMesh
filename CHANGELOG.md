@@ -73,8 +73,9 @@ for the full narrative and details.
   `Symbol.species`). The engine does not catch what such a function throws,
   so it left the run as a panic. Where that panic was recovered, the text
   of the thrown value was taken for the error or the log, which runs the
-  script's `toString` once more: one that throws in turn ended the process,
-  and one that did not return went on running after the call had ended.
+  script's `toString` once more: one that throws a value whose text throws
+  as well could end the process, and one that did not return went on
+  running after the call had ended.
   Such a run now fails with an error like any other, lists the calls it
   made, and code that does not return ends at the deadline of the run; a
   composite fails with an error the same way. A panic in a streamed tool

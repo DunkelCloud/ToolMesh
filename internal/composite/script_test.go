@@ -99,15 +99,16 @@ func TestExecute_PanicOfTheEngine(t *testing.T) {
 
 // TestExecute_DeadlineStaysInTheChain: a composite that runs into the end
 // of its time fails with an error that holds the deadline, wherever its
-// code was running: in the script, in a getter of the value it returned or
-// in the toString of the value it threw. A caller tells the timeout from
-// any other failure by it.
+// code was running: in the script, in a getter of the value it returned,
+// in the toString of the value it threw or in a function goja settles a
+// promise with. A caller tells the timeout from any other failure by it.
 func TestExecute_DeadlineStaysInTheChain(t *testing.T) {
 	for _, code := range []string{
 		`for (;;) {}`,
 		`return {get endless() { for (;;) {} }};`,
 		`throw {toString() { for (;;) {} }};`,
 		species(`for (;;) {}`) + ` return 1;`,
+		species(`throw {toString() { for (;;) {} }}`) + ` return 1;`,
 	} {
 		comp := dadl.CompositeDef{Code: code, Timeout: shortTimeout}
 		_, err := Execute(context.Background(), &comp, "late", nil, mockExecutor(nil), map[string]any{})

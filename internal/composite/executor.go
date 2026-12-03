@@ -217,7 +217,10 @@ const noTextForm = "a thrown value without a text form"
 // has neither, and a call stack grown too deep come as a panic there, and
 // the error then says that the value has no text. An interrupt while they
 // run is the error instead. Any other panic, such as a runtime error of Go
-// code they called, is not the script's and goes on (see raisedByGoja).
+// code they called, is not the script's and goes on (see raisedByGoja). An
+// error that is not goja's is returned as it is: it is tied to no script,
+// and when it is the error RunString made of a panic, its text is taken
+// already and its chain holds the reason of an interrupt.
 func ThrownError(thrown any) (err error) {
 	defer func() {
 		switch stop := recover().(type) {
@@ -238,6 +241,9 @@ func ThrownError(thrown any) (err error) {
 	case goja.Value:
 		return errors.New(x.String())
 	case error:
+		if !raisedByGoja(x) {
+			return x
+		}
 		return errors.New(x.Error())
 	default:
 		return fmt.Errorf("%v", x)

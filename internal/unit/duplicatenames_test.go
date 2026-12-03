@@ -32,10 +32,12 @@ import (
 
 // TestLoadUnit_RefusesDuplicateSubBackendNames pins that a unit whose
 // unit.yaml has two backends with one name is not loaded, whatever their
-// transports, and neither is one with a backend name with spaces around it.
-// Until now the later entry replaced the earlier one without a word, so a
-// restriction written in the earlier one (include_tools, allowed_hosts)
-// read as in force while it was not, the same gap backends.yaml closes.
+// transports and also where the list comes from an alias or a merge key,
+// and neither is one with a backend name or a unit name with spaces around
+// it. Until now the later entry replaced the earlier one without a word, so
+// a restriction written in the earlier one (include_tools, allowed_hosts)
+// read as in force while it was not, the same gap backends.yaml closes; and
+// a unit "items " was registered beside a backend "items".
 func TestLoadUnit_RefusesDuplicateSubBackendNames(t *testing.T) {
 	const dadlSrc = `spec: "https://dadl.ai/spec/dadl-spec-v0.1.md"
 backend:
@@ -58,15 +60,17 @@ backend:
 	const js = `function describe() { return { tools: [{ name: "fetch", description: "Fetch", params: {} }] }; }
 async function fetch() { return await api.itemsapi.list_items({}); }
 `
+	const head = "unit: items\nimplementation: ./items.js\n"
 	tests := []struct {
 		name     string
-		backends string
+		unitYAML string
 		wantIs   error
 		want     string
 	}{
 		{
 			name: "two REST backends",
-			backends: `  - name: itemsapi
+			unitYAML: head + `backends:
+  - name: itemsapi
     transport: rest
     dadl: ./items.dadl
     include_tools: [list_items]
@@ -79,7 +83,8 @@ async function fetch() { return await api.itemsapi.list_items({}); }
 		},
 		{
 			name: "REST and MCP backend",
-			backends: `  - name: itemsapi
+			unitYAML: head + `backends:
+  - name: itemsapi
     transport: rest
     dadl: ./items.dadl
   - name: itemsapi
@@ -90,13 +95,57 @@ async function fetch() { return await api.itemsapi.list_items({}); }
 			want:   `"itemsapi" in lines 4 and 7`,
 		},
 		{
-			name: "name with a space around it",
-			backends: `  - name: "itemsapi "
+			// unit.yaml is read without the strict decoder of backends.yaml,
+			// so a spare top-level key can hold the list for an alias.
+			name: "list from an alias",
+			unitYAML: `spare: &list
+  - name: itemsapi
+    transport: rest
+    dadl: ./items.dadl
+    include_tools: [list_items]
+  - name: itemsapi
+    transport: rest
+    dadl: ./items.dadl
+` + head + "backends: *list\n",
+			wantIs: backend.ErrDuplicateBackendName,
+			want:   `"itemsapi" in lines 2 and 6`,
+		},
+		{
+			name: "list from a merge key",
+			unitYAML: head + `<<:
+  backends:
+    - name: itemsapi
+      transport: rest
+      dadl: ./items.dadl
+      include_tools: [list_items]
+    - name: itemsapi
+      transport: rest
+      dadl: ./items.dadl
+`,
+			wantIs: backend.ErrDuplicateBackendName,
+			want:   `"itemsapi" in lines 5 and 9`,
+		},
+		{
+			name: "backend name with a space around it",
+			unitYAML: head + `backends:
+  - name: "itemsapi "
     transport: rest
     dadl: ./items.dadl
 `,
 			wantIs: backend.ErrBackendNameSpaces,
 			want:   `line 4: name has spaces around it: "itemsapi "`,
+		},
+		{
+			name: "unit name with a space around it",
+			unitYAML: `implementation: ./items.js
+unit: "items "
+backends:
+  - name: itemsapi
+    transport: rest
+    dadl: ./items.dadl
+`,
+			wantIs: backend.ErrBackendNameSpaces,
+			want:   `line 2: unit name has spaces around it: "items "`,
 		},
 	}
 	for _, tt := range tests {
@@ -105,7 +154,7 @@ async function fetch() { return await api.itemsapi.list_items({}); }
 			files := map[string]string{
 				"items.dadl": dadlSrc,
 				"items.js":   js,
-				"unit.yaml":  "unit: items\nimplementation: ./items.js\nbackends:\n" + tt.backends,
+				"unit.yaml":  tt.unitYAML,
 			}
 			for file, content := range files {
 				if err := os.WriteFile(filepath.Join(dir, file), []byte(content), 0o600); err != nil {

@@ -17,6 +17,7 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/config"
 	"github.com/DunkelCloud/ToolMesh/internal/credentials"
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
+	"github.com/DunkelCloud/ToolMesh/internal/unit"
 )
 
 // A backends.yaml with two entries of one name does not start: buildBackends
@@ -132,5 +134,66 @@ backends:
 				t.Errorf("error = %q, want it to name the lines: %q", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+// TestCredentialOwners_SameNameInUnitShares pins what the documentation
+// states for one name in two files: a backend of a unit.yaml with the name
+// of a backends.yaml entry is not refused, and both read the credentials of
+// that name, each with the restrictions of its own entry. A unit backend
+// with a name of its own does not read them.
+func TestCredentialOwners_SameNameInUnitShares(t *testing.T) {
+	dir := t.TempDir()
+	dadlSrc := strings.Replace(scopeDADL, "credential: other_token", "credential: api_token", 1)
+	dadlSrc = strings.Replace(dadlSrc, "path: https://uploads.elsewhere.example/v1/files", "path: /files", 1)
+	writeReloadFiles(t, dir, map[string]string{
+		"api.dadl": dadlSrc,
+		reloadConfig: `
+backends:
+  - name: api
+    transport: rest
+    dadl: api.dadl
+    include_tools: [get_ping]
+`,
+	})
+	backendsPath := filepath.Join(dir, reloadConfig)
+	unitsDir := filepath.Join(dir, "units")
+	js := `function describe() { return { tools: [{ name: "ping", description: "Ping", params: {} }] }; }
+async function ping() { return null; }
+`
+	unitDirs := map[string]string{}
+	for unitName, subName := range map[string]string{"shared": "api", "own": "api-unit"} {
+		unitDir := filepath.Join(unitsDir, unitName)
+		if err := os.MkdirAll(unitDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		writeReloadFiles(t, unitDir, map[string]string{
+			"impl.js":   js,
+			"unit.yaml": "unit: " + unitName + "\nimplementation: ./impl.js\nbackends:\n  - name: " + subName + "\n    transport: rest\n    dadl: api.dadl\n",
+		})
+		unitDirs[unitName] = unitDir
+	}
+	owners := dadl.NewCredentialOwners(credentialOwnerNames(backendsPath, unitsDir)...)
+	creds := credentials.NewEmbeddedStore()
+
+	named := make(map[string]backend.ToolBackend)
+	_, refused := loadRESTBackendsInto(named, backendsPath, dir, nil, creds, owners, nil, quietLogger(), nil, nil, nil, nil)
+	if _, ok := named["api"]; !ok || len(refused) > 0 {
+		t.Fatalf("backends.yaml entry api not loaded beside a unit backend api; refused = %v", refused)
+	}
+
+	res, err := unit.LoadUnit(context.Background(), unitDirs["shared"], dir, creds, owners, nil, quietLogger())
+	if err != nil {
+		t.Fatalf("unit with a backend named like a backends.yaml entry: %v", err)
+	}
+	res.Adapter.Close()
+
+	res, err = unit.LoadUnit(context.Background(), unitDirs["own"], dir, creds, owners, nil, quietLogger())
+	if err == nil {
+		res.Adapter.Close()
+		t.Fatal("a unit backend with a name of its own read the credentials of the entry api")
+	}
+	if !strings.Contains(err.Error(), "api_token") {
+		t.Errorf("error = %q, want it to name the credential api_token", err)
 	}
 }

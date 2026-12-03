@@ -30,7 +30,7 @@ var ErrDuplicateBackendName = errors.New("entries share a name")
 
 // ErrBackendNameSpaces is the error CheckBackendNames, and with it
 // UnmarshalBackendConfig, wraps when the name of an entry starts or ends
-// with white space.
+// with white space. The unit loader wraps it for such a unit name.
 var ErrBackendNameSpaces = errors.New("name has spaces around it")
 
 // entryNameKey is the key of a backends entry that holds its name.
@@ -59,6 +59,14 @@ const entryNameKey = "name"
 // namespaces ignore: "api" and "api " would be two backends that both own
 // the credentials of "api", each with only its own restrictions. Such a
 // name is refused; a tool name should not contain white space anyway.
+//
+// The check covers one list. A backend of a unit.yaml may have the name of
+// a backends.yaml entry or of a backend of another unit: it is a backend of
+// its own, private to its unit, so neither replaces the other. It shares the
+// credential namespace of that name, though: both read its credentials,
+// each with only the restrictions of its own entry. That is how a unit uses
+// the credentials of a backend; a unit backend with a name of its own reads
+// them only where its entry lists them.
 //
 // The caller has decoded the document already, so a document this function
 // cannot read is not expected. It is refused rather than passed, so that no

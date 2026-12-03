@@ -17,12 +17,17 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/DunkelCloud/ToolMesh/internal/backend"
 	"github.com/DunkelCloud/ToolMesh/internal/config"
+	"github.com/DunkelCloud/ToolMesh/internal/executor"
 )
 
 // decodeJSONMap unmarshals a JSON object string into a map, failing the test on
@@ -106,6 +111,39 @@ func TestServer_MCP_ToolsCall_JSONFallback(t *testing.T) {
 	}
 	if _, ok := resp["result"].(map[string]any); !ok {
 		t.Errorf("missing result object: %v", resp["result"])
+	}
+}
+
+// panickingTestBackend is a backend whose every call panics.
+type panickingTestBackend struct{ mockTestBackend }
+
+func (*panickingTestBackend) Execute(context.Context, string, map[string]any) (*backend.ToolResult, error) {
+	panic("backend fault")
+}
+
+// A panic in a call on the SSE path is the call's error. Before, the call
+// ran on a goroutine of its own without recovery, out of the reach of
+// PanicRecovery, and the panic ended the process.
+func TestServer_MCP_ToolsCall_SSEPanic(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	mb := &panickingTestBackend{}
+	exec := executor.New(nil, nil, mb, nil, nil, 120*time.Second, logger, nil, nil)
+	srv := NewServer(NewHandler(exec, mb, nil, "", nil, logger, false), &config.Config{APIKey: testAPIKey}, logger, nil, nil, nil, nil, nil, nil)
+	mux := http.NewServeMux()
+	srv.SetupRoutes(mux)
+
+	body := `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"test:tool","arguments":{}}}`
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/mcp", strings.NewReader(body))
+	authorize(req)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	resp := decodeJSONMap(t, extractSSEData(t, w.Body.String()))
+	rpcErr, ok := resp["error"].(map[string]any)
+	if !ok || rpcErr["code"] != float64(-32603) {
+		t.Errorf("response = %v, want an internal error", resp)
 	}
 }
 

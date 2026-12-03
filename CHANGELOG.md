@@ -613,6 +613,84 @@ for the full narrative and details.
   opens the new session before it closes the old one. The log line
   `backend did not answer on its session` names the backend. See
   [Tools that change while ToolMesh runs](docs/configuration.md#tools-that-change-while-toolmesh-runs).
+- The arguments of a `toolmesh.*` call in `execute_code` reach the gate,
+  the backend and the audit trail as JSON values. `NaN`, `Infinity`, a
+  `BigInt`, a `BigInt64Array` or `BigUint64Array`, an `ArrayBuffer`, a
+  `Symbol`, a function, a `Promise`, a `Proxy` and an object, `Map` or
+  `Set` that contains itself are refused before the gate: the call is not
+  made, and the script gets an error that names the path to the value, such
+  as `toolmesh.svc_store: argument "ids[1]" is NaN, which JSON cannot
+  carry; the call was not made`. So are arguments of more than 1,000,000
+  values or nested more than 1,000 levels deep, and a first argument that is
+  not a plain object, such as an array or a `Proxy`. Until now `NaN` for a
+  string parameter was sent as the text `NaN` and the call was missing from
+  the SQLite audit store, a `NaN` in an array failed the call, a first
+  argument that was not a plain object was dropped and the call made
+  without arguments, and the conversion of a `Map` or `Set` that contained
+  itself did not end. A typed array such as the `Uint8Array` that
+  `TextEncoder.encode` returns is passed as the list of numbers it holds;
+  until now the gate and the API got it as base64 text. A `Date` is passed
+  as the text its `toJSON` gives. A script's return value without a JSON
+  form ends the run with an error that names the path to the value, and the
+  calls the script made are still listed; until now the whole response was
+  the error `marshal results: json: unsupported value: NaN`. A getter of the
+  return value that still runs when the run's time is up ends the run like
+  any timeout, with the calls listed; until now the request ended with an
+  internal error. See [Code Mode](docs/architecture.md#1-code-mode).
+- In `execute_code`, a tool's result and what `toolmesh.discover()` and
+  `toolmesh.describe()` return reach the script as its own objects and
+  arrays, the members of an object in the order of their names. Until now
+  they were Go maps and slices: a value the script stored into one was
+  converted on the spot, which did not end for a `Map` or `Set` that
+  contains itself, and the members came in no fixed order. `TextDecoder`
+  no longer converts the argument of `decode` before it knows that it is an
+  `ArrayBuffer` or a view onto one, for the same reason. An object with a
+  `buffer` but without `byteOffset` and `byteLength`, or whose offset and
+  length reach past its buffer, is refused with an error; until now the
+  request ended with an internal error.
+- The type coercion of a tool with a TypeScript definition refuses a text
+  that reads as `NaN` or an infinite number, such as `"NaN"` or
+  `"Infinity"`, for a number parameter, in `execute_code` and in a direct
+  tool call. Until now it became that number and reached the gate and the
+  backend.
+- The SQLite audit store writes an entry whose parameters, child events or
+  modifications have no JSON encoding as they stand: a `NaN` or infinite
+  number is written as the text `"NaN"`, `"+Inf"` or `"-Inf"`. Until now
+  such an entry was lost, and the log said only `failed to record audit
+  entry`. The audit entry of a call holds its arguments as the gate and the
+  backend see them, after the check against the tool's declaration (defaults
+  filled in, a number for a string parameter as its text); until now it held
+  them as the caller sent them. A policy's change to them is recorded in the
+  entry's modifications, as before. In such a lossy copy, a part that the
+  field holds in many places is copied in full the first time; copies of it
+  beyond 10,000 values are written as the text `"[truncated]"`.
+- In `execute_code`, a call refused for want of a hint proof ends the run
+  also when the runtime made it rather than the script: as a promise
+  reaction such as `p.then(toolmesh.svc_write)`, as a getter of the return
+  value or of another call's arguments, as an iterator or as the `toString`
+  of a value the script threw. No call is made after it, also not the call
+  whose arguments hold the getter. Until now such a run reported success,
+  or the error the runtime went on to, without the hint and its proof.
+  Reading a `Map` of the return value no longer runs the promise reactions
+  the script left pending.
+- A getter of the return value of a composite tool or a unit that throws,
+  or still runs when its time is up, is the error of the call. Until now
+  the request ended with an internal error.
+- A script of `execute_code`, a composite tool or a unit whose promise is
+  rejected with a value that has no text, such as `Object.create(null)` or
+  an object whose `toString` throws, ends with the error `promise rejected:
+  a thrown value without a text form`; `execute_code` lists the calls the
+  script made. Until now the request ended with an internal error, and over
+  a stream (`Accept: text/event-stream`) it ended the ToolMesh process.
+- A script of `execute_code` or a composite tool that throws a `Proxy`
+  outside the function its code is wrapped in, such as a revoked one or one
+  whose `getPrototypeOf` trap throws, ends with the error of the script;
+  `execute_code` lists the calls the script made. Until now the runtime ran
+  the trap after the script had ended, and the request ended with an
+  internal error.
+- A panic during a tool call that is answered as a stream (`Accept:
+  text/event-stream`) is the error of the call, a JSON-RPC internal error
+  as on the buffered path. Until now it ended the ToolMesh process.
 
 - A policy's refusal in a preflight is no longer logged as the warning
   `policy rejected request`, only at debug level as `policy rejected

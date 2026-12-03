@@ -410,6 +410,32 @@ for the full narrative and details.
 
 ### Fixed
 
+- The arguments of a `toolmesh.*` call in `execute_code` reach the gate,
+  the backend and the audit trail as JSON values. `NaN`, `Infinity`, a
+  `BigInt`, a `BigInt64Array` or `BigUint64Array`, an `ArrayBuffer`, a
+  function, a `Promise`, a `Proxy` and an object that contains itself are
+  refused before the gate: the call is not made, and the script gets an
+  error that names the path to the value, such as `toolmesh.svc_store:
+  argument "ids[1]" is NaN, which JSON cannot carry; the call was not
+  made`. Until now `NaN` for a string parameter was sent as the text `NaN`
+  and the call was missing from the SQLite audit store, and a `NaN` in an
+  array failed the call. A typed array such as the `Uint8Array` that
+  `TextEncoder.encode` returns is passed as the list of numbers it holds;
+  until now the gate and the API got it as base64 text. A `Date` is passed
+  as the text its `toJSON` gives. A script's return value without a JSON
+  form ends the run with an error that names the path to the value, and the
+  calls the script made are still listed; until now the whole response was
+  the error `marshal results: json: unsupported value: NaN`. See
+  [Code Mode](docs/architecture.md#1-code-mode).
+- The SQLite audit store writes an entry whose parameters, child events or
+  modifications have no JSON encoding as they stand: a `NaN` or infinite
+  number is written as the text `"NaN"`, `"+Inf"` or `"-Inf"`. Until now
+  such an entry was lost, and the log said only `failed to record audit
+  entry`. The audit entry of a call holds its arguments as the gate and the
+  backend see them, after the check against the tool's declaration (defaults
+  filled in, a number for a string parameter as its text); until now it held
+  them as the caller sent them. A policy's change to them is recorded in the
+  entry's modifications, as before.
 - A policy's refusal in a preflight is no longer logged as the warning
   `policy rejected request`, only at debug level as `policy rejected
   preflight`. Until now one overview of `tell_me_my_rights` wrote a warning

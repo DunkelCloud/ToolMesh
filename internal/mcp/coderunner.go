@@ -521,16 +521,11 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 				panic(rt.NewGoError(fmt.Errorf("execute_code: %w", ctx.Err())))
 			}
 
-			// Extract params from the JS call
-			var toolParams map[string]any
-			if len(call.Arguments) > 0 {
-				exported := call.Arguments[0].Export()
-				if m, ok := exported.(map[string]any); ok {
-					toolParams = m
-				}
-			}
-			if toolParams == nil {
-				toolParams = make(map[string]any)
+			// Extract params from the JS call, as JSON values: the gate, the
+			// backend and the audit trail see the same arguments.
+			toolParams, err := scriptArgs(call)
+			if err != nil {
+				panic(rt.NewGoError(argumentRefused(sn, err)))
 			}
 
 			r.logger.DebugContext(ctx, "execute_code dispatching",
@@ -677,11 +672,9 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 			if ctx.Err() != nil {
 				panic(rt.NewGoError(fmt.Errorf("execute_code: %w", ctx.Err())))
 			}
-			params := map[string]any{}
-			if len(call.Arguments) > 0 {
-				if m, ok := call.Arguments[0].Export().(map[string]any); ok {
-					params = m
-				}
+			params, err := scriptArgs(call)
+			if err != nil {
+				panic(rt.NewGoError(argumentRefused(mn, err)))
 			}
 			result := mfn(ctx, params)
 			entry := map[string]any{logKeyTool: mn, resultKeyResult: result}
@@ -766,6 +759,15 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 		outcome = failedOutcome(ctx)
 		return r.errorResult(results, console),
 			fmt.Errorf("execute_code: %w", err)
+	}
+	// The return value as JSON. One without a JSON form, such as NaN, ends
+	// the run with an error that names the path to it; the calls the
+	// script made are listed in full, since their projection is missing.
+	if retVal != nil {
+		if retVal, err = scriptJSON(retVal); err != nil {
+			return r.errorResult(results, console),
+				fmt.Errorf("execute_code: return value %w", err)
+		}
 	}
 
 	// The script ran to completion. Each failed tool call it saw was handed

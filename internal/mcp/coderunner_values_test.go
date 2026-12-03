@@ -1,0 +1,362 @@
+// Copyright 2026 Dunkel Cloud GmbH
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/DunkelCloud/ToolMesh/internal/audit"
+	"github.com/DunkelCloud/ToolMesh/internal/backend"
+	"github.com/DunkelCloud/ToolMesh/internal/dadl"
+	"github.com/DunkelCloud/ToolMesh/internal/executor"
+	"github.com/DunkelCloud/ToolMesh/internal/gate"
+)
+
+// Fixture names of the argument value tests: a REST backend with a tool
+// that takes a string in the query and one that takes an array in the body.
+const (
+	avBackend = "valuesvc"
+	avLookup  = "valuesvc_lookup"
+	avStore   = "valuesvc_store"
+	avTerm    = "term"
+	avCodes   = "codes"
+	avAfter   = "after-refusal"
+	avInQuery = "query"
+)
+
+// avPolicy refuses a value of codes that is not a list, the form the
+// argument is declared with.
+const avPolicy = `if (ctx.phase === "pre" && ctx.tool === "valuesvc_store" && !Array.isArray(ctx.params.codes)) {
+	throw "codes must be a list";
+}`
+
+// avScript makes the call under test, catches what it throws, then makes
+// one call that is fine and returns the message it caught.
+const avScript = `let refused = "";
+try { await %s; } catch (e) { refused = String(e && e.message !== undefined ? e.message : e); }
+await toolmesh.valuesvc_lookup({term: "after-refusal"});
+return refused;`
+
+// avFixture is a code runner over the pipeline with a REST backend and the
+// SQLite audit store, and the requests the API received.
+type avFixture struct {
+	ctx    context.Context
+	runner *CodeRunner
+	store  *audit.SQLiteStore
+
+	mu   sync.Mutex
+	sent []string
+}
+
+func newAVFixture(t *testing.T, withPolicy bool) *avFixture {
+	t.Helper()
+	f := &avFixture{ctx: testCtx()}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		line := r.Method + " " + r.URL.Path
+		if r.URL.RawQuery != "" {
+			line += "?" + r.URL.RawQuery
+		}
+		if b := strings.TrimSpace(string(body)); b != "" {
+			line += " " + b
+		}
+		f.mu.Lock()
+		f.sent = append(f.sent, line)
+		f.mu.Unlock()
+		w.Header().Set(ecHeaderCT, ecContentJSON)
+		_, _ = w.Write([]byte(`{"stored":true}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	spec := &dadl.Spec{
+		Spec: "https://dadl.ai/spec/dadl-spec-v0.2.md",
+		Backend: dadl.BackendDef{
+			Name: avBackend, Type: "rest", BaseURL: srv.URL,
+			Tools: map[string]dadl.ToolDef{
+				"lookup": {Method: http.MethodGet, Path: "/lookup", Params: map[string]dadl.ParamDef{
+					avTerm: {Type: ecTypeString, In: avInQuery, Required: true},
+				}},
+				"store": {Method: http.MethodPost, Path: "/store", Params: map[string]dadl.ParamDef{
+					avCodes: {Type: jsonTypeArray, In: "body", Required: true},
+				}},
+			},
+		},
+	}
+	logger := handlerTestLogger()
+	adapter, err := backend.NewRESTAdapter(spec, nil, logger, backend.RESTAdapterOptions{AllowPrivateURL: true, Unbound: true})
+	if err != nil {
+		t.Fatalf("NewRESTAdapter: %v", err)
+	}
+	cb := backend.NewCompositeBackend(map[string]backend.ToolBackend{avBackend: adapter})
+
+	policies := t.TempDir()
+	if withPolicy {
+		if err := os.WriteFile(filepath.Join(policies, "values.js"), []byte(avPolicy), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g, err := gate.New(policies, logger)
+	if err != nil {
+		t.Fatalf("gate.New: %v", err)
+	}
+	f.store, err = audit.NewSQLiteStore(t.TempDir(), 90)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	t.Cleanup(func() { _ = f.store.Close() })
+
+	exec := executor.New(nil, nil, cb, gate.NewPipeline([]gate.Evaluator{g}), f.store, 10*time.Second, logger, nil, nil)
+	f.runner = NewHandler(exec, cb, nil, "", nil, logger, false).codeRunner
+	return f
+}
+
+// requests returns the requests the API received, as "METHOD path?query body".
+func (f *avFixture) requests() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.sent)
+}
+
+// audited returns the audit entries as "tool params status", oldest first.
+func (f *avFixture) audited(t *testing.T) []string {
+	t.Helper()
+	entries, err := f.store.Query(f.ctx, audit.AuditFilter{})
+	if err != nil {
+		t.Fatalf("audit query: %v", err)
+	}
+	out := make([]string, 0, len(entries))
+	for i := len(entries) - 1; i >= 0; i-- {
+		params, _ := json.Marshal(entries[i].Params)
+		out = append(out, entries[i].Tool+" "+string(params)+" "+entries[i].Status)
+	}
+	return out
+}
+
+// TestCodeMode_ArgumentsWithoutJSONForm runs a call whose arguments hold a
+// value JSON has no form for, or a typed array, against a REST backend with
+// the SQLite audit store, without and with a gate policy. NaN is refused
+// before the gate with the path to it, so nothing is sent; a typed array is
+// sent as the list of numbers it holds. Every request the API received has
+// its audit entry, with the arguments as the gate and the API saw them.
+//
+// Before, toolmesh.valuesvc_lookup({term: NaN}) sent /lookup?term=NaN and
+// left no audit entry, and a NaN in an array or a Uint8Array reached the gate
+// and the API as something else than the script passed.
+func TestCodeMode_ArgumentsWithoutJSONForm(t *testing.T) {
+	const (
+		afterRequest = "GET /lookup?term=" + avAfter
+		afterAudit   = avLookup + ` {"term":"` + avAfter + `"} success`
+	)
+	cases := []struct {
+		name    string
+		call    string
+		refusal string
+		sent    []string
+		audited []string
+	}{
+		{
+			name:    "NaN in a string parameter",
+			call:    "toolmesh.valuesvc_lookup({term: NaN})",
+			refusal: `toolmesh.valuesvc_lookup: argument "term" is NaN, which JSON cannot carry; the call was not made`,
+			sent:    []string{afterRequest},
+			audited: []string{afterAudit},
+		},
+		{
+			name:    "NaN in an array parameter",
+			call:    "toolmesh.valuesvc_store({codes: [1, NaN]})",
+			refusal: `toolmesh.valuesvc_store: argument "codes[1]" is NaN, which JSON cannot carry; the call was not made`,
+			sent:    []string{afterRequest},
+			audited: []string{afterAudit},
+		},
+		{
+			name:    "Infinity in an array parameter",
+			call:    "toolmesh.valuesvc_store({codes: [-1 / 0]})",
+			refusal: `toolmesh.valuesvc_store: argument "codes[0]" is -Infinity, which JSON cannot carry; the call was not made`,
+			sent:    []string{afterRequest},
+			audited: []string{afterAudit},
+		},
+		{
+			name:    "typed array",
+			call:    "toolmesh.valuesvc_store({codes: new Uint8Array([1, 2, 3])})",
+			sent:    []string{`POST /store {"codes":[1,2,3]}`, afterRequest},
+			audited: []string{avStore + ` {"codes":[1,2,3]} success`, afterAudit},
+		},
+	}
+
+	for _, withPolicy := range []bool{false, true} {
+		for _, tc := range cases {
+			name := tc.name
+			if withPolicy {
+				name += " with a policy"
+			}
+			t.Run(name, func(t *testing.T) {
+				f := newAVFixture(t, withPolicy)
+				code := strings.Replace(avScript, "%s", tc.call, 1)
+				res, err := f.runner.Execute(f.ctx, code)
+				if err != nil {
+					t.Fatalf("execute_code: %v", err)
+				}
+				text := ecResultText(t, res)
+				if res.IsError {
+					t.Fatalf("execute_code failed: %s", text)
+				}
+				var entries []map[string]json.RawMessage
+				if err := json.Unmarshal([]byte(text), &entries); err != nil {
+					t.Fatalf("decode %s: %v", text, err)
+				}
+				var refusal string
+				if err := json.Unmarshal(entries[len(entries)-1][resultKeyReturn], &refusal); err != nil {
+					t.Fatalf("return value of %s: %v", text, err)
+				}
+
+				if !strings.Contains(refusal, tc.refusal) || (tc.refusal == "" && refusal != "") {
+					t.Errorf("script caught %q, want %q", refusal, tc.refusal)
+				}
+				if got := f.requests(); !slices.Equal(got, tc.sent) {
+					t.Errorf("API received %q, want %q", got, tc.sent)
+				}
+				if got := f.audited(t); !slices.Equal(got, tc.audited) {
+					t.Errorf("audit has %q, want %q", got, tc.audited)
+				}
+				if calls := len(entries) - 1; calls != len(tc.audited) {
+					t.Errorf("the result lists %d calls, the audit %d", calls, len(tc.audited))
+				}
+			})
+		}
+	}
+}
+
+// TestCodeMode_ReturnValueWithoutJSONForm pins that a return value JSON has
+// no form for ends the run with an error that names the path to the value,
+// and that the calls the script made are still listed. Before, the whole
+// response was the error "marshal results: json: unsupported value: NaN".
+func TestCodeMode_ReturnValueWithoutJSONForm(t *testing.T) {
+	f := newAVFixture(t, false)
+
+	res, err := f.runner.Execute(f.ctx, `await toolmesh.valuesvc_lookup({term: "avg"}); return {stats: {avg: 0 / 0}};`)
+	if err == nil || !strings.Contains(err.Error(), `return value "stats.avg" is NaN, which JSON cannot carry`) {
+		t.Fatalf("error = %v, want the NaN named by its path", err)
+	}
+	if res == nil {
+		t.Fatal("the calls the script made are not listed")
+	}
+	var entries []map[string]any
+	if err := json.Unmarshal([]byte(ecResultText(t, res)), &entries); err != nil {
+		t.Fatalf("decode listing: %v", err)
+	}
+	if len(entries) != 1 || entries[0][logKeyTool] != avLookup || entries[0][resultKeyResult] == nil {
+		t.Errorf("listing = %v, want the call in full", entries)
+	}
+
+	if _, err := f.runner.Execute(f.ctx, `return [1, Infinity];`); err == nil ||
+		!strings.Contains(err.Error(), `return value "[1]" is Infinity`) {
+		t.Errorf("error without calls = %v, want the Infinity named by its path", err)
+	}
+
+	res, err = f.runner.Execute(f.ctx, `return {bytes: new Uint8Array([7, 8])};`)
+	if err != nil {
+		t.Fatalf("typed array return value: %v", err)
+	}
+	if got := ecResultText(t, res); got != `{"bytes":[7,8]}` {
+		t.Errorf("typed array return value = %s, want the list of numbers", got)
+	}
+}
+
+// TestCodeMode_ArgumentValues pins how values of a script reach a tool, for
+// backend tools and built-in tools alike: as JSON values, or refused with
+// the path to the value.
+func TestCodeMode_ArgumentValues(t *testing.T) {
+	cases := []struct {
+		name    string
+		prelude string
+		args    string
+		want    string // the arguments the tool received, as JSON
+		refused string // the error the call ends with instead
+	}{
+		{name: "date", args: "{when: new Date(Date.UTC(2026, 11, 3, 10, 4, 5, 6))}", want: `{"when":"2026-12-03T10:04:05.006Z"}`},
+		{name: "invalid date", args: "{when: new Date(NaN)}", want: `{"when":null}`},
+		{name: "date beyond year 9999", args: "{when: new Date(Date.UTC(10000, 0, 1))}", want: `{"when":"+010000-01-01T00:00:00.000Z"}`},
+		{name: "Float32Array", args: "{f: new Float32Array([0.5, -2])}", want: `{"f":[0.5,-2]}`},
+		{name: "Int16Array", args: "{i: new Int16Array([-1, 300])}", want: `{"i":[-1,300]}`},
+		{name: "Uint8ClampedArray", args: "{c: new Uint8ClampedArray([300, 4])}", want: `{"c":[255,4]}`},
+		{name: "TextEncoder bytes", args: `{b: new TextEncoder().encode("hi")}`, want: `{"b":[104,105]}`},
+		{name: "DataView", args: "{d: new DataView(new ArrayBuffer(2))}", want: `{"d":{}}`},
+		{name: "object used twice", prelude: "const x = {a: 1};", args: "{p: x, q: [x]}", want: `{"p":{"a":1},"q":[{"a":1}]}`},
+		{name: "value toolmesh.describe returned", prelude: `const d = toolmesh.describe("test_bar");`, args: "{tool: d.name, list: [d]}", want: `"tool":"test_bar"`},
+		{name: "NaN in a nested key", args: `{filter: {"content-type": [1, NaN]}}`, refused: `argument "filter['content-type'][1]" is NaN`},
+		{name: "Infinity", args: "{limit: Infinity}", refused: `argument "limit" is Infinity`},
+		{name: "NaN in a Float64Array", args: "{f: new Float64Array([1, NaN])}", refused: `argument "f[1]" is NaN`},
+		{name: "BigInt", args: "{n: 10n}", refused: `argument "n" is a BigInt`},
+		{name: "BigInt64Array", args: "{n: new BigInt64Array(2)}", refused: `argument "n" is a BigInt64Array`},
+		{name: "BigUint64Array", args: "{n: new BigUint64Array(1)}", refused: `argument "n" is a BigUint64Array`},
+		{name: "ArrayBuffer", args: "{buf: new ArrayBuffer(4)}", refused: `argument "buf" is an ArrayBuffer`},
+		{name: "function", args: "{fn: () => 1}", refused: `argument "fn" is a function`},
+		{name: "class", args: "{c: class Point {}}", refused: `argument "c" is a function`},
+		{name: "Promise", args: "{p: Promise.resolve(1)}", refused: `argument "p" is a Promise; await it`},
+		{name: "Proxy", args: "{p: new Proxy({}, {})}", refused: `argument "p" is a Proxy`},
+		{name: "object that contains itself", prelude: "const o = {a: 1}; o.loop = o;", args: "{o}", refused: `argument "o.loop" contains itself`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mb := &codeRunnerTestBackend{}
+			runner := newTestCodeRunner(t, mb)
+			var metaParams map[string]any
+			runner.metaTools = map[string]metaTool{
+				"probe_meta": func(_ context.Context, params map[string]any) *backend.ToolResult {
+					metaParams = params
+					return &backend.ToolResult{Content: []any{map[string]any{contentKeyType: contentKeyText, contentKeyText: "{}"}}}
+				},
+			}
+
+			for _, fn := range []string{"test_foo", "probe_meta"} {
+				mb.calls = nil
+				metaParams = nil
+				_, err := runner.Execute(testCtx(), tc.prelude+"\nawait toolmesh."+fn+"("+tc.args+"); return 1;")
+				if tc.refused != "" {
+					if err == nil || !strings.Contains(err.Error(), "toolmesh."+fn+": "+tc.refused) {
+						t.Errorf("%s: error = %v, want %q", fn, err, tc.refused)
+					}
+					if len(mb.calls) != 0 || metaParams != nil {
+						t.Errorf("%s: the call was made", fn)
+					}
+					continue
+				}
+				if err != nil {
+					t.Fatalf("%s: %v", fn, err)
+				}
+				received := metaParams
+				if fn == "test_foo" && len(mb.calls) == 1 {
+					received = mb.calls[0].Params
+				}
+				got, err := json.Marshal(received)
+				if err != nil || !strings.Contains(string(got), tc.want) {
+					t.Errorf("%s received %s (%v), want %s", fn, got, err, tc.want)
+				}
+			}
+		})
+	}
+}

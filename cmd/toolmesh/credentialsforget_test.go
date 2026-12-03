@@ -134,7 +134,7 @@ backend:
 		t.Fatalf("newUserCredentialSetup = %v, %v", setup, err)
 	}
 	named := make(map[string]backend.ToolBackend)
-	loadRESTBackendsInto(named, backendsPath, dir, nil, credentials.NewEmbeddedStore(), nil, nil, quietLogger(), nil, nil, nil, setup)
+	loadRESTBackendsInto(named, readBackendsFile(t, backendsPath), dir, nil, credentials.NewEmbeddedStore(), nil, nil, quietLogger(), nil, nil, nil, setup)
 	reg := &userBackendRegistry{}
 	reg.set(named)
 	rest, ok := reg.get(pageBackend)

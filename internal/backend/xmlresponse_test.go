@@ -554,7 +554,7 @@ func TestRESTAdapter_XMLResponse_EchoedTokenErrorRedacted(t *testing.T) {
 		// below $.Result; behind result_path $.Result the path starts at $.
 		extra string
 	}{
-		{"no errors block", `      redact: ["$.Result%s"]`},
+		{"without an errors block", `      redact: ["$.Result%s"]`},
 		{"errors path that misses", `      redact: ["$.Result%s"]
     errors:
       message_path: $.Error.Message`},

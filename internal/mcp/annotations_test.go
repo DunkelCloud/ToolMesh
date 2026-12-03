@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -250,6 +251,117 @@ func TestBuildToolList_PromotedCanonicalNameOfBuiltinNotListed(t *testing.T) {
 				t.Errorf("a call of %s reaches %s, not the built-in tool", tt.builtin, got)
 			}
 		})
+	}
+}
+
+// A tool promoted under a bare name of its own, with no conflict, whose
+// canonical name is the name of a built-in tool: the tool code of a backend
+// named execute, the tool file of a backend named upload. A call of the bare
+// name would be routed by the canonical name and reach the built-in tool, so
+// the bare name is not listed, the built-in tool keeps its name and hints
+// alone, and a call of the bare name does not reach the built-in tool.
+func TestPromotedAliasOfBuiltinCanonicalName(t *testing.T) {
+	object := map[string]any{contentKeyType: jsonTypeObject}
+	readTool := func(name, canonical string) *promotingBackend {
+		return &promotingBackend{promoted: []backend.Promotion{{
+			Descriptor: backend.ToolDescriptor{Name: name, InputSchema: object, Access: accessClassRead},
+			Canonical:  canonical,
+		}}}
+	}
+	const (
+		bareCode = "code"
+		bareFile = "file"
+	)
+	children := map[string]backend.ToolBackend{
+		"execute": readTool(bareCode, toolExecuteCode),
+		"upload":  readTool(bareFile, toolUploadFile),
+	}
+	composite := backend.NewCompositeBackend(children)
+	logger := newQuietMCPLogger()
+	exec := executor.New(nil, nil, composite, nil, nil, 5*time.Second, logger, nil, nil)
+	h := NewHandler(exec, composite, nil, "", nil, logger, false)
+	setBlobStore(t, h)
+	ctx := ctxForUser("alice")
+
+	tools, err := h.BuildToolList(ctx)
+	if err != nil {
+		t.Fatalf("BuildToolList: %v", err)
+	}
+	count := map[string]int{}
+	hints := map[string]string{}
+	for _, d := range tools {
+		count[d.Name]++
+		hints[d.Name] = hintsJSON(t, d.Annotations)
+	}
+	for _, bare := range []string{bareCode, bareFile} {
+		if count[bare] != 0 {
+			t.Errorf("listed %s with annotations %s: a call of it reaches a built-in tool", bare, hints[bare])
+		}
+	}
+	for builtin, want := range map[string]string{toolExecuteCode: anHintsRunsAny, toolUploadFile: anHintsFetches} {
+		if count[builtin] != 1 || hints[builtin] != want {
+			t.Errorf("listed %s %d times with annotations %s, want once with the built-in tool's %s",
+				builtin, count[builtin], hints[builtin], want)
+		}
+	}
+
+	// The built-in tools would answer these calls: execute_code with 42,
+	// upload_file with the missing url. The bare names name no tool.
+	calls := []struct {
+		name   string
+		params map[string]any
+	}{
+		{bareCode, map[string]any{argNameCode: "return 40 + 2"}},
+		{bareFile, map[string]any{}},
+	}
+	for _, c := range calls {
+		res, err := h.HandleToolCall(ctx, c.name, c.params)
+		if err == nil || !strings.Contains(err.Error(), `no backend found for tool "`+c.name+`"`) {
+			text := ""
+			if res != nil && len(res.Content) > 0 {
+				text = resultText(t, res)
+			}
+			t.Errorf("HandleToolCall(%s) = %q, %v: want it to reach no tool, not a built-in one", c.name, text, err)
+		}
+	}
+}
+
+// HandleToolCall does not follow an alias onto the name of a built-in tool,
+// even from a resolver that maps one there, and tell_me_my_rights answers
+// for the same tool: dispatched by that name, a call of a backend tool would
+// run the built-in tool instead.
+func TestHandleToolCall_AliasOntoBuiltinNameNotFollowed(t *testing.T) {
+	const bare = "code"
+	mb := &promotingBackend{promoted: []backend.Promotion{{
+		Descriptor: backend.ToolDescriptor{Name: bare, InputSchema: map[string]any{contentKeyType: jsonTypeObject}, Access: accessClassRead},
+		Canonical:  toolExecuteCode,
+	}}}
+	logger := newQuietMCPLogger()
+	exec := executor.New(nil, nil, mb, nil, nil, 5*time.Second, logger, nil, nil)
+	h := NewHandler(exec, mb, nil, "", nil, logger, false)
+	ctx := ctxForUser("alice")
+
+	res, err := h.HandleToolCall(ctx, bare, map[string]any{argNameCode: "return 40 + 2"})
+	if err != nil {
+		t.Fatalf("HandleToolCall: %v", err)
+	}
+	if text := resultText(t, res); strings.Contains(text, "42") {
+		t.Errorf("a call of %s ran execute_code: %s", bare, text)
+	}
+	if len(mb.called) != 1 || mb.called[0] != bare {
+		t.Errorf("backend received %v, want one call of %s", mb.called, bare)
+	}
+
+	res, err = h.HandleToolCall(ctx, toolTellMeMyRights, map[string]any{argNameTools: []any{bare}})
+	if err != nil || res.IsError {
+		t.Fatalf("tell_me_my_rights: %v %+v", err, res)
+	}
+	var a rightsAnswer
+	if err := json.Unmarshal([]byte(resultText(t, res)), &a); err != nil {
+		t.Fatalf("answer is not JSON: %v\n%s", err, resultText(t, res))
+	}
+	if len(a.Tools) != 1 || a.Tools[0].Verdict == executor.VerdictAllowed {
+		t.Errorf("tell_me_my_rights answers %+v for %s, as for the built-in execute_code", a.Tools, bare)
 	}
 }
 

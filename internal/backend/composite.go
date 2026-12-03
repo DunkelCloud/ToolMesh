@@ -745,11 +745,13 @@ func (c *CompositeBackend) BackendSummaries() []BackendInfo {
 // a WARN log once per canonical name so operators can see that their
 // expose_tools configuration triggered the fallback.
 //
-// A promotion whose final name is still the name of a built-in tool is
-// dropped, with a WARN once per canonical name: its canonical name is itself
-// such a name (the tool code of a unit or backend named execute is
-// execute_code), so there is no name left to list it under, and a call of
-// the name reaches the built-in tool.
+// A promotion whose canonical name is the name of a built-in tool (the tool
+// code of a unit or backend named execute is execute_code) is dropped,
+// whatever its bare name, with a WARN once per canonical name: a call of
+// it, under its bare name as well, is routed by the canonical name and
+// reaches the built-in tool, so there is no name left to list it under.
+// [CompositeBackend.ResolveAlias] therefore never returns the name of a
+// built-in tool for a name it was not given.
 //
 // Returns Promotions in their resolved form so the handler can advertise
 // Descriptor directly. Use [CompositeBackend.ResolveAlias] to translate the
@@ -817,11 +819,13 @@ func (c *CompositeBackend) PromotedTools() []Promotion {
 			p.Descriptor.Name = p.Canonical
 			c.warnPromotedName(builtinAliasWarning, bareName, p.Canonical)
 		}
-		// The canonical name of a unit's promotion, and the one a conflict
-		// demotes to, can itself be the name of a built-in tool. Listed under
-		// it, the tool would stand next to the built-in one with other hints,
-		// for calls that reach the built-in tool.
-		if IsBuiltinToolName(p.Descriptor.Name) {
+		// The canonical name can itself be the name of a built-in tool: the
+		// tool code of a backend or unit named execute is execute_code. A
+		// call of the tool is routed by that name and reaches the built-in
+		// tool, whatever name the tool would be listed under: the canonical
+		// name (a unit's promotion, a demoted one) or the bare one, which
+		// ResolveAlias maps onto the canonical name.
+		if IsBuiltinToolName(p.Canonical) {
 			c.warnPromotedName(builtinCanonicalWarning, bareName, p.Canonical)
 			continue
 		}

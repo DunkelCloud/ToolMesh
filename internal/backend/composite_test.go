@@ -487,13 +487,47 @@ func TestCompositeBackend_PromotedTools_BuiltinNameDemoted(t *testing.T) {
 
 // A promotion whose canonical name is itself the name of one of ToolMesh's
 // own tools has no name left to be listed under: the tool code of a unit
-// named execute (a unit promotes under its canonical name), or the bare name
-// file of a backend named upload that a conflict demotes to upload_file.
-// Listed, it would stand next to the built-in tool with other hints, for
-// calls that reach the built-in tool; it is not promoted, and the log says
-// so once.
+// named execute (a unit promotes under its canonical name), the bare name
+// code of a backend named execute, which ResolveAlias would map onto
+// execute_code, or the bare name file of a backend named upload that a
+// conflict demotes to upload_file. Listed, it would stand next to the
+// built-in tool with other hints, or under its bare name, for calls that
+// reach the built-in tool; it is not promoted, and the log says so once.
 func TestCompositeBackend_PromotedTools_CanonicalBuiltinNameDropped(t *testing.T) {
 	const other = "other"
+	for name := range builtinToolNames {
+		t.Run("alias/"+name, func(t *testing.T) {
+			var buf bytes.Buffer
+			backendName, bare, _ := strings.Cut(name, "_")
+			b := &promoterStub{
+				stubBackend: stubBackend{name: backendName},
+				promoted: []Promotion{{
+					Descriptor: ToolDescriptor{Name: bare, Description: bare, Access: accessRead},
+					Canonical:  name,
+				}},
+			}
+			c := NewCompositeBackend(map[string]ToolBackend{backendName: b})
+			c.SetLogger(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+
+			for range 3 {
+				if got := c.PromotedTools(); len(got) != 0 {
+					t.Fatalf("promoted %+v, want none", got)
+				}
+			}
+			if got := c.ResolveAlias(bare); got != bare {
+				t.Errorf("ResolveAlias(%q) = %q: the bare name must not reach the built-in tool", bare, got)
+			}
+			if got := c.ResolveAlias(name); got != name {
+				t.Errorf("ResolveAlias(%q) = %q: the name must keep reaching the built-in tool", name, got)
+			}
+			if n := strings.Count(buf.String(), builtinCanonicalWarning); n != 1 {
+				t.Errorf("warning logged %d times, want once:\n%s", n, buf.String())
+			}
+			if !strings.Contains(buf.String(), "canonical_name="+name) {
+				t.Errorf("warning does not name %s:\n%s", name, buf.String())
+			}
+		})
+	}
 	for name := range builtinToolNames {
 		t.Run("unit/"+name, func(t *testing.T) {
 			var buf bytes.Buffer

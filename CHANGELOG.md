@@ -195,7 +195,10 @@ for the full narrative and details.
   that occurs once; a `transform` sees the answer as converted, so on a
   tool with `redact` the elements it iterates belong in `xml_arrays`. With
   `auth.type: sigv4` the session token is also searched for in the
-  converted error answer, where character references are decoded.
+  converted error answer, where character references are decoded, also
+  on streamed downloads; an error answer replaced by its converted form
+  this way has the tool's `redact` paths applied before anything quotes
+  it.
   Document type declarations are refused, so no entity is expanded;
   nesting depth and the number of elements are bounded. `format` and
   `xml_arrays` under `defaults.response` apply also to tools with a

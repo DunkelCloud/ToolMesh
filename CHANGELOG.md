@@ -175,6 +175,16 @@ for the full narrative and details.
   `url` (`?api_key=...`) reached the log that way whenever the backend
   could not be reached. The lines now name scheme, host and path. The
   error a caller gets and the audit entry were already free of it.
+- The error of a REST call that failed on a status outside `2xx`, on a
+  tool without an `errors` block, quoted the API's whole answer and passed
+  `response.redact` by: a field that the DADL redacts in results reached
+  the caller there as the API sent it. The quote is now redacted with the
+  tool's paths, or left out when they cannot be applied to it (an answer
+  that is not JSON or larger than 64 KiB, or a tool with `result_path` or
+  `transform`, whose result the paths refer to). It is also cut at 4 KiB;
+  a binary tool could put up to 100 MB of an answer into the error
+  text. See
+  [Requests to REST backends](docs/configuration.md#requests-to-rest-backends).
 
 ### Added
 
@@ -549,9 +559,20 @@ for the full narrative and details.
 - The first retry of a REST call waits `errors.retry_strategy.initial_delay`
   like every later one, and `max_retries` is the number of retries. Until
   now the first retry went out at once, and one request more than declared
-  was sent.
+  was sent. A call that keeps failing now sends the API one request fewer;
+  the waits add up to the same time as before.
 - A REST call that ends on a terminal error after a retry reports the
   message of that response, not of the first one.
+- A REST tool without an `errors` block passed a `3xx` that ToolMesh did
+  not follow, such as `304 Not Modified` or a redirect without a `Location`
+  header, on as its result, with the body of that response. Such a call now
+  fails with the error code `unexpected_status`, as it already did on a tool
+  with an `errors` block and as DADL spec v0.2 section 8 requires. A
+  streamed binary response with such a status is no longer stored as the
+  file, and the error of a streamed binary call that fails now carries its
+  error code too. A later page of an `auto` pagination with such a status
+  ends the pagination, as a `4xx` there does, instead of adding its body
+  to the result. See [Requests to REST backends](docs/configuration.md#requests-to-rest-backends).
 - Embedded authorization: closing the engine while a check was in flight,
   or right after one, could panic inside OpenFGA (`sync: WaitGroup is reused
   before previous Wait has returned`). ToolMesh closes the engine when it

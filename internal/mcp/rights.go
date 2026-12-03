@@ -316,12 +316,8 @@ func (h *Handler) preflight(ctx context.Context, uc *userctx.UserContext, all, l
 	// name that is no sandbox name.
 	var byCanonical map[string]backend.ToolDescriptor
 	for i, n := range names {
-		name := n
-		direct := false // a name that is no sandbox name
-		if h.aliasResolver != nil {
-			name = h.aliasResolver.ResolveAlias(name)
-			direct = name != n
-		}
+		name := h.resolveAlias(n)
+		direct := name != n // a name that is no sandbox name
 		direct = direct || name != sanitizeName(name)
 		if h.offersBuiltinTool(name) {
 			at[i] = builtinTool

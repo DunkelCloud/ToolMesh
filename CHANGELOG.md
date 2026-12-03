@@ -434,9 +434,9 @@ for the full narrative and details.
   `tools/list` carried the name twice, and a call of the name reached the
   promoted tool instead of the built-in one. A promoted tool whose full
   name is itself the name of a built-in tool, such as the tool `code` of a
-  unit named `execute`, is no longer listed, and the log warns once: until
-  now `tools/list` carried the name twice, while a call of it reached the
-  built-in tool. See
+  backend or unit named `execute`, is no longer listed, and the log warns
+  once: until now `tools/list` listed it as `code`, or as a second
+  `execute_code`, while a call of it reached the built-in tool. See
   [Tool annotations](docs/configuration.md#tool-annotations).
 
 - A policy's refusal in a preflight is no longer logged as the warning

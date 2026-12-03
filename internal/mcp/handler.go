@@ -184,6 +184,24 @@ func (h *Handler) offersBuiltinTool(name string) bool {
 	return h.isBuiltinTool(name)
 }
 
+// resolveAlias maps the name of a promoted tool to its canonical
+// "<backend>_<tool>" name and returns any other name unchanged. A canonical
+// name that is the name of a built-in tool is not followed: dispatched by
+// it, the call would reach the built-in tool instead of the promoted one.
+// The composite promotes no such tool; the check keeps any other resolver
+// from turning a call of a backend tool into one of a built-in tool such as
+// execute_code.
+func (h *Handler) resolveAlias(name string) string {
+	if h.aliasResolver == nil {
+		return name
+	}
+	canonical := h.aliasResolver.ResolveAlias(name)
+	if canonical != name && backend.IsBuiltinToolName(canonical) {
+		return name
+	}
+	return canonical
+}
+
 // HandleToolCall processes a single tool call through the execution pipeline.
 func (h *Handler) HandleToolCall(ctx context.Context, toolName string, params map[string]any) (result *backend.ToolResult, err error) {
 	h.logger.InfoContext(ctx, "handling tool call", logKeyTool, toolName)
@@ -197,15 +215,14 @@ func (h *Handler) HandleToolCall(ctx context.Context, toolName string, params ma
 	// aliases registered, so the resolver is a no-op for them: the
 	// composite lists a tool promoted under such a name under its
 	// canonical name, and does not promote one whose canonical name is
-	// such a name (backend.IsBuiltinToolName).
-	if h.aliasResolver != nil {
-		if canonical := h.aliasResolver.ResolveAlias(toolName); canonical != toolName {
-			h.logger.DebugContext(ctx, "resolved promoted tool alias",
-				"alias", toolName,
-				"canonical", canonical,
-			)
-			toolName = canonical
-		}
+	// such a name (backend.IsBuiltinToolName). No alias resolves onto
+	// such a name either (see resolveAlias).
+	if canonical := h.resolveAlias(toolName); canonical != toolName {
+		h.logger.DebugContext(ctx, "resolved promoted tool alias",
+			"alias", toolName,
+			"canonical", canonical,
+		)
+		toolName = canonical
 	}
 
 	// Instrument only the built-in meta-tools here. Real tool calls — both

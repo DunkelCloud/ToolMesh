@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Parameters of the query array tests.
@@ -83,6 +84,10 @@ func TestValidateParams_QueryArrays(t *testing.T) {
 	}{
 		{name: "required array with an element", params: base(nil)},
 		{name: "required array with null and an element", params: base(map[string]any{qaRequired: []any{nil, qaElem}})},
+		// An empty string is an element, as "" is a value of a required
+		// string: the pair goes out with an empty value.
+		{name: "required array with an empty string", params: base(map[string]any{qaRequired: []any{""}})},
+		{name: "required array with an empty string and null", params: base(map[string]any{qaRequired: []any{"", nil}})},
 		{name: "required empty array", params: base(map[string]any{qaRequired: []any{}}), missing: []string{qaRequired},
 			message: `missing required parameter "ids[]"`},
 		{name: "required array of null", params: base(map[string]any{qaRequired: []any{nil}}), missing: []string{qaRequired}},
@@ -143,6 +148,84 @@ func TestValidateParams_QueryArrays(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), c.message) {
 				t.Errorf("message = %s, want it to contain %q", err, c.message)
+			}
+		})
+	}
+}
+
+// TestParse_QueryArrayDefaults pins that a DADL is refused when it is
+// loaded if a query parameter's array default could not go out the way a
+// caller's array does: the gate sees the default in place of an omitted
+// value, and a default the request builder refuses would make every such
+// call fail after the gate let it through. A composite's parameters carry
+// no `in:`, so the same declarations load there.
+func TestParse_QueryArrayDefaults(t *testing.T) {
+	const (
+		emptyRequired = "is required, but its default holds no element other than null"
+		badDefault    = "has a default that cannot go into a query: "
+	)
+	tooMany := "type: array\ndefault: [" + strings.TrimSuffix(strings.Repeat("a, ", MaxQueryArrayElements+1), ", ") + "]"
+	cases := []struct {
+		name    string
+		decl    string
+		wantErr string
+	}{
+		{"optional with elements", "type: array\ndefault: [a, 1, true]", ""},
+		{"optional and empty", "type: array\ndefault: []", ""},
+		{"optional with only null", "type: array\ndefault: [null]", ""},
+		{"required with an element", "type: array\nrequired: true\ndefault: [a]", ""},
+		{"required with null and an element", "type: array\nrequired: true\ndefault: [null, a]", ""},
+		{"required with an empty string", "type: array\nrequired: true\ndefault: [\"\"]", ""},
+		{"elements up to the limit", strings.Replace(tooMany, "[a, ", "[", 1), ""},
+		{"quoted date", "type: array\ndefault: [\"2026-01-31\"]", ""},
+		{"required and empty", "type: array\nrequired: true\ndefault: []", emptyRequired},
+		{"required with only null", "type: array\nrequired: true\ndefault: [null, null]", emptyRequired},
+		{"nested array", "type: array\ndefault: [a, [b]]", badDefault + "element 1 is of type array"},
+		{"object element", "type: array\ndefault: [{a: 1}]", badDefault + "element 0 is of type object"},
+		{"unquoted date", "type: array\ndefault: [2026-01-31]", badDefault + "element 0 is of type time.Time"},
+		{"elements beyond the limit", tooMany, badDefault + "an array in a query takes at most 1000 elements, got 1001"},
+		{"file_url with an array", "type: file_url\ndefault: [a]", "is declared file_url, but its default is an array"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := ParseBytes([]byte(declYAML(c.decl, false)))
+			switch {
+			case c.wantErr == "" && err != nil:
+				t.Fatalf("refused: %v", err)
+			case c.wantErr != "" && err == nil:
+				t.Fatalf("accepted, want an error with %q", c.wantErr)
+			case c.wantErr != "" && (!strings.Contains(err.Error(), c.wantErr) || !strings.Contains(err.Error(), `tool "list_things": parameter "p"`)):
+				t.Errorf("error %q does not name the tool, the parameter and %q", err, c.wantErr)
+			}
+			if _, err := ParseBytes([]byte(declYAML(c.decl, true))); err != nil {
+				t.Errorf("composite refused: %v", err)
+			}
+		})
+	}
+}
+
+// TestQueryListProblem_ElementRule pins the element rule the parser, the
+// argument check and the request builder share: strings, numbers, booleans
+// and null pass, anything else names the first element that does not.
+func TestQueryListProblem_ElementRule(t *testing.T) {
+	date := time.Date(2026, 1, 31, 0, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		list any
+		want string
+	}{
+		{"scalars and null", []any{"", "a", 1, 2.5, true, json.Number("7"), nil}, ""},
+		{"typed slice", []string{"a", "b"}, ""},
+		{"no elements", []any{}, ""},
+		{"date", []any{"a", date}, "element 1 is of type time.Time"},
+		{"nested typed slice", []any{[]string{"a"}}, "element 0 is of type array"},
+		{"map", []any{map[string]string{"a": "b"}}, "element 0 is of type object"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := QueryListProblem(c.list)
+			if (c.want == "" && got != "") || (c.want != "" && !strings.HasPrefix(got, c.want)) {
+				t.Errorf("QueryListProblem = %q, want %q", got, c.want)
 			}
 		})
 	}

@@ -1689,11 +1689,15 @@ func escapeGreedyPathValue(name, value string, trailingSlash bool) (string, erro
 // name and value, so there the elements go out sorted.
 //
 // dadl.ValidateParams refuses what has no form in a query before the gate:
-// an array for a parameter of another type, an element that is an array or
-// an object, more than dadl.MaxQueryArrayElements elements, and a required
-// array without an element that is not nil. The first three are checked
-// here again for values that did not pass it, such as a declared default;
-// the call then fails instead of sending Go's rendering of the value.
+// an array for a parameter of another type, an element that is not a
+// string, number, boolean or null, more than dadl.MaxQueryArrayElements
+// elements, and a required array without an element that is not nil. The
+// parser refuses a declared default of that kind when the DADL is loaded.
+// All four are checked here again, with the same element rule
+// (dadl.QueryListProblem), for a value that passed neither check, such as
+// the default of a spec that was not parsed; the call then fails instead
+// of sending Go's rendering of the value, or a request without a required
+// filter.
 func (a *RESTAdapter) buildQuery(tool *dadl.ToolDef, params map[string]any) (string, error) {
 	type queryParam struct {
 		prefix string // the escaped name with "=", the sort key
@@ -1715,6 +1719,9 @@ func (a *RESTAdapter) buildQuery(tool *dadl.ToolDef, params map[string]any) (str
 		values, err := queryParamValues(name, def.Type, val)
 		if err != nil {
 			return "", err
+		}
+		if def.Required && len(values) == 0 {
+			return "", fmt.Errorf("required query parameter %q: the array holds no element other than null, so the request would go out without it", name)
 		}
 		entries = append(entries, queryParam{prefix: url.QueryEscape(name) + "=", values: values})
 	}
@@ -1741,20 +1748,15 @@ func queryParamValues(name, declaredType string, val any) ([]string, error) {
 	if !strings.EqualFold(declaredType, schemaTypeArray) {
 		return nil, fmt.Errorf("query parameter %q is declared %s, but its value is an array; only a parameter declared array goes out as one pair per element", name, declaredType)
 	}
-	list := reflect.ValueOf(val)
-	if n := list.Len(); n > dadl.MaxQueryArrayElements {
-		return nil, fmt.Errorf("query parameter %q: an array in a query takes at most %d elements, got %d", name, dadl.MaxQueryArrayElements, n)
+	if problem := dadl.QueryListProblem(val); problem != "" {
+		return nil, fmt.Errorf("query parameter %q: %s", name, problem)
 	}
+	list := reflect.ValueOf(val)
 	values := make([]string, 0, list.Len())
 	for i := range list.Len() {
-		elem := list.Index(i).Interface()
-		if elem == nil {
-			continue
+		if elem := list.Index(i).Interface(); elem != nil {
+			values = append(values, formatScalarParam(elem))
 		}
-		if isListValue(elem) || reflect.ValueOf(elem).Kind() == reflect.Map {
-			return nil, fmt.Errorf("query parameter %q: element %d is an array or object, but a query carries only strings, numbers and booleans", name, i)
-		}
-		values = append(values, formatScalarParam(elem))
 	}
 	return values, nil
 }

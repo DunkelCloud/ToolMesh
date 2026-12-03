@@ -39,6 +39,7 @@ const (
 	aqToolList    = "list_records"
 	aqCodeA       = "x1"
 	aqCodeB       = "y2"
+	aqWantCodeA   = "codes%5B%5D=x1"
 	aqWantCodesAB = "codes%5B%5D=x1&codes%5B%5D=y2"
 	aqWantIDsAB   = "ids=x1&ids=y2"
 	aqHeaderPages = "X-Total-Pages"
@@ -70,7 +71,7 @@ func TestBuildQuery_ArrayValues(t *testing.T) {
 		{"array under a name with brackets", map[string]any{aqParamCodes: []any{aqCodeA, aqCodeB}}, aqWantCodesAB},
 		{"element order kept", map[string]any{aqParamIDs: []any{aqCodeB, aqCodeA}}, "ids=y2&ids=x1"},
 		{"repeated element kept", map[string]any{aqParamIDs: []any{aqCodeA, aqCodeA}}, "ids=x1&ids=x1"},
-		{"one element", map[string]any{aqParamCodes: []any{aqCodeA}}, "codes%5B%5D=x1"},
+		{"one element", map[string]any{aqParamCodes: []any{aqCodeA}}, aqWantCodeA},
 		{"empty array sends nothing", map[string]any{aqParamIDs: []any{}}, ""},
 		{"nil element skipped", map[string]any{aqParamIDs: []any{aqCodeA, nil, aqCodeB}}, aqWantIDsAB},
 		{"only nil elements send nothing", map[string]any{aqParamIDs: []any{nil}}, ""},

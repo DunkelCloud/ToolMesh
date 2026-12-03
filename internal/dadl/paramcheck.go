@@ -175,7 +175,9 @@ func (e *ParamError) Unwrap() error {
 // satisfies required on its own — the runtime fills the value in, so the
 // caller need not. An `in: query` array counts as supplied only with an
 // element that is not null: [] and [null] send no pair, and the runtime
-// does not put a default in their place.
+// does not put a default in their place. An empty string is an element
+// like any other: [""] is supplied and goes out as the name with an empty
+// value, as "" is supplied for a required string.
 func ValidateParams(toolName string, declared map[string]ParamDef, params map[string]any) error {
 	return validateParams(toolName, declared, params, true)
 }
@@ -226,7 +228,7 @@ func validateParams(toolName string, declared map[string]ParamDef, params map[st
 			continue
 		}
 		if queryList {
-			if problem := queryListProblem(val); problem != "" {
+			if problem := QueryListProblem(val); problem != "" {
 				queryValue[name] = problem
 			}
 		}
@@ -263,11 +265,13 @@ func validateParams(toolName string, declared map[string]ParamDef, params map[st
 	}
 }
 
-// queryListProblem says why the list val cannot go into a query as one pair
+// QueryListProblem says why the list val cannot go into a query as one pair
 // per element, or returns "" when it can: it has at most
 // [MaxQueryArrayElements] elements, and each is a string, number, boolean
-// or null.
-func queryListProblem(val any) string {
+// or null. [ValidateParams] applies it to a caller's array, the parser to a
+// declared default, and the request builder to whatever value it sends, so
+// all three refuse the same values.
+func QueryListProblem(val any) string {
 	list := reflect.ValueOf(val)
 	if n := list.Len(); n > MaxQueryArrayElements {
 		return fmt.Sprintf("an array in a query takes at most %d elements, got %d", MaxQueryArrayElements, n)
@@ -746,6 +750,12 @@ const paramTypeFile = "file"
 // that tests it would see whatever the caller sent. A default of another
 // type than its parameter, such as "false" for a boolean, would reach the
 // policy and the API in a form no caller is allowed to send.
+//
+// An array default of an `in: query` parameter must also be one a caller
+// could send (see [queryDefaultProblem]). The gate sees the default in
+// place of an omitted value, and the request builder refuses it only when
+// the call is made, so such a declaration would load and every call that
+// leaves the parameter out would fail after the gate let it through.
 func validateParamDecls(where string, params map[string]ParamDef) error {
 	names := make([]string, 0, len(params))
 	for name := range params {
@@ -762,8 +772,33 @@ func validateParamDecls(where string, params map[string]ParamDef) error {
 		case p.Default != nil && !valueFitsType(p.Type, p.Default):
 			return fmt.Errorf("%s: parameter %q is declared %s, but its default is %s", where, name, p.Type, defaultKind(p.Default))
 		}
+		if problem := queryDefaultProblem(p); problem != "" {
+			return fmt.Errorf("%s: parameter %q %s", where, name, problem)
+		}
 	}
 	return nil
+}
+
+// queryDefaultProblem says why the declared default of an `in: query`
+// parameter cannot stand in for an omitted value, or returns "" when it
+// can or is no array: an array default needs a parameter declared array,
+// must pass [QueryListProblem], and for a required parameter must hold an
+// element that is not null, since [] and [null] send no pair and do not
+// satisfy required (see [ValidateParams]).
+func queryDefaultProblem(p ParamDef) string {
+	if p.In != paramInQuery || !isList(p.Default) {
+		return ""
+	}
+	if p.Type != jsTypeArray {
+		return fmt.Sprintf("is declared %s, but its default is an array; in a query only a parameter declared array takes one", p.Type)
+	}
+	if problem := QueryListProblem(p.Default); problem != "" {
+		return "has a default that cannot go into a query: " + problem
+	}
+	if p.Required && !listHasValue(p.Default) {
+		return "is required, but its default holds no element other than null, so it would send no pair"
+	}
+	return ""
 }
 
 // defaultKind says what kind of value a default is, for the message about

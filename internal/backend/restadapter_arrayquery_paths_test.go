@@ -17,6 +17,7 @@ package backend
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"io"
 	"log/slog"
 	"net/http"
@@ -24,7 +25,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/DunkelCloud/ToolMesh/internal/blob"
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 )
 
@@ -100,8 +103,124 @@ func TestExecute_RequiredArrayQueryParamEmpty(t *testing.T) {
 	if err != nil || result.IsError {
 		t.Fatalf("Execute with one element: %v %v", err, result)
 	}
-	if got := srv.seen(); !slices.Equal(got, []string{"codes%5B%5D=x1"}) {
+	if got := srv.seen(); !slices.Equal(got, []string{aqWantCodeA}) {
 		t.Errorf("queries = %q, want the one element", got)
+	}
+
+	// An empty string is an element, as "" is a value of a required
+	// string: the pair goes out with an empty value, and a gate policy
+	// sees the [""] the caller sent.
+	for _, val := range [][]any{{""}, {"", nil}} {
+		normalized, err := a.ValidateToolParams(aqToolDelete, map[string]any{aqParamCodes: val})
+		if err != nil {
+			t.Fatalf("ValidateToolParams(%q): %v", val, err)
+		}
+		result, err := a.Execute(context.Background(), aqToolDelete, normalized)
+		if err != nil || result.IsError {
+			t.Fatalf("Execute(%q): %v %v", val, err, result)
+		}
+	}
+	if got, want := srv.seen(), []string{aqWantCodeA, "codes%5B%5D=", "codes%5B%5D="}; !slices.Equal(got, want) {
+		t.Errorf("queries = %q, want %q", got, want)
+	}
+}
+
+// TestExecute_UnparsedQueryArrayDefaultRefused pins the request builder's
+// backstop for an array default of a spec built without the parser, which
+// refuses such a declaration when it loads a DADL (see dadl's
+// TestParse_QueryArrayDefaults): a required array whose default sends no
+// pair, a nested element and an element without a query form (a date)
+// fail the call, whether it comes through the gate with the default filled
+// in or straight to Execute, and no request is sent.
+func TestExecute_UnparsedQueryArrayDefaultRefused(t *testing.T) {
+	const (
+		toolEmpty  = "delete_with_empty_default"
+		toolNested = "list_with_nested_default"
+		toolDate   = "list_with_date_default"
+	)
+	date := time.Date(2026, 1, 31, 0, 0, 0, 0, time.UTC)
+	withDefault := func(method string, required bool, def []any) dadl.ToolDef {
+		return dadl.ToolDef{Method: method, Path: testPathItems, Params: map[string]dadl.ParamDef{
+			aqParamCodes: {Type: aqTypeArray, In: paramInQuery, Required: required, Default: def},
+		}}
+	}
+	var srv arrayQueryServer
+	spec := &dadl.Spec{
+		Spec: testDADLSpecURL,
+		Backend: dadl.BackendDef{
+			Name: testBackendNameAPI, Type: transportTypeREST, BaseURL: srv.start(t),
+			Tools: map[string]dadl.ToolDef{
+				toolEmpty:  withDefault(http.MethodDelete, true, []any{nil}),
+				toolNested: withDefault(testMethodGET, false, []any{aqCodeA, []any{aqCodeB}}),
+				toolDate:   withDefault(testMethodGET, false, []any{date}),
+			},
+		},
+	}
+	a, err := NewRESTAdapter(spec, &testCredStore{}, slog.New(slog.NewTextHandler(io.Discard, nil)), testRESTOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tool := range []string{toolEmpty, toolNested, toolDate} {
+		t.Run(tool, func(t *testing.T) {
+			calls := map[string]map[string]any{"without the gate": {}}
+			if normalized, err := a.ValidateToolParams(tool, map[string]any{}); err == nil {
+				calls["through the gate"] = normalized
+			}
+			// Through the gate the default arrives as an argument and the
+			// argument check answers with an error result; without it the
+			// request builder fails the call.
+			for how, args := range calls {
+				result, err := a.Execute(context.Background(), tool, args)
+				if err == nil && !result.IsError {
+					t.Errorf("%s: result = %s, want the call to fail", how, resultText(t, result))
+				}
+			}
+		})
+	}
+	if got := srv.seen(); len(got) != 0 {
+		t.Fatalf("the API got %q, want no request", got)
+	}
+}
+
+// TestExecute_BlobHandleInArrayQueryParam pins that a tm-blob handle as an
+// element of a query array is resolved as it is for a scalar query
+// parameter: an element with #url goes out as the broker URL, one with
+// #base64 as the file's base64 text, each as a pair of its own, and an
+// element without a format fragment fails the call without a request.
+func TestExecute_BlobHandleInArrayQueryParam(t *testing.T) {
+	var srv arrayQueryServer
+	a := newArrayQueryAdapter(t, srv.start(t), false)
+	store, err := blob.NewStore(t.TempDir(), "http://broker.local", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.SetBlobStore(store)
+	id, _, err := store.PutNamed(strings.NewReader(jpegContent), "image/jpeg", "scan.jpg", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := a.Execute(context.Background(), aqToolList, map[string]any{
+		aqParamCodes: []any{blob.Handle(id) + "#url", aqCodeA, blob.Handle(id) + "#base64"},
+	})
+	if err != nil || result.IsError {
+		t.Fatalf("Execute: %v %v", err, result)
+	}
+	want := url.Values{aqParamCodes: {store.URL(id), aqCodeA, base64.StdEncoding.EncodeToString([]byte(jpegContent))}}
+	if got := srv.seen(); len(got) != 1 || got[0] != want.Encode() {
+		t.Errorf("queries = %q, want [%q]", got, want.Encode())
+	}
+
+	result, err = a.Execute(context.Background(), aqToolList, map[string]any{aqParamCodes: []any{aqCodeA, blob.Handle(id)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.IsError || !strings.Contains(resultText(t, result), "explicit format fragment") {
+		t.Errorf("bare handle: result = %s, want an error that asks for a fragment", resultText(t, result))
+	}
+	if got := srv.seen(); len(got) != 1 {
+		t.Errorf("the API got %q, want only the first request", got)
 	}
 }
 

@@ -419,9 +419,16 @@ for the full narrative and details.
   `required` array without an element other than `null` (`[]`, `[null]`),
   an element that is an array or object, more than 1000 elements, and an
   array for a query parameter not declared `array`, `file_url` and `file`
-  included. Until now the array went out as one value in Go notation,
-  `tags[]=[a b]`, so a filter matched nothing or something else without
-  an error. With `pagination.behavior: auto` the pages after the first keep
+  included. An empty string is an element: a required array given `[""]`
+  sends the name with an empty value, as a required string takes `""`. A
+  DADL is refused when it is loaded if the array default of a query
+  parameter could not go out in this form: an element that is an array,
+  an object or an unquoted date, more than 1000 elements, an array
+  default for a parameter not declared `array`, or a `required` array
+  whose default holds no element other than `null`. Until now the array
+  went out as one value in Go notation, `tags[]=[a b]`, so a filter
+  matched nothing or something else without an error. With
+  `pagination.behavior: auto` the pages after the first keep
   the array, and no longer send `<nil>` for a parameter passed as `null`.
   A DADL can list `array_query` in `requires.features` so that an older
   ToolMesh refuses it instead of sending the old form. See

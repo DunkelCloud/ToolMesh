@@ -17,6 +17,7 @@ package composite
 import (
 	"encoding/base64"
 	"fmt"
+	"reflect"
 	"strings"
 	"unicode/utf8"
 
@@ -248,22 +249,39 @@ func bufferBytes(v goja.Value) (string, error) {
 		return "", fmt.Errorf("the argument must be an ArrayBuffer or an ArrayBuffer view")
 	}
 	// An ArrayBuffer is the buffer; a view carries its buffer as a property.
-	if whole, ok := obj.Export().(goja.ArrayBuffer); ok {
+	if whole, ok := arrayBuffer(obj); ok {
 		return string(whole.Bytes()), nil
 	}
-	bufVal := obj.Get(viewPropBuffer)
-	if bufVal == nil {
-		return "", fmt.Errorf("the argument must be an ArrayBuffer or an ArrayBuffer view")
+	// A view has an offset and a length as well; an object without them is
+	// none.
+	buf, ok := arrayBuffer(obj.Get(viewPropBuffer))
+	var offsetVal, lengthVal goja.Value
+	if ok {
+		offsetVal, lengthVal = obj.Get(viewPropByteOffset), obj.Get(viewPropByteLength)
 	}
-	buf, ok := bufVal.Export().(goja.ArrayBuffer)
-	if !ok {
+	if offsetVal == nil || lengthVal == nil {
 		return "", fmt.Errorf("the argument must be an ArrayBuffer or an ArrayBuffer view")
 	}
 	raw := buf.Bytes()
-	offset := int(obj.Get(viewPropByteOffset).ToInteger())
-	length := int(obj.Get(viewPropByteLength).ToInteger())
-	if offset < 0 || length < 0 || offset+length > len(raw) {
+	offset, length := offsetVal.ToInteger(), lengthVal.ToInteger()
+	// Each bound on its own: offset+length can overflow.
+	if offset < 0 || length < 0 || offset > int64(len(raw)) || length > int64(len(raw))-offset {
 		return "", fmt.Errorf("the view does not fit its buffer")
 	}
 	return string(raw[offset : offset+length]), nil
+}
+
+// arrayBufferType is the Go type goja exports an ArrayBuffer as.
+var arrayBufferType = reflect.TypeFor[goja.ArrayBuffer]()
+
+// arrayBuffer returns v as an ArrayBuffer, if it is one. It exports v only
+// then: the export of any other object exports everything it holds, which
+// does not end for a Map or Set that contains itself.
+func arrayBuffer(v goja.Value) (goja.ArrayBuffer, bool) {
+	obj, ok := v.(*goja.Object)
+	if !ok || obj.ExportType() != arrayBufferType {
+		return goja.ArrayBuffer{}, false
+	}
+	buf, ok := obj.Export().(goja.ArrayBuffer)
+	return buf, ok
 }

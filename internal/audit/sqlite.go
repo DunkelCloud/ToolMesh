@@ -147,37 +147,26 @@ func ensureColumn(db *sql.DB, column, definition string) error {
 	return nil
 }
 
-// Record persists a single audit entry to SQLite.
+// Record persists a single audit entry to SQLite. A field without a JSON
+// encoding as it stands, such as a NaN number among the parameters, is
+// written lossy (see lossyJSON) instead of failing the entry.
 func (s *SQLiteStore) Record(ctx context.Context, entry AuditEntry) error {
 	var paramsJSON, childJSON, metaJSON, modsJSON []byte
-	var err error
 
 	if len(entry.Params) > 0 {
-		paramsJSON, err = json.Marshal(entry.Params)
-		if err != nil {
-			return fmt.Errorf("audit sqlite: marshal params: %w", err)
-		}
+		paramsJSON = lossyJSON(entry.Params)
 	}
 	if len(entry.ChildEvents) > 0 {
-		childJSON, err = json.Marshal(entry.ChildEvents)
-		if err != nil {
-			return fmt.Errorf("audit sqlite: marshal child_events: %w", err)
-		}
+		childJSON = lossyJSON(entry.ChildEvents)
 	}
 	if len(entry.Metadata) > 0 {
-		metaJSON, err = json.Marshal(entry.Metadata)
-		if err != nil {
-			return fmt.Errorf("audit sqlite: marshal metadata: %w", err)
-		}
+		metaJSON = lossyJSON(entry.Metadata)
 	}
 	if len(entry.Modifications) > 0 {
-		modsJSON, err = json.Marshal(entry.Modifications)
-		if err != nil {
-			return fmt.Errorf("audit sqlite: marshal modifications: %w", err)
-		}
+		modsJSON = lossyJSON(entry.Modifications)
 	}
 
-	_, err = s.db.ExecContext(ctx, `
+	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO audit_events (
 			trace_id, timestamp, user_id, company_id, caller_id, caller_name, caller_class,
 			tool, tool_access, params, duration_ms, status, error, backend,

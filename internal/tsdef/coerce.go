@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -158,6 +159,10 @@ func coerceValue(val any, p ParamDef) (any, error) {
 	}
 }
 
+// coerceToNumber returns val as a number. A string is read as a number;
+// one that reads as NaN or an infinite number ("NaN", "Inf", "-Infinity")
+// is refused like any other text that is no number, since JSON has no form
+// for such a number.
 func coerceToNumber(val any) (any, error) {
 	switch v := val.(type) {
 	case float64:
@@ -170,7 +175,7 @@ func coerceToNumber(val any) (any, error) {
 		return v.Float64()
 	case string:
 		f, err := strconv.ParseFloat(v, 64)
-		if err != nil {
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 			return nil, fmt.Errorf("cannot coerce %q to number", v)
 		}
 		return f, nil

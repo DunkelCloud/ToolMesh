@@ -254,6 +254,8 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 
 	// Build the audit entry — populated at each exit point.
 	// Redact sensitive parameter values before persisting to the audit store.
+	// Until the arguments are checked, the entry holds them as the caller
+	// sent them; from then on, as the gate and the backend see them.
 	entry := audit.AuditEntry{
 		TraceID:     traceID,
 		Timestamp:   start,
@@ -362,7 +364,10 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 		// The gate and the backend see the effective arguments: declared
 		// defaults filled in, numeric strings as numbers, numbers and
 		// booleans of string parameters as the text the request carries.
+		// The audit entry records them too; a policy's change to them is
+		// recorded in its modifications.
 		req.Params = effective
+		entry.Params = SanitizeParams(effective)
 	}
 
 	// Step 3: Pre-execution gate — validate tool + params before calling backend
@@ -658,10 +663,12 @@ var sensitiveParamNames = map[string]bool{
 
 // SanitizeParams returns a copy of params with the values of secret-looking
 // names (password, token, api_key, ...) replaced by "[REDACTED]". It serves
-// the audit trail and every other place a call's arguments are shown.
+// the audit trail and every other place a call's arguments are shown. The
+// copy is a map of its own also when params is empty: a policy that changes
+// the call's arguments in place does not change the copy.
 func SanitizeParams(params map[string]any) map[string]any {
-	if len(params) == 0 {
-		return params
+	if params == nil {
+		return nil
 	}
 	sanitized := make(map[string]any, len(params))
 	for k, v := range params {

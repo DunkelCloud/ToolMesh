@@ -17,7 +17,6 @@ package unit
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"regexp"
 	"sync"
@@ -156,10 +155,12 @@ func callExportedFunction(
 	wrap := fmt.Sprintf(`(async function(){ "use strict"; return await %s(__toolmesh_params); })()`, toolName)
 	val, err := rt.RunString(wrap)
 	if err != nil {
-		var interrupt *goja.InterruptedError
-		if errors.As(err, &interrupt) {
+		if interrupt, ok := composite.Interrupted(err); ok {
 			return nil, fmt.Errorf("unit %s: interrupted: %s", unitName, interrupt.Value())
 		}
+		// The exception stays the cause: the unit's code is the operator's
+		// own, not a caller's, and the error a sub-backend call failed with
+		// is reached through it, also by the URL redaction of the executor.
 		return nil, fmt.Errorf("unit %s: %s threw: %w", unitName, toolName, err)
 	}
 	resolved, err := composite.ResolvePromise(val)

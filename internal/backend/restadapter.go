@@ -741,9 +741,9 @@ func (a *RESTAdapter) included(name string) bool {
 //
 // For a backend with user credentials the account label is put into its
 // stored form first, so the pre-execution gate and the backend see the same
-// label, whatever case or padding the caller wrote. The audit entry keeps
-// the arguments as the caller wrote them and names the account the call
-// used in its metadata.
+// label, whatever case or padding the caller wrote. The audit entry records
+// the arguments in that form, as the gate saw them, and names the account
+// the call used in its metadata.
 func (a *RESTAdapter) ValidateToolParams(toolName string, params map[string]any) (map[string]any, error) {
 	if !a.included(toolName) {
 		return params, nil

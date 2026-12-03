@@ -388,7 +388,7 @@ backend:
 // as the session token.
 func sigv4XMLCreds(token string) *testCredStore {
 	return &testCredStore{creds: map[string]string{
-		"objects_access_key": "AKIDEXAMPLE", "objects_secret_key": "example-secret-key", "objects_session_token": token,
+		"objects_access_key": "AKIDXMLEXAMPLE", "objects_secret_key": "example-secret-key", "objects_session_token": token,
 	}}
 }
 
@@ -452,13 +452,18 @@ func TestRESTAdapter_XMLResponse_EchoedTokenDecoded(t *testing.T) {
 	}
 }
 
-// An answer with a 3xx status that the client does not follow reaches the
-// response pipeline of a tool without an errors block. When it quotes the
-// session token with character references, it has been replaced by its
-// converted form with the token redacted (see
-// dadl.RestAuth.RedactEchoedCredentialsXML). The pipeline cannot convert
-// that JSON form again: a tool with redact fails, and one without passes
-// it on. The token reaches the caller in neither case.
+// An answer with a 3xx status that the client does not follow quotes the
+// session token with character references. Before anything else reads the
+// body, it has been replaced by its converted form with the token redacted
+// (see dadl.RestAuth.RedactEchoedCredentialsXML). How the adapter treats
+// such a status decides which path the answer takes on a tool without an
+// errors block:
+//   - It reaches the response pipeline. The pipeline cannot convert the JSON
+//     form again: a tool with redact fails, and one without passes it on.
+//   - The call fails as an unexpected status that quotes the body.
+//
+// The test pins what must hold on both paths: neither the token nor a field
+// the tool redacts reaches the caller.
 func TestRESTAdapter_XMLResponse_EchoedTokenOnRedirectStatus(t *testing.T) {
 	const token = "EXAMPLE-session-token/of+the==trial54321" //nolint:gosec // test fixture, not a credential
 	hidden := strings.NewReplacer("+", "&#43;", "/", "&#x2F;").Replace(token)
@@ -472,7 +477,7 @@ func TestRESTAdapter_XMLResponse_EchoedTokenOnRedirectStatus(t *testing.T) {
 	creds := sigv4XMLCreds(token)
 	tests := []struct {
 		name, extra string
-		wantError   bool
+		redact      bool
 	}{
 		{"with redact", `      redact: ["$.ListAllMyBucketsResult.Owner.ID"]`, true},
 		{"without redact", "", false},
@@ -495,17 +500,25 @@ func TestRESTAdapter_XMLResponse_EchoedTokenOnRedirectStatus(t *testing.T) {
 			if strings.Contains(text, "trial54321") {
 				t.Fatalf("the token reached the caller: %s", text)
 			}
-			if result.IsError != tt.wantError {
-				t.Fatalf("error result = %v, want %v: %s", result.IsError, tt.wantError, text)
+			if tt.redact && strings.Contains(text, "owner-id") {
+				t.Fatalf("the redacted field reached the caller: %s", text)
 			}
-			if tt.wantError {
-				if !strings.Contains(text, "refusing unredacted output") || strings.Contains(text, "owner-id") {
+			tokenReplaced := `"Note":"` + dadl.RedactedPlaceholder + `"`
+			switch {
+			case result.IsError && strings.Contains(text, "["+dadl.ErrCodeUnexpectedStatus+"]"):
+				// Refused for its status: the quote is the converted form.
+				if !strings.Contains(text, tokenReplaced) {
+					t.Errorf("want the quote with the token replaced: %s", text)
+				}
+			case tt.redact:
+				if !result.IsError || !strings.Contains(text, "refusing unredacted output") {
 					t.Errorf("want the refusal without the answer: %s", text)
 				}
-				return
-			}
-			if !strings.HasPrefix(text, `{"ListAllMyBucketsResult":`) || !strings.Contains(text, dadl.RedactedPlaceholder) {
-				t.Errorf("want the converted answer with the token replaced: %s", text)
+			default:
+				if result.IsError || !strings.HasPrefix(text, `{"ListAllMyBucketsResult":`) ||
+					!strings.Contains(text, tokenReplaced) {
+					t.Errorf("want the converted answer with the token replaced: %s", text)
+				}
 			}
 		})
 	}

@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 	"time"
 
@@ -127,13 +128,32 @@ func Execute(
 // goja processes its microtask queue before returning from RunString,
 // so the Promise should already be fulfilled or rejected.
 func ResolvePromise(val goja.Value) (any, error) {
+	result, err := SettledValue(val)
+	if result == nil || err != nil {
+		return nil, err
+	}
+	return result.Export(), nil
+}
+
+// promiseType is the Go type goja exports a Promise as.
+var promiseType = reflect.TypeFor[*goja.Promise]()
+
+// SettledValue is ResolvePromise without the export: the script value the
+// Promise val was fulfilled with, or val itself when it is no Promise; nil
+// for undefined and null.
+func SettledValue(val goja.Value) (goja.Value, error) {
 	if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
 		return nil, nil
 	}
 
-	promise, ok := val.Export().(*goja.Promise)
+	// Exporting any other object would export everything it holds.
+	obj, ok := val.(*goja.Object)
+	if !ok || obj.ExportType() != promiseType {
+		return val, nil
+	}
+	promise, ok := obj.Export().(*goja.Promise)
 	if !ok {
-		return val.Export(), nil
+		return val, nil
 	}
 
 	switch promise.State() {
@@ -142,7 +162,7 @@ func ResolvePromise(val goja.Value) (any, error) {
 		if result == nil || goja.IsUndefined(result) || goja.IsNull(result) {
 			return nil, nil
 		}
-		return result.Export(), nil
+		return result, nil
 	case goja.PromiseStateRejected:
 		result := promise.Result()
 		if result == nil {

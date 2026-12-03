@@ -523,7 +523,7 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 
 			// Extract params from the JS call, as JSON values: the gate, the
 			// backend and the audit trail see the same arguments.
-			toolParams, err := scriptArgs(call)
+			toolParams, err := scriptArgs(ctx, rt, call)
 			if err != nil {
 				panic(rt.NewGoError(argumentRefused(sn, err)))
 			}
@@ -672,7 +672,7 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 			if ctx.Err() != nil {
 				panic(rt.NewGoError(fmt.Errorf("execute_code: %w", ctx.Err())))
 			}
-			params, err := scriptArgs(call)
+			params, err := scriptArgs(ctx, rt, call)
 			if err != nil {
 				panic(rt.NewGoError(argumentRefused(mn, err)))
 			}
@@ -754,7 +754,7 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 	}
 
 	// Resolve promise
-	retVal, err := composite.ResolvePromise(val)
+	settled, err := composite.SettledValue(val)
 	if err != nil {
 		outcome = failedOutcome(ctx)
 		return r.errorResult(results, console),
@@ -763,11 +763,10 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 	// The return value as JSON. One without a JSON form, such as NaN, ends
 	// the run with an error that names the path to it; the calls the
 	// script made are listed in full, since their projection is missing.
-	if retVal != nil {
-		if retVal, err = scriptJSON(retVal); err != nil {
-			return r.errorResult(results, console),
-				fmt.Errorf("execute_code: return value %w", err)
-		}
+	retVal, err := scriptReturn(ctx, rt, settled)
+	if err != nil {
+		outcome = failedOutcome(ctx)
+		return r.errorResult(results, console), err
 	}
 
 	// The script ran to completion. Each failed tool call it saw was handed

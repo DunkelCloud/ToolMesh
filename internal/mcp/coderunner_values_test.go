@@ -33,6 +33,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 	"github.com/DunkelCloud/ToolMesh/internal/executor"
 	"github.com/DunkelCloud/ToolMesh/internal/gate"
+	"github.com/DunkelCloud/ToolMesh/internal/tsdef"
 )
 
 // Fixture names of the argument value tests: a REST backend with a tool
@@ -45,6 +46,9 @@ const (
 	avCodes   = "codes"
 	avAfter   = "after-refusal"
 	avInQuery = "query"
+
+	// avNoObject is the refusal of a first argument that is no object.
+	avNoObject = "argument is not a plain object; pass the parameters as one object"
 )
 
 // avPolicy refuses a value of codes that is not a list, the form the
@@ -283,6 +287,25 @@ func TestCodeMode_ReturnValueWithoutJSONForm(t *testing.T) {
 	if got := ecResultText(t, res); got != `{"bytes":[7,8]}` {
 		t.Errorf("typed array return value = %s, want the list of numbers", got)
 	}
+
+	// A Map or Set that contains itself is refused like an object that does;
+	// before, its export did not end. A getter that throws ends the run.
+	for code, want := range map[string]string{
+		`const m = new Map(); m.set("me", m); return m;`:               `return value "[0][1]" contains itself`,
+		`const s = new Set(); s.add(s); return {s};`:                   `return value "s[0]" contains itself`,
+		`return {get broken() { throw new Error("getter failed"); }};`: "return value: Error: getter failed",
+	} {
+		if _, err := f.runner.Execute(f.ctx, code); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: error = %v, want %q", code, err, want)
+		}
+	}
+	res, err = f.runner.Execute(f.ctx, `return {m: new Map([["k", 1]]), s: new Set([2, 3])};`)
+	if err != nil {
+		t.Fatalf("Map and Set return value: %v", err)
+	}
+	if got := ecResultText(t, res); got != `{"m":[["k",1]],"s":[2,3]}` {
+		t.Errorf("Map and Set return value = %s, want their lists", got)
+	}
 }
 
 // TestCodeMode_ArgumentValues pins how values of a script reach a tool, for
@@ -318,6 +341,23 @@ func TestCodeMode_ArgumentValues(t *testing.T) {
 		{name: "Promise", args: "{p: Promise.resolve(1)}", refused: `argument "p" is a Promise; await it`},
 		{name: "Proxy", args: "{p: new Proxy({}, {})}", refused: `argument "p" is a Proxy`},
 		{name: "object that contains itself", prelude: "const o = {a: 1}; o.loop = o;", args: "{o}", refused: `argument "o.loop" contains itself`},
+		{name: "Map", args: `{m: new Map([["k", 1], [2, {x: true}]])}`, want: `{"m":[["k",1],[2,{"x":true}]]}`},
+		{name: "Set", args: `{s: new Set([1, "two"])}`, want: `{"s":[1,"two"]}`},
+		{name: "String object", args: `{s: new String("wrapped")}`, want: `{"s":"wrapped"}`},
+		{name: "undefined member", args: "{u: undefined}", want: `{"u":null}`},
+		{name: "no arguments", args: "null", want: `{}`},
+		{name: "Map that contains itself", prelude: `const m = new Map(); m.set("me", m);`, args: "{m}", refused: `argument "m[0][1]" contains itself`},
+		{name: "Set that contains itself", prelude: "const s = new Set(); s.add(s);", args: "{s}", refused: `argument "s[0]" contains itself`},
+		{name: "Map in a Map that holds it", prelude: `const outer = new Map(); outer.set("in", new Map([["out", outer]]));`, args: "{outer}", refused: `argument "outer[0][1][0][1]" contains itself`},
+		{name: "Symbol", args: `{s: Symbol("tag")}`, refused: `argument "s" is a Symbol`},
+		{name: "nested too deeply", prelude: "let deep = [1]; for (let i = 0; i < 1500; i++) deep = [deep];", args: "{deep}", refused: `argument "deep" is nested more than 1000 levels deep`},
+		{name: "parts shared many times over", prelude: "let dag = [1]; for (let i = 0; i < 30; i++) dag = [dag, dag];", args: "{dag}", refused: "argument is too large: more than 1000000 values"},
+		{name: "array of length 2**32-1", prelude: "const sparse = []; sparse.length = 2 ** 32 - 1;", args: "{sparse}", refused: "argument is too large"},
+		{name: "large typed array", args: "{bytes: new Uint8Array(1000001)}", refused: "argument is too large:"},
+		{name: "array instead of an object", args: "[{id: 1}]", refused: avNoObject},
+		{name: "Proxy around the arguments", args: "new Proxy({id: 1}, {})", refused: avNoObject},
+		{name: "Map instead of an object", args: `new Map([["id", 1]])`, refused: avNoObject},
+		{name: "number instead of an object", args: "NaN", refused: avNoObject},
 	}
 
 	for _, tc := range cases {
@@ -358,5 +398,47 @@ func TestCodeMode_ArgumentValues(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestCodeMode_NumberTextsWithoutJSONForm pins that the type coercion of a
+// tool with a TypeScript definition refuses a text that reads as NaN or an
+// infinite number for a number parameter, so the call is not made. Before,
+// toolmesh.test_foo({limit: "NaN"}) passed the script's check as a string
+// and reached the gate and the backend as the number NaN.
+func TestCodeMode_NumberTextsWithoutJSONForm(t *testing.T) {
+	mb := &codeRunnerTestBackend{}
+	logger := handlerTestLogger()
+	exec := executor.New(nil, nil, mb, nil, nil, 10*time.Second, logger, nil, nil)
+	tools, err := mb.ListTools(context.Background())
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	coercer := tsdef.NewCoercer([]tsdef.ToolDef{{
+		Name:   testToolFoo,
+		Params: []tsdef.ParamDef{{Name: "limit", Type: tsdef.ParamType{Kind: jsonTypeNumber}}},
+	}}, logger)
+	runner := NewCodeRunner(tools, nil, exec, coercer, logger)
+
+	for _, text := range []string{"NaN", "Infinity", "-inf"} {
+		mb.calls = nil
+		res, err := runner.Execute(testCtx(), `await toolmesh.test_foo({limit: "`+text+`"}); return 1;`)
+		if err != nil {
+			t.Fatalf("%s: %v", text, err)
+		}
+		if got := ecResultText(t, res); !strings.Contains(got, `cannot coerce \"`+text+`\" to number`) {
+			t.Errorf("%s: result = %s, want the coercion refused", text, got)
+		}
+		if len(mb.calls) != 0 {
+			t.Errorf("%s: the backend got %v", text, mb.calls[0].Params)
+		}
+	}
+
+	mb.calls = nil
+	if _, err := runner.Execute(testCtx(), `await toolmesh.test_foo({limit: "12"}); return 1;`); err != nil {
+		t.Fatalf("number text: %v", err)
+	}
+	if len(mb.calls) != 1 || mb.calls[0].Params["limit"] != float64(12) {
+		t.Errorf("backend calls = %+v, want limit 12", mb.calls)
 	}
 }

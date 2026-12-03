@@ -15,15 +15,20 @@
 package audit
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"strconv"
 )
 
-// maxLossyValues bounds the values lossyJSON copies of one field, so that a
-// value whose parts are shared many times over stays a bounded copy.
+// maxLossyValues bounds the values lossyJSON copies of one field's parts
+// that it meets once more, a map, slice or pointer the field holds in
+// several places, so that a value whose parts are shared many times over
+// stays a bounded copy. Everything met for the first time is copied in
+// full.
 const maxLossyValues = 10000
 
 // Texts that take the place of a part of a value that lossyJSON cannot
@@ -40,12 +45,15 @@ const (
 // "NaN", "+Inf" or "-Inf", an invalid raw JSON text (a modification's before
 // or after) a JSON string holding it, a part that contains itself the text
 // "[contains itself]", and any other value without a JSON form a text that
-// names its type. Everything else is kept as it is.
+// names its type. Everything else is kept as it is, except that copies of a
+// shared part beyond maxLossyValues values become the text "[truncated]".
+// Members of a map are copied in the order of their keys, so which ones
+// those are does not depend on the order Go walks a map in.
 func lossyJSON(v any) []byte {
 	if b, err := json.Marshal(v); err == nil {
 		return b
 	}
-	l := &lossyEncoder{budget: maxLossyValues, onPath: map[uintptr]struct{}{}}
+	l := &lossyEncoder{budget: maxLossyValues, onPath: map[uintptr]struct{}{}, seen: map[uintptr]struct{}{}}
 	var safe any
 	switch x := v.(type) {
 	case map[string]any:
@@ -66,10 +74,14 @@ func lossyJSON(v any) []byte {
 }
 
 // lossyEncoder builds the encodable copy of one field. onPath holds the
-// maps, slices and pointers that contain the part being copied.
+// maps, slices and pointers that contain the part being copied, seen those
+// copied so far; shared is above zero while a part is copied once more,
+// which spends budget.
 type lossyEncoder struct {
 	budget int
 	onPath map[uintptr]struct{}
+	seen   map[uintptr]struct{}
+	shared int
 }
 
 // params copies the arguments of a call.
@@ -137,10 +149,12 @@ func (l *lossyEncoder) value(rv reflect.Value) any {
 	if !rv.IsValid() {
 		return nil
 	}
-	if l.budget <= 0 {
-		return lossyTruncated
+	if l.shared > 0 {
+		if l.budget <= 0 {
+			return lossyTruncated
+		}
+		l.budget--
 	}
-	l.budget--
 
 	switch rv.Kind() {
 	case reflect.Float32, reflect.Float64:
@@ -163,10 +177,18 @@ func (l *lossyEncoder) value(rv reflect.Value) any {
 			return lossyCycle
 		}
 		defer leave()
-		out := make(map[string]any, rv.Len())
-		iter := rv.MapRange()
-		for iter.Next() {
-			out[fmt.Sprint(iter.Key().Interface())] = l.value(iter.Value())
+		type member struct {
+			name string
+			key  reflect.Value
+		}
+		members := make([]member, 0, rv.Len())
+		for _, k := range rv.MapKeys() {
+			members = append(members, member{fmt.Sprint(k.Interface()), k})
+		}
+		slices.SortFunc(members, func(a, b member) int { return cmp.Compare(a.name, b.name) })
+		out := make(map[string]any, len(members))
+		for _, m := range members {
+			out[m.name] = l.value(rv.MapIndex(m.key))
 		}
 		return out
 	case reflect.Slice:
@@ -220,12 +242,23 @@ func (l *lossyEncoder) list(rv reflect.Value) []any {
 
 // enter notes that the map, slice or pointer rv is being copied and returns
 // the function that ends that; false when it is being copied already, which
-// means it contains itself.
+// means it contains itself. Copying it once more spends budget on what it
+// holds.
 func (l *lossyEncoder) enter(rv reflect.Value) (func(), bool) {
 	p := rv.Pointer()
 	if _, ok := l.onPath[p]; ok {
 		return nil, false
 	}
 	l.onPath[p] = struct{}{}
-	return func() { delete(l.onPath, p) }, true
+	_, again := l.seen[p]
+	if again {
+		l.shared++
+	}
+	l.seen[p] = struct{}{}
+	return func() {
+		delete(l.onPath, p)
+		if again {
+			l.shared--
+		}
+	}, true
 }

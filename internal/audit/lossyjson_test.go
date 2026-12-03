@@ -185,3 +185,51 @@ func TestLogStore_RecordsValuesWithoutJSONForm(t *testing.T) {
 		}
 	}
 }
+
+// TestLossyJSON_KeepsEveryArgumentBesideALargeList pins that a lossy copy
+// keeps a large list in full and every other argument beside it. Before,
+// one budget of maxLossyValues values was shared by the whole field and
+// spent in the order Go walks a map in, so a list of that size could take
+// the place of the other arguments, which were then written as
+// "[truncated]".
+func TestLossyJSON_KeepsEveryArgumentBesideALargeList(t *testing.T) {
+	ids := make([]any, 2*maxLossyValues)
+	for i := range ids {
+		ids[i] = float64(i)
+	}
+	params := map[string]any{"share": math.NaN(), "ids": ids, "label": "nightly-report", "region": "eu-central"}
+
+	for range 10 {
+		out := string(lossyJSON(params))
+		if !json.Valid([]byte(out)) || strings.Contains(out, lossyTruncated) {
+			t.Fatalf("lossy copy cut the arguments: ...%s", out[max(0, len(out)-120):])
+		}
+		for _, want := range []string{`"label":"nightly-report"`, `"region":"eu-central"`, `"share":"NaN"`, `,19999]`} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("lossy copy lacks %s", want)
+			}
+		}
+	}
+}
+
+// TestLossyJSON_BoundsSharedParts pins that a value whose parts are shared
+// many times over is copied within the budget, and that the copy is the
+// same each time.
+func TestLossyJSON_BoundsSharedParts(t *testing.T) {
+	part := any([]any{math.Inf(1)})
+	for range 40 {
+		part = []any{part, map[string]any{"left": part, "right": part}}
+	}
+	params := map[string]any{"tree": part, "name": "shared-parts"}
+
+	first := lossyJSON(params)
+	if !json.Valid(first) || !bytes.Contains(first, []byte(lossyTruncated)) || !bytes.Contains(first, []byte(`"name":"shared-parts"`)) {
+		t.Fatalf("lossy copy = %.200s, want valid JSON with the shared parts cut", first)
+	}
+	if len(first) > 1<<20 {
+		t.Errorf("lossy copy has %d bytes, want it bounded", len(first))
+	}
+	if again := lossyJSON(params); !bytes.Equal(again, first) {
+		t.Error("lossy copy differs between two runs")
+	}
+}

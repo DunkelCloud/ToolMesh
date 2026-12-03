@@ -28,25 +28,16 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/sshcmd"
 )
 
-// loadSSHBackendsInto scans the backends config for transport: ssh entries,
-// reads their command files and adds each backend to the named map. It
-// returns the backends as health targets: the check of an SSH backend is to
-// connect to its hosts and log in, and it runs unless the entry turns it
-// off.
+// loadSSHBackendsInto takes the transport: ssh entries of the backends
+// config cfg, reads their command files and adds each backend to the named
+// map. Relative paths of an entry start at baseDir, the directory of
+// backends.yaml. It returns the backends as health targets: the check of an
+// SSH backend is to connect to its hosts and log in, and it runs unless the
+// entry turns it off.
 //
 // An entry that cannot be loaded is logged and left out; the other backends
 // keep running.
-func loadSSHBackendsInto(named map[string]backend.ToolBackend, backendsConfigPath string, creds credentials.CredentialStore, logger *slog.Logger, stdoutHandler slog.Handler, debugFile *os.File, debugSet map[string]bool) []health.Target {
-	data, err := os.ReadFile(backendsConfigPath) //nolint:gosec // path from trusted config
-	if err != nil {
-		return nil // no config = no SSH backends
-	}
-	var cfg backend.BackendConfig
-	if err := backendsYAMLUnmarshal(data, &cfg); err != nil {
-		// The REST loader reads the same file and has reported the error.
-		return nil
-	}
-
+func loadSSHBackendsInto(named map[string]backend.ToolBackend, cfg *backend.BackendConfig, baseDir string, creds credentials.CredentialStore, logger *slog.Logger, stdoutHandler slog.Handler, debugFile *os.File, debugSet map[string]bool) []health.Target {
 	var targets []health.Target
 	for _, entry := range cfg.Backends {
 		if entry.Transport != backend.TransportSSH {
@@ -57,7 +48,7 @@ func loadSSHBackendsInto(named map[string]backend.ToolBackend, backendsConfigPat
 			continue
 		}
 		bl := backendLogger(entry.Name, logger, stdoutHandler, debugFile, debugSet)
-		adapter, err := newSSHBackend(entry, filepath.Dir(backendsConfigPath), creds, bl)
+		adapter, err := newSSHBackend(entry, baseDir, creds, bl)
 		if err != nil {
 			logger.Error("SSH backend refused; the other backends keep running", "name", entry.Name, "error", err)
 			continue

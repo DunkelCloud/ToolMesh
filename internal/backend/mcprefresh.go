@@ -953,7 +953,8 @@ type toolListChange struct {
 	added   []string
 	removed []string
 	// changed holds the tools that kept their name and got another
-	// description or another input schema.
+	// description, another input schema or other hints the operator trusts
+	// (trust_annotations).
 	changed []string
 }
 
@@ -977,7 +978,8 @@ func diffTools(before, after []ToolDescriptor) toolListChange {
 		switch {
 		case !known:
 			change.added = append(change.added, t.Name)
-		case prev.Description != t.Description || !reflect.DeepEqual(prev.InputSchema, t.InputSchema):
+		case prev.Description != t.Description || !reflect.DeepEqual(prev.InputSchema, t.InputSchema) ||
+			!reflect.DeepEqual(prev.Annotations, t.Annotations):
 			change.changed = append(change.changed, t.Name)
 		}
 	}

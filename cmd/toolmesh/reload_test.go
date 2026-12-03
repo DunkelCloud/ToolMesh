@@ -304,6 +304,25 @@ func TestBackendsReload_KeepsUnits(t *testing.T) {
 			wantErr: "parse backends config",
 		},
 		{
+			name: "two REST entries share a name",
+			files: map[string]string{reloadConfig: reloadStartup + `
+  - name: alpha
+    transport: rest
+    dadl: api.dadl
+    include_tools: [get_ping]
+`},
+			wantErr: `"alpha" in lines 3 and 7`,
+		},
+		{
+			name: "REST and MCP entry share a name",
+			files: map[string]string{reloadConfig: reloadStartup + `
+  - name: alpha
+    transport: stdio
+    command: toolmesh-reload-test-no-such-command
+`},
+			wantErr: `"alpha" in lines 3 and 7`,
+		},
+		{
 			name: "REST entry takes the name of a unit",
 			files: map[string]string{reloadConfig: reloadStartup + `
   - name: lone

@@ -271,6 +271,15 @@ type ResponseConfig struct {
 	MaxDuration    string   `yaml:"max_duration"`
 	MaxStreamItems int      `yaml:"max_stream_items"`
 	ContentType    string   `yaml:"content_type"`
+	// Format is the wire format of the API's answers: "" or "json" passes
+	// the body on as sent, "xml" converts it to JSON before the rest of the
+	// pipeline (ToolMesh extension, see xmlresponse.go). Format and
+	// XMLArrays are taken from the defaults also when a tool has a response
+	// block of its own (see EffectiveXMLOptions).
+	Format string `yaml:"format"`
+	// XMLArrays names the elements that always become arrays in the JSON
+	// form of an XML answer, also when they occur only once.
+	XMLArrays []string `yaml:"xml_arrays"`
 }
 
 // IsFileURL reports whether the response is stored in the file broker / blob

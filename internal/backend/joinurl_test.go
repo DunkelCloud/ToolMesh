@@ -169,7 +169,7 @@ func TestJoinURL(t *testing.T) {
 }
 
 // TestRESTAdapter_PathParamDotSegments pins that "." and ".." path parameter
-// values are rejected before any request is sent: url.PathEscape keeps them,
+// values are rejected before any request is sent: the escaping keeps them,
 // and URL resolution would turn /projects/{id}/issues with id ".." into
 // /issues, or /{id}/issues into a path outside the base URL prefix.
 func TestRESTAdapter_PathParamDotSegments(t *testing.T) {

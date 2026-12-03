@@ -982,9 +982,13 @@ func (a *RESTAdapter) execute(ctx context.Context, toolName string, params map[s
 			return a.apiErrorResult(apiErr), nil
 		}
 	}
-	if mapper == nil && resp.StatusCode >= 400 {
+	if mapper == nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
 		// No errors config: no retry semantics, but the §8.2 semantic code
-		// still applies so error-handling code can branch uniformly.
+		// still applies so error-handling code can branch uniformly. Every
+		// status outside 2xx is an error (spec §8), a 3xx included: the
+		// client follows redirects, so a 3xx that arrives here is one it
+		// did not follow (304, 300, no Location, a body it cannot send
+		// again), and its body is not the API's answer.
 		code := dadl.DefaultSemanticCode(resp.StatusCode)
 		return &ToolResult{
 			Content: []any{textContent(fmt.Sprintf("[%s] HTTP %d: %s", code, resp.StatusCode, string(body)))},
@@ -2280,7 +2284,9 @@ func (a *RESTAdapter) executeStreamingBinary(ctx context.Context, tool *dadl.Too
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode >= 400 {
+	// Only a 2xx body is the file: a 3xx the client did not follow is no
+	// more the API's answer than a 4xx or 5xx.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// Redact before cutting, so a quoted credential that crosses the
 		// cut is replaced whole and not returned in part.
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, streamErrorReadLimit))

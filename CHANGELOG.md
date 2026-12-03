@@ -490,9 +490,17 @@ for the full narrative and details.
 - The first retry of a REST call waits `errors.retry_strategy.initial_delay`
   like every later one, and `max_retries` is the number of retries. Until
   now the first retry went out at once, and one request more than declared
-  was sent.
+  was sent. A call that keeps failing now sends the API one request fewer;
+  the waits add up to the same time as before.
 - A REST call that ends on a terminal error after a retry reports the
   message of that response, not of the first one.
+- A REST tool without an `errors` block passed a `3xx` that ToolMesh did
+  not follow, such as `304 Not Modified` or a redirect without a `Location`
+  header, on as its result, with the body of that response. Such a call now
+  fails with the error code `unexpected_status`, as it already did on a tool
+  with an `errors` block and as DADL spec v0.2 section 8 requires. A
+  streamed binary response with such a status is no longer stored as the
+  file. See [Requests to REST backends](docs/configuration.md#requests-to-rest-backends).
 - Embedded authorization: closing the engine while a check was in flight,
   or right after one, could panic inside OpenFGA (`sync: WaitGroup is reused
   before previous Wait has returned`). ToolMesh closes the engine when it

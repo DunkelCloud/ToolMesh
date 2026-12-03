@@ -31,6 +31,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/DunkelCloud/ToolMesh/internal/blob"
 	"github.com/DunkelCloud/ToolMesh/internal/composite"
@@ -981,18 +982,14 @@ func (a *RESTAdapter) execute(ctx context.Context, toolName string, params map[s
 			return a.apiErrorResult(apiErr), nil
 		}
 	}
-	if mapper == nil && resp.StatusCode >= 400 {
+	if mapper == nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
 		// No errors config: no retry semantics, but the §8.2 semantic code
-		// still applies so error-handling code can branch uniformly.
-		code := dadl.DefaultSemanticCode(resp.StatusCode)
-		return &ToolResult{
-			Content: []any{textContent(fmt.Sprintf("[%s] HTTP %d: %s", code, resp.StatusCode, string(body)))},
-			IsError: true,
-			Metadata: map[string]any{
-				metadataKeyErrorCode:  code,
-				metadataKeyStatusCode: resp.StatusCode,
-			},
-		}, nil
+		// still applies so error-handling code can branch uniformly. Every
+		// status outside 2xx is an error (spec §8), a 3xx included: the
+		// client follows redirects, so a 3xx that arrives here is one it
+		// did not follow (304, 300, no Location, a body it cannot send
+		// again), and its body is not the API's answer.
+		return a.statusErrorResult(&tool, resp.StatusCode, body), nil
 	}
 
 	// Check for binary/file_url response — skip pagination/transform, route
@@ -2249,18 +2246,15 @@ func (a *RESTAdapter) executeStreamingBinary(ctx context.Context, tool *dadl.Too
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode >= 400 {
-		// Redact before cutting, so a quoted credential that crosses the
-		// cut is replaced whole and not returned in part.
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, streamErrorReadLimit))
+	// Only a 2xx body is the file: a 3xx the client did not follow is no
+	// more the API's answer than a 4xx or 5xx.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Redact before statusErrorResult cuts the body, so a quoted
+		// credential that crosses the cut is replaced whole and not
+		// returned in part.
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, errorBodyRedactLimit))
 		body = a.auth.RedactEchoedCredentials(resp, body)
-		if len(body) > streamErrorBodyLimit {
-			body = body[:streamErrorBodyLimit]
-		}
-		return &ToolResult{
-			Content: []any{textContent(fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(body)))},
-			IsError: true,
-		}, nil
+		return a.statusErrorResult(tool, resp.StatusCode, body), nil
 	}
 
 	contentType := resp.Header.Get("Content-Type")
@@ -2333,13 +2327,84 @@ func (a *RESTAdapter) doRequestRaw(ctx context.Context, tool *dadl.ToolDef, para
 	return resp, nil
 }
 
-// A streamed call that fails returns at most streamErrorBodyLimit bytes of
-// the error answer. streamErrorReadLimit bytes are read so that credentials
-// the answer quotes are redacted before it is cut.
+// The error text of a failed call quotes at most errorBodyLimit bytes of the
+// API's answer. The response.redact paths of a tool are applied to an answer
+// of at most errorBodyRedactLimit bytes: parsing JSON costs many times its
+// size in memory, the answer of a binary tool may be as large as
+// maxStreamingBytes, and the quote keeps only its first few KiB. A streamed
+// call reads errorBodyRedactLimit bytes of the answer, so that credentials
+// it quotes are redacted before it is cut.
 const (
-	streamErrorBodyLimit = 4096
-	streamErrorReadLimit = 64 << 10
+	errorBodyLimit       = 4096
+	errorBodyRedactLimit = 64 << 10
 )
+
+// errorBodyWithheld stands in the error text for an answer whose body is not
+// quoted (see errorBodyText).
+const errorBodyWithheld = "(body not shown: the response.redact of the tool cannot be applied to it)"
+
+// statusErrorResult builds the error result of a call answered with a status
+// outside 2xx when no errors block maps it (a tool without one, and a
+// streamed binary call, which does not read the body as an error message):
+// the §8.2 default semantic code and the status, in the text and in the
+// metadata, so that error-handling code can branch on them, and as much of
+// the body as errorBodyText quotes.
+func (a *RESTAdapter) statusErrorResult(tool *dadl.ToolDef, status int, body []byte) *ToolResult {
+	code := dadl.DefaultSemanticCode(status)
+	return &ToolResult{
+		Content: []any{textContent(fmt.Sprintf("[%s] HTTP %d: %s", code, status, a.errorBodyText(tool, body)))},
+		IsError: true,
+		Metadata: map[string]any{
+			metadataKeyErrorCode:  code,
+			metadataKeyStatusCode: status,
+		},
+	}
+}
+
+// errorBodyText returns what the error text of a failed call quotes of the
+// body of the API's answer. The body is no result, so the response pipeline
+// does not shape it, but response.redact still holds for it (DADL spec §9.3:
+// nothing unredacted becomes visible): on a tool that declares it, the redact
+// paths are applied to the body as it came, and the body is left out when
+// they cannot be. That is the case when it is not JSON, when the tool has a
+// result_path or transform, since the paths then name positions in the
+// shaped result and not in the body, and when the body is larger than
+// errorBodyRedactLimit, which it is not worth the memory to parse. The body
+// is cut to errorBodyLimit bytes after the redaction, so that a replaced
+// value is not split, and so that a large body, such as that of a binary
+// tool, does not fill the error text.
+func (a *RESTAdapter) errorBodyText(tool *dadl.ToolDef, body []byte) string {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return ""
+	}
+	if paths := a.effectiveRedactPaths(tool); len(paths) > 0 {
+		if rc := a.effectiveResponseConfig(tool); rc != nil && (rc.ResultPath != "" || rc.Transform != "") {
+			return errorBodyWithheld
+		}
+		if len(body) > errorBodyRedactLimit {
+			return errorBodyWithheld
+		}
+		redacted, err := dadl.RedactResult(body, paths)
+		if err != nil {
+			return errorBodyWithheld
+		}
+		body = redacted
+	}
+	if len(body) <= errorBodyLimit {
+		return string(body)
+	}
+	// Cut before the character that crosses the limit. Its first byte is
+	// at most utf8.UTFMax-1 bytes back; a body without one there is no
+	// UTF-8 text and is cut at the limit.
+	cut := errorBodyLimit
+	for cut > errorBodyLimit-(utf8.UTFMax-1) && !utf8.RuneStart(body[cut]) {
+		cut--
+	}
+	if !utf8.RuneStart(body[cut]) {
+		cut = errorBodyLimit
+	}
+	return string(body[:cut]) + "... (truncated)"
+}
 
 // byteCounter wraps an io.Reader and counts bytes read through it.
 type byteCounter struct {
@@ -2416,7 +2481,9 @@ func (a *RESTAdapter) paginateResults(ctx context.Context, tool *dadl.ToolDef, p
 			return marshallResults(allResults), fmt.Errorf("pagination page %d: %w", page+1, err)
 		}
 
-		if resp.StatusCode >= 400 {
+		// Only a 2xx page belongs to the result: the body of a 3xx the
+		// client did not follow is no more a page than that of a 4xx.
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			break
 		}
 

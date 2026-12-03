@@ -16,6 +16,7 @@ package backend
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -29,6 +30,9 @@ import (
 
 // testToolStats is the fixture tool of the not-ready tests.
 const testToolStats = "stats"
+
+// sequenceResult is the body with which sequenceServer answers 200.
+const sequenceResult = `{"total": 7}`
 
 // sequenceServer answers one request after the other with the given
 // statuses and stays on the last one. A 200 carries a result, a 202 the
@@ -44,15 +48,20 @@ func sequenceServer(t *testing.T, statuses ...int) (baseURL string, requests *at
 		w.WriteHeader(status)
 		switch status {
 		case http.StatusOK:
-			_, _ = w.Write([]byte(`{"total": 7}`))
+			_, _ = w.Write([]byte(sequenceResult))
 		case http.StatusAccepted:
 			_, _ = w.Write([]byte(`{}`))
 		default:
-			_, _ = w.Write([]byte(`{"message": "failed with ` + http.StatusText(status) + `"}`))
+			_, _ = w.Write([]byte(`{"message": "` + sequenceMessage(status) + `"}`))
 		}
 	}))
 	t.Cleanup(srv.Close)
 	return srv.URL, requests
+}
+
+// sequenceMessage is the error message sequenceServer sends with status.
+func sequenceMessage(status int) string {
+	return "failed with " + http.StatusText(status)
 }
 
 // statsAdapter builds an adapter with the one GET tool the not-ready tests
@@ -172,14 +181,17 @@ func TestRESTAdapter_RetryCountAndWait(t *testing.T) {
 		name       string
 		status     int
 		notReadyOn []int
+		maxRetries int
 	}{
-		{name: "retry_on", status: http.StatusServiceUnavailable},
-		{name: "not_ready_on", status: http.StatusAccepted, notReadyOn: []int{http.StatusAccepted}},
+		{name: "retry_on, one retry", status: http.StatusServiceUnavailable, maxRetries: 1},
+		{name: "retry_on, two retries", status: http.StatusServiceUnavailable, maxRetries: 2},
+		{name: "retry_on, three retries", status: http.StatusServiceUnavailable, maxRetries: 3},
+		{name: "not_ready_on, two retries", status: http.StatusAccepted, notReadyOn: []int{http.StatusAccepted}, maxRetries: 2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			baseURL, requests := sequenceServer(t, tt.status)
-			errs := fastRetries(2)
+			errs := fastRetries(tt.maxRetries)
 			errs.RetryStrategy.InitialDelay = "20ms"
 			a := statsAdapter(t, baseURL, tt.notReadyOn, errs)
 
@@ -189,14 +201,19 @@ func TestRESTAdapter_RetryCountAndWait(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			text := resultText(t, result)
 			if !result.IsError {
-				t.Fatalf("expected an error result, got %q", resultText(t, result))
+				t.Fatalf("expected an error result, got %q", text)
 			}
-			if got := requests.Load(); got != 3 {
-				t.Errorf("backend saw %d request(s), want the first one and 2 retries", got)
+			if got, want := int(requests.Load()), 1+tt.maxRetries; got != want {
+				t.Errorf("backend saw %d request(s), want the first one and %d retries", got, tt.maxRetries)
 			}
-			// Two waits of 20ms; the lower bound leaves room for a coarse clock.
-			if elapsed < 30*time.Millisecond {
+			if want := fmt.Sprintf("max retries (%d) exceeded", tt.maxRetries); !strings.Contains(text, want) {
+				t.Errorf("result text = %q, want it to contain %q", text, want)
+			}
+			// A wait of 20ms before each retry; the lower bound leaves room
+			// for a coarse clock.
+			if minWait := time.Duration(tt.maxRetries)*20*time.Millisecond - 10*time.Millisecond; elapsed < minWait {
 				t.Errorf("call returned after %v, want a wait before every retry", elapsed)
 			}
 		})
@@ -204,28 +221,74 @@ func TestRESTAdapter_RetryCountAndWait(t *testing.T) {
 }
 
 // TestRESTAdapter_TerminalErrorAfterRetry checks that a call which ends on a
-// terminal error after a retried one reports that last response, message
-// included.
+// terminal error after one or more retried responses reports that last
+// response: its status, its semantic code and its message, never the
+// message of an earlier response. The backend sees no request after the
+// terminal one.
 func TestRESTAdapter_TerminalErrorAfterRetry(t *testing.T) {
-	baseURL, requests := sequenceServer(t, http.StatusServiceUnavailable, http.StatusNotFound)
-	a := statsAdapter(t, baseURL, nil, fastRetries(3))
+	tests := []struct {
+		name     string
+		statuses []int
+		retryOn  []int
+		wantCode string
+	}{
+		{
+			name:     "a 4xx after a retried 503",
+			statuses: []int{http.StatusServiceUnavailable, http.StatusNotFound},
+			retryOn:  []int{http.StatusServiceUnavailable},
+			wantCode: dadl.ErrCodeNotFound,
+		},
+		{
+			name:     "a 5xx outside retry_on after a retried 502",
+			statuses: []int{http.StatusBadGateway, http.StatusInternalServerError},
+			retryOn:  []int{http.StatusBadGateway},
+			wantCode: dadl.ErrCodeInternal,
+		},
+		{
+			name:     "a 4xx after two retried responses",
+			statuses: []int{http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusConflict},
+			retryOn:  []int{http.StatusBadGateway, http.StatusServiceUnavailable},
+			wantCode: dadl.ErrCodeConflict,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			baseURL, requests := sequenceServer(t, tt.statuses...)
+			errs := fastRetries(3)
+			errs.RetryOn = tt.retryOn
+			a := statsAdapter(t, baseURL, nil, errs)
 
-	result, err := a.Execute(context.Background(), testToolStats, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := resultText(t, result)
-	if !result.IsError {
-		t.Fatalf("expected an error result, got %q", text)
-	}
-	if got := requests.Load(); got != 2 {
-		t.Errorf("backend saw %d request(s), want 2", got)
-	}
-	if got := result.Metadata[metadataKeyStatusCode]; got != http.StatusNotFound {
-		t.Errorf("status = %v, want 404", got)
-	}
-	if !strings.Contains(text, http.StatusText(http.StatusNotFound)) || strings.Contains(text, http.StatusText(http.StatusServiceUnavailable)) {
-		t.Errorf("result text = %q, want the message of the 404 response", text)
+			result, err := a.Execute(context.Background(), testToolStats, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := resultText(t, result)
+			if !result.IsError {
+				t.Fatalf("expected an error result, got %q", text)
+			}
+			if got, want := int(requests.Load()), len(tt.statuses); got != want {
+				t.Errorf("backend saw %d request(s), want %d", got, want)
+			}
+			last := tt.statuses[len(tt.statuses)-1]
+			if got := result.Metadata[metadataKeyStatusCode]; got != last {
+				t.Errorf("status = %v, want %d", got, last)
+			}
+			if got := result.Metadata[metadataKeyErrorCode]; got != tt.wantCode {
+				t.Errorf("error code = %v, want %q", got, tt.wantCode)
+			}
+			if got, want := result.Metadata[metadataKeyErrorMessage], sequenceMessage(last); got != want {
+				t.Errorf("error message = %v, want %q", got, want)
+			}
+			want := fmt.Sprintf("[%s] HTTP %d: %s", tt.wantCode, last, sequenceMessage(last))
+			if !strings.Contains(text, want) {
+				t.Errorf("result text = %q, want it to contain %q", text, want)
+			}
+			for _, earlier := range tt.statuses[:len(tt.statuses)-1] {
+				if strings.Contains(text, sequenceMessage(earlier)) {
+					t.Errorf("result text = %q names the earlier %d response", text, earlier)
+				}
+			}
+		})
 	}
 }
 

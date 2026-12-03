@@ -47,6 +47,9 @@ const (
 	// initialize, and that gets a second tool with its first tool call and
 	// says so with notifications/tools/list_changed.
 	mcpHelperChanging = "changing"
+	// A server that takes a second over a tool call and reads nothing
+	// meanwhile, as a server does that handles one request at a time.
+	mcpHelperBusy = "busy"
 
 	testRevisionStateless = "2026-07-28"
 	testHeaderRegion      = "Mcp-Param-Region"
@@ -126,6 +129,9 @@ func TestHelperMCPServer(t *testing.T) {
 			}
 			fmt.Println(rpcAnswer(msg.ID, "result", tools))
 		case testMethodToolsCall:
+			if mode == mcpHelperBusy {
+				time.Sleep(time.Second)
+			}
 			fmt.Println(rpcAnswer(msg.ID, "result", helperCallResult))
 			if mode == mcpHelperChanging && !changed {
 				changed = true

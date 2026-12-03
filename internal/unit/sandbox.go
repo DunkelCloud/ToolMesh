@@ -53,8 +53,8 @@ func callDescribe(ctx context.Context, unitName, source, sourcePath string, subB
 		}
 	}()
 
-	if _, err := composite.RunString(rt, source); err != nil {
-		return nil, fmt.Errorf("load %s: %w", sourcePath, composite.Detached(err))
+	if _, err := rt.RunString(source); err != nil {
+		return nil, fmt.Errorf("load %s: %w", sourcePath, err)
 	}
 
 	describeVal := rt.Get("describe")
@@ -66,9 +66,9 @@ func callDescribe(ctx context.Context, unitName, source, sourcePath string, subB
 		return nil, fmt.Errorf("unit %s: describe is not callable", unitName)
 	}
 
-	result, err := composite.Call(describeFn, goja.Undefined())
+	result, err := describeFn(goja.Undefined())
 	if err != nil {
-		return nil, fmt.Errorf("unit %s: describe() threw: %w", unitName, composite.Detached(err))
+		return nil, fmt.Errorf("unit %s: describe() threw: %w", unitName, err)
 	}
 	resolved, err := composite.ResolvePromise(result)
 	if err != nil {
@@ -137,8 +137,8 @@ func callExportedFunction(
 		}
 	}()
 
-	if _, err := composite.RunString(rt, source); err != nil {
-		return nil, fmt.Errorf("unit %s: load %s: %w", unitName, sourcePath, composite.Detached(err))
+	if _, err := rt.RunString(source); err != nil {
+		return nil, fmt.Errorf("unit %s: load %s: %w", unitName, sourcePath, err)
 	}
 
 	fnVal := rt.Get(toolName)
@@ -153,14 +153,14 @@ func callExportedFunction(
 	// the exported function is async, and so the microtask queue drains
 	// before RunString returns.
 	wrap := fmt.Sprintf(`(async function(){ "use strict"; return await %s(__toolmesh_params); })()`, toolName)
-	val, err := composite.RunString(rt, wrap)
+	val, err := rt.RunString(wrap)
 	if err != nil {
-		// Detached first: taking the text of the error can be interrupted
-		// in turn.
-		err = composite.Detached(err)
-		if interrupt := composite.InterruptOf(err); interrupt != nil {
+		if interrupt, ok := composite.Interrupted(err); ok {
 			return nil, fmt.Errorf("unit %s: interrupted: %s", unitName, interrupt.Value())
 		}
+		// The exception stays the cause: the unit's code is the operator's
+		// own, not a caller's, and the error a sub-backend call failed with
+		// is reached through it, also by the URL redaction of the executor.
 		return nil, fmt.Errorf("unit %s: %s threw: %w", unitName, toolName, err)
 	}
 	resolved, err := composite.ResolvePromise(val)

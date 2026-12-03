@@ -119,6 +119,24 @@ func TestSchemaToTypeScript_RequiredAnySlice(t *testing.T) {
 	}
 }
 
+// TestSchemaToTypeScript_ArrayParam pins that an array parameter, such as
+// an `in: query` list declared under a bracketed name, is typed as an array
+// in the Code Mode signature, so a caller passes a list, not a string.
+func TestSchemaToTypeScript_ArrayParam(t *testing.T) {
+	schema := map[string]any{
+		contentKeyType: jsonTypeObject,
+		schemaKeyProperties: map[string]any{
+			"codes[]": map[string]any{contentKeyType: jsonTypeArray},
+		},
+	}
+
+	got := schemaToTypeScript(schema)
+
+	if !strings.Contains(got, "codes[]?: any[]") {
+		t.Errorf("codes[] should be an optional array, got:\n%s", got)
+	}
+}
+
 func TestSchemaToTypeScript_NoRequired(t *testing.T) {
 	schema := map[string]any{
 		contentKeyType: jsonTypeObject,

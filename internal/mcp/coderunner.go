@@ -486,9 +486,25 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 	}
 	throws := onError == OnErrorThrow
 
-	// Static analysis: scan code-mode submissions for forbidden patterns
+	// Static analysis: scan code-mode submissions for forbidden patterns. A
+	// script the scan cannot parse is refused, not run unscanned; the runtime
+	// below parses the same text (composite.WrapScript) and would fail on it
+	// too.
 	violations, err := composite.ScanCode(code, "execute_code")
-	if err == nil && len(violations) > 0 {
+	if err != nil {
+		cause := errors.Unwrap(err) // the parser's error, without the composite prefix
+		if cause == nil {
+			cause = err
+		}
+		return &backend.ToolResult{
+			IsError: true,
+			Content: []any{map[string]any{
+				contentKeyType: contentKeyText,
+				contentKeyText: fmt.Sprintf("execute_code: the script does not parse: %v", cause),
+			}},
+		}, nil
+	}
+	if len(violations) > 0 {
 		msgs := make([]string, 0, len(violations))
 		for _, v := range violations {
 			msgs = append(msgs, fmt.Sprintf("line %d: %s", v.Line, v.Message))
@@ -548,7 +564,23 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 		results   []any
 		console   []string
 		failed    = map[failedCall]struct{}{}
+		stopped   any // what the run was stopped for: a *hintStop or errCallLimit
 	)
+	// stoppedRun is the error of the run's stop, nil if there was none: a
+	// call refused for want of a hint proof, or more calls than a run may
+	// make. The interrupt that carries the stop takes effect at the next
+	// step of the script. When goja itself called the function that stopped
+	// the run, as a promise reaction, as a getter of the return value or of
+	// another call's arguments, there may be none: the run looks here as
+	// well, and makes no further call.
+	stoppedRun := func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		if stopped == nil {
+			return nil
+		}
+		return stoppedFor(stopped)
+	}
 
 	rt := goja.New()
 	// Cap JS call-stack depth so unbounded recursion throws a catchable
@@ -556,6 +588,9 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 	rt.SetMaxCallStackSize(maxJSCallStackDepth)
 	composite.LockdownRuntime(rt)
 	composite.InstallTextCodecs(rt)
+	// What argument and return values are read with, taken before the
+	// script runs: the script can change the intrinsics.
+	sandbox := newScriptSandbox(rt)
 
 	// Set up console.log
 	consoleObj := rt.NewObject()
@@ -573,7 +608,7 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 		return nil, fmt.Errorf("execute_code: set console: %w", err)
 	}
 
-	// fail hands a failed call to the script and lists it in the response.
+	// failCall hands a failed call to the script and lists it in the response.
 	// The entry carries what such an entry has always carried, plus the
 	// failure in structured form. With on_error "throw" the call rejects
 	// with that failure as a ToolError; with "return" it resolves to
@@ -596,7 +631,7 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 		}
 		delete(unhandled, p)
 	})
-	fail := func(entry map[string]any, te *toolerr.Error, swallowed failedCall, returned func() goja.Value) goja.Value {
+	failCall := func(entry map[string]any, te *toolerr.Error, swallowed failedCall, returned func() goja.Value) goja.Value {
 		fields := te.Fields()
 		entry[resultKeyToolError] = fields
 		mu.Lock()
@@ -617,17 +652,13 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 	}
 
 	// stop ends the run on reason with an interrupt, which a script cannot
-	// catch. goja delivers an interrupt when code of the script runs next.
-	// A tool function that goja calls itself, as a getter or as the handler
-	// of a promise, does not return to such code, so the reason is kept as
-	// well: no further call is made, and the run ends on it at the latest
-	// when the script has ended. Everything here runs on the goroutine of
-	// the run.
-	var stopped any
+	// catch, and keeps the reason for stoppedRun.
 	stop := func(reason any) goja.Value {
+		mu.Lock()
 		if stopped == nil {
 			stopped = reason
 		}
+		mu.Unlock()
 		rt.Interrupt(reason)
 		return goja.Undefined()
 	}
@@ -646,7 +677,7 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 		sn := sanitized // capture for closure
 		cn := canonical // capture for closure
 		_ = tmObj.Set(sn, func(call goja.FunctionCall) goja.Value {
-			if stopped != nil {
+			if stoppedRun() != nil {
 				return goja.Undefined()
 			}
 
@@ -668,16 +699,15 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 				panic(rt.NewGoError(fmt.Errorf("execute_code: %w", ctx.Err())))
 			}
 
-			// Extract params from the JS call
-			var toolParams map[string]any
-			if len(call.Arguments) > 0 {
-				exported := call.Arguments[0].Export()
-				if m, ok := exported.(map[string]any); ok {
-					toolParams = m
-				}
+			// Extract params from the JS call, as JSON values: the gate, the
+			// backend and the audit trail see the same arguments.
+			toolParams, err := scriptArgs(ctx, sandbox, call)
+			if err != nil {
+				panic(rt.NewGoError(argumentRefused(sn, err)))
 			}
-			if toolParams == nil {
-				toolParams = make(map[string]any)
+			// A getter of the arguments may have been the refused call.
+			if stoppedRun() != nil {
+				return goja.Undefined()
 			}
 
 			r.logger.DebugContext(ctx, "execute_code dispatching",
@@ -695,7 +725,7 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 						outcomeError, err,
 					)
 					text := fmt.Sprintf("coercion failed: %s", err)
-					return fail(
+					return failCall(
 						map[string]any{
 							logKeyTool:      cn,
 							outcomeError:    text,
@@ -720,7 +750,7 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 					logKeyTool, cn,
 					outcomeError, err.Error(),
 				)
-				return fail(
+				return failCall(
 					map[string]any{
 						logKeyTool:      cn,
 						outcomeError:    err.Error(),
@@ -762,11 +792,12 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 					outcomeError:    "not executed: hint proof for " + hintBackend + " missing or expired",
 					resultKeyParams: executor.SanitizeParams(toolParams),
 				})
+				text := hintStopText(result, ran, cut)
 				mu.Unlock()
 				// An interrupt, not an exception: a script cannot catch it,
 				// so the run ends here whatever the script does with errors,
 				// and the refusal reaches the caller.
-				return stop(&hintStop{text: hintStopText(result, ran, cut)})
+				return stop(&hintStop{text: text})
 			}
 
 			// Log result
@@ -793,8 +824,8 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 			if result.IsError {
 				entry[resultKeyParams] = executor.SanitizeParams(toolParams)
 				te := r.toolError(sn, cn, backend.ToolErrorOf(result))
-				te.Result = errorResultObject(result)
-				return fail(
+				te.Result = errorResultValue(rt, result)
+				return failCall(
 					entry,
 					te,
 					failedCall{r.backendLabel(cn), metrics.SwallowedToolError},
@@ -820,7 +851,7 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 		}
 		mn, mfn := name, fn
 		_ = tmObj.Set(mn, func(call goja.FunctionCall) goja.Value {
-			if stopped != nil {
+			if stoppedRun() != nil {
 				return goja.Undefined()
 			}
 			mu.Lock()
@@ -833,11 +864,12 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 			if ctx.Err() != nil {
 				panic(rt.NewGoError(fmt.Errorf("execute_code: %w", ctx.Err())))
 			}
-			params := map[string]any{}
-			if len(call.Arguments) > 0 {
-				if m, ok := call.Arguments[0].Export().(map[string]any); ok {
-					params = m
-				}
+			params, err := scriptArgs(ctx, sandbox, call)
+			if err != nil {
+				panic(rt.NewGoError(argumentRefused(mn, err)))
+			}
+			if stoppedRun() != nil {
+				return goja.Undefined()
 			}
 			result := mfn(ctx, params)
 			entry := map[string]any{logKeyTool: mn, resultKeyResult: result}
@@ -850,8 +882,8 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 				// A built-in tool belongs to no backend.
 				te.Tool, te.Backend = mn, ""
 				te.Message = sandboxCallFailed(mn, te.Message)
-				te.Result = errorResultObject(result)
-				return fail(
+				te.Result = errorResultValue(rt, result)
+				return failCall(
 					entry,
 					te,
 					failedCall{metricsBackendBuiltin, metrics.SwallowedToolError},
@@ -909,33 +941,32 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 		}
 	}()
 
-	// Wrap code in async IIFE so `await` works on toolmesh.* calls
-	wrappedCode := fmt.Sprintf("(async function() {\n\"use strict\";\n%s\n})()", code)
+	// Wrap code in a strict async IIFE so `await` works on toolmesh.* calls;
+	// the static analysis above parsed the same text.
+	wrappedCode := composite.WrapScript(code)
 
-	// endOn ends the run on err, the error goja returned, and endOnStop on
-	// a stop goja did not deliver. Taking the text of err can run code of
-	// the script once more (see composite.Detached), and that code can call
-	// tools and be stopped; so the text is taken first, and the calls are
-	// listed and the outcome is read after it.
-	endOnStop := func() (*backend.ToolResult, error) {
+	// fail ends a run that did not complete with err, or with its stop if it
+	// had one. goja may have called the function that stopped the run itself,
+	// as an iterator or as the toString of the value the script threw, and
+	// gone on to another error before the interrupt took effect; the stop is
+	// what the caller has to act on.
+	fail := func(err error) (*backend.ToolResult, error) {
 		outcome = failedOutcome(ctx)
-		return r.errorResult(results, console), interruptFailure(stopped)
-	}
-	endOn := func(err error) (*backend.ToolResult, error) {
-		failure := runFailure(err)
-		if stopped != nil {
-			return endOnStop()
+		if stop := stoppedRun(); stop != nil {
+			err = stop
 		}
-		outcome = failedOutcome(ctx)
-		return r.errorResult(results, console), failure
+		return r.errorResult(results, console), err
 	}
 
 	val, err := composite.RunString(rt, wrappedCode)
 	if err != nil {
-		return endOn(err)
+		if interrupt, ok := composite.Interrupted(err); ok {
+			return fail(interruptedRun(interrupt))
+		}
+		return fail(fmt.Errorf("execute_code: %w", composite.ThrownError(err)))
 	}
-	if stopped != nil {
-		return endOnStop()
+	if err := stoppedRun(); err != nil {
+		return fail(err)
 	}
 
 	// The script let a failed call's ToolError pass. Say what that means
@@ -948,15 +979,20 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 		return r.toolErrorEnd(results, console, view, opts, uncaughtToolErrorNote, failure, nil)
 	}
 
-	// Resolve promise. Reading what the script ended with runs its getters,
-	// so a tool call, a stop or the deadline can still happen here, and the
-	// run can still fail.
-	retVal, err := composite.ResolvePromise(val)
+	// Resolve promise
+	settled, err := composite.SettledValue(val)
 	if err != nil {
-		return endOn(err)
+		return fail(fmt.Errorf("execute_code: %w", err))
 	}
-	if stopped != nil {
-		return endOnStop()
+	// The return value as JSON. One without a JSON form, such as NaN, ends
+	// the run with an error that names the path to it; the calls the
+	// script made are listed in full, since their projection is missing.
+	retVal, err := scriptReturn(ctx, sandbox, settled)
+	if err == nil {
+		err = stoppedRun()
+	}
+	if err != nil {
+		return fail(err)
 	}
 
 	// The script ran to its end, but a failed call ended in a promise whose
@@ -1058,7 +1094,7 @@ func (r *CodeRunner) installDiscovery(ctx context.Context, rt *goja.Runtime, tmO
 					out[i][jsonKeyGrantRequired] = kits
 				}
 			}
-			return rt.ToValue(out)
+			return sandboxValue(rt, out)
 		})
 	}
 
@@ -1093,7 +1129,7 @@ func (r *CodeRunner) installDiscovery(ctx context.Context, rt *goja.Runtime, tmO
 			if len(kits) > 0 {
 				desc[jsonKeyGrantRequired] = kits
 			}
-			return rt.ToValue(desc)
+			return sandboxValue(rt, desc)
 		})
 	}
 }
@@ -1101,31 +1137,6 @@ func (r *CodeRunner) installDiscovery(ctx context.Context, rt *goja.Runtime, tmO
 // errCallLimit interrupts a script that makes more tool calls than a run
 // may make.
 var errCallLimit = fmt.Errorf("exceeded maximum %d tool calls", maxCodeCalls)
-
-// runFailure is the error of a run that ended on err, which goja returned
-// for the script or for the value the script ended with. A run that was
-// interrupted says why. For anything else the text is goja's. It is taken
-// with care, and the error goja returned does not stay in the chain: both
-// its text and its place in a chain are made by code of the script (see
-// composite.Detached).
-func runFailure(err error) error {
-	err = composite.Detached(err)
-	if interrupt := composite.InterruptOf(err); interrupt != nil {
-		return interruptFailure(interrupt.Value())
-	}
-	return fmt.Errorf("execute_code: %w", err)
-}
-
-// interruptFailure is the error of a run that was interrupted for reason:
-// the text of a hint stop as it is, since it is written for the caller, and
-// anything else, the limit of calls or the end of the context, as the
-// reason of an interrupted run.
-func interruptFailure(reason any) error {
-	if stop, ok := reason.(*hintStop); ok {
-		return errors.New(stop.text)
-	}
-	return fmt.Errorf("execute_code: interrupted: %s", reason)
-}
 
 // thrownError is a ToolError a run threw: the error object the script got
 // and the failure as text.
@@ -1253,6 +1264,17 @@ func errorResultObject(result *backend.ToolResult) any {
 	return nil
 }
 
+// errorResultValue is errorResultObject as a ToolError carries it into the
+// sandbox of rt: objects and arrays of the script's own (see sandboxValue),
+// nil when there is no such content.
+func errorResultValue(rt *goja.Runtime, result *backend.ToolResult) any {
+	content := errorResultObject(result)
+	if content == nil {
+		return nil
+	}
+	return sandboxValue(rt, content)
+}
+
 // toolError completes the failure of a call to the tool cn that a script
 // made as toolmesh.<sn>: it names the tool and its backend, and the message
 // says which call failed.
@@ -1294,6 +1316,23 @@ func (v *toolView) namedTools(code string) []string {
 // refused for want of a hint proof: the text the caller gets.
 type hintStop struct {
 	text string
+}
+
+// interruptedRun is the error a run ends with when it was interrupted: the
+// text of a hint stop, or the reason the run was interrupted for, such as
+// the end of its time.
+func interruptedRun(interrupt *goja.InterruptedError) error {
+	return stoppedFor(interrupt.Value())
+}
+
+// stoppedFor is the error of a run that was stopped for reason: the text of
+// a hint stop, or the reason itself, such as the end of the run's time or
+// more calls than a run may make.
+func stoppedFor(reason any) error {
+	if stop, ok := reason.(*hintStop); ok {
+		return errors.New(stop.text)
+	}
+	return fmt.Errorf("execute_code: interrupted: %s", reason)
 }
 
 // hintRefused reports whether a result is the refusal of a call that lacked
@@ -1550,7 +1589,8 @@ func contentBytes(tr *backend.ToolResult) int {
 // for use inside JavaScript. It finds the first text content block, attempts
 // to parse it as JSON, and returns the parsed value. If parsing fails, it
 // returns the raw string. This lets JS code access response fields directly
-// (e.g. result.id) instead of navigating the ToolMesh envelope.
+// (e.g. result.id) instead of navigating the ToolMesh envelope. Objects and
+// arrays reach the script as its own values (see sandboxValue).
 func extractJSValue(rt *goja.Runtime, result *backend.ToolResult) goja.Value {
 	if result == nil || len(result.Content) == 0 {
 		return goja.Undefined()
@@ -1573,13 +1613,18 @@ func extractJSValue(rt *goja.Runtime, result *backend.ToolResult) goja.Value {
 		// Try to parse as JSON — most API responses are JSON
 		var parsed any
 		if err := json.Unmarshal([]byte(text), &parsed); err == nil {
-			return rt.ToValue(parsed)
+			return sandboxValue(rt, parsed)
 		}
 
 		// Not JSON — return the raw string
 		return rt.ToValue(text)
 	}
 
-	// No text content found — return the raw result
-	return rt.ToValue(result)
+	// No text content found — return the raw result, under the names of its
+	// fields
+	return sandboxValue(rt, map[string]any{
+		"Content":  result.Content,
+		"IsError":  result.IsError,
+		"Metadata": result.Metadata,
+	})
 }

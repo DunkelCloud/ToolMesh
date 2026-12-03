@@ -338,7 +338,7 @@ func TestExecuteCode_OnErrorArgument(t *testing.T) {
 		refusing bool
 	}{
 		{name: "left out", want: "threw " + toolerr.CodeToolError},
-		{name: "null", given: true, want: "threw " + toolerr.CodeToolError},
+		{name: jsonTypeNull, given: true, want: "threw " + toolerr.CodeToolError},
 		{name: "throw", onError: OnErrorThrow, given: true, want: "threw " + toolerr.CodeToolError},
 		{name: "return", onError: OnErrorReturn, given: true, want: "returned"},
 		{name: "upper case with spaces", onError: " Return ", given: true, want: "returned"},

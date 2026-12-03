@@ -596,11 +596,15 @@ func (s *Server) handleToolsList(w http.ResponseWriter, ctx context.Context, req
 
 	mcpTools := make([]map[string]any, 0, len(tools))
 	for _, t := range tools {
-		mcpTools = append(mcpTools, map[string]any{
+		entry := map[string]any{
 			"name":               t.Name,
 			schemaKeyDescription: t.Description,
 			"inputSchema":        t.InputSchema,
-		})
+		}
+		if t.Annotations != nil {
+			entry["annotations"] = t.Annotations
+		}
+		mcpTools = append(mcpTools, entry)
 	}
 
 	result := map[string]any{

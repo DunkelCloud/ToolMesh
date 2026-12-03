@@ -228,6 +228,64 @@ func TestCodeRunner_HintRefusalAtTheCall(t *testing.T) {
 	}
 }
 
+// A refused call ends the run also when goja itself made it, as a promise
+// reaction, as a getter of the return value or of another call's arguments,
+// as the toString of what the script threw or as an iterator, with no step
+// of the script after it at which the interrupt takes effect; and no call
+// is made after it. Before, such a run reported success, or the error goja
+// went on to, without the hint and its proof; a second reaction still made
+// its call, and so did the call whose arguments the getter was part of.
+func TestCodeRunner_HintRefusalInGojasOwnCall(t *testing.T) {
+	day := time.Date(2026, 3, 14, 10, 0, 0, 0, time.UTC)
+	for name, code := range map[string]string{
+		"promise reaction": `await toolmesh.test_bar({});
+Promise.resolve({}).then(toolmesh["test_" + "foo"]);
+Promise.resolve({}).then(toolmesh.test_bar);
+return 1;`,
+		"getter of the return value": `await toolmesh.test_bar({});
+const o = {a: 1};
+Object.defineProperty(o, "late", {get: toolmesh["test_" + "foo"], enumerable: true});
+Object.defineProperty(o, "later", {get: toolmesh.test_bar, enumerable: true});
+return o;`,
+		"getter of another call's arguments": `await toolmesh.test_bar({});
+const a = {};
+Object.defineProperty(a, "x", {get: toolmesh["test_" + "foo"], enumerable: true});
+toolmesh.test_bar(a);
+return 1;`,
+		"toString of the rejection": `await toolmesh.test_bar({});
+throw {toString: toolmesh["test_" + "foo"]};`,
+		"call in the toString of the rejection": `await toolmesh.test_bar({});
+throw {toString() { toolmesh["test_" + "foo"]({}); return "after the stop"; }};`,
+		// The script closes the function it is wrapped in; goja throws in
+		// the step that called the refused function.
+		"iterator outside the wrapper": `toolmesh.test_bar({});
+})();
+const it = {[Symbol.iterator]: toolmesh["test_" + "foo"]};
+[...it];
+(async function() {`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner, b := newProofRunner(t, day)
+			result, err := runner.Execute(ctxForUser("alice"), code)
+			if refusedAsWrapperEscape(t, result, err) {
+				t.Skip("this build refuses a script that closes its wrapper before it runs")
+			}
+			if err == nil || !strings.Contains(err.Error(), proofsArg(backend.HintProof(testHintBackend, proofTestHint, day))) {
+				t.Fatalf("error = %v, want the hint stop with the proof", err)
+			}
+			if !strings.Contains(err.Error(), "The 1 call(s) before it were executed") {
+				t.Errorf("error = %v, want the one call before the refusal reported", err)
+			}
+			if got := calledTools(b); len(got) != 1 || got[0] != testToolBar {
+				t.Errorf("backend calls = %v, want only the call before the refusal", got)
+			}
+			if result == nil {
+				t.Error("no partial result, want the calls listed")
+			}
+		})
+	}
+}
+
 // With the proof passed, a computed name runs as any other.
 func TestCodeRunner_ComputedNameWithProof(t *testing.T) {
 	day := time.Date(2026, 3, 14, 10, 0, 0, 0, time.UTC)

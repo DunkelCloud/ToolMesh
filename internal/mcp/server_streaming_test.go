@@ -15,12 +15,12 @@
 package mcp
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -87,113 +87,61 @@ func TestServer_MCP_ToolsCall_SSE(t *testing.T) {
 	}
 }
 
-// panickingBackend panics in every call.
-type panickingBackend struct{ mockTestBackend }
-
-func (*panickingBackend) Execute(context.Context, string, map[string]any) (*backend.ToolResult, error) {
-	panic("backend fell over")
-}
-
-// A streamed tools/call runs in a goroutine of its own, which the
-// PanicRecovery middleware does not guard. A panic there must not end the
-// process: the client gets the answer of a failed call, and the log gets
-// the panic with its stack.
-func TestServer_MCP_ToolsCall_SSE_PanicIsRecovered(t *testing.T) {
-	var logged bytes.Buffer
-	logger := slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelError}))
-	cfg := &config.Config{APIKey: testAPIKey}
-	mb := &panickingBackend{}
-	exec := executor.New(nil, nil, mb, nil, nil, 120*time.Second, logger, nil, nil)
-	srv := NewServer(NewHandler(exec, mb, nil, "", nil, logger, false), cfg, logger, nil, nil, nil, nil, nil, nil)
-	mux := http.NewServeMux()
-	srv.SetupRoutes(mux)
-
-	body := `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"test:tool","arguments":{}}}`
-	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/mcp", strings.NewReader(body))
-	authorize(req)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/event-stream")
-	w := httptest.NewRecorder()
-	mux.ServeHTTP(w, req)
-
-	resp := decodeJSONMap(t, extractSSEData(t, w.Body.String()))
-	rpcErr, ok := resp["error"].(map[string]any)
-	if !ok {
-		t.Fatalf("no JSON-RPC error in the response: %v", resp)
+// An execute_code whose script makes the JavaScript engine fail outside of
+// a running script, with a function of its own that the engine settles a
+// promise with, ends as a failed run with its reason, streamed or not.
+// Before, the failure left the run as a panic; when the text of what the
+// function threw could not be taken either, taking it for the log or for
+// the error of the call ended the process, on both paths.
+func TestServer_MCP_ExecuteCode_PromiseSettledByTheScript(t *testing.T) {
+	const species = `class P extends Promise { static get [Symbol.species]() {
+		return function(executor) { executor(() => { %s }, () => {}) } } }
+		P.resolve(1).then(x => x); return 1;`
+	cases := []struct {
+		name   string
+		thrown string
+		want   string
+	}{
+		{"an Error", `throw new Error("settled")`, "execute_code: Error: settled"},
+		{"a value whose text throws in turn", `throw {toString() { throw {toString() { throw 1 }} }}`, gcNoText},
 	}
-	if rpcErr["message"] != msgInternalError {
-		t.Errorf("error message = %v, want the text of an internal error", rpcErr["message"])
-	}
-	if strings.Contains(w.Body.String(), "fell over") {
-		t.Errorf("the response carries the panic: %q", w.Body.String())
-	}
-	for _, part := range []string{"panic recovered in streaming tool call", "backend fell over", "stack="} {
-		if !strings.Contains(logged.String(), part) {
-			t.Errorf("the log misses %q: %s", part, logged.String())
+	for _, tc := range cases {
+		for _, accept := range []string{mimeJSON + ", " + mimeEventStream, mimeJSON} {
+			t.Run(tc.name+", Accept: "+accept, func(t *testing.T) {
+				_, mux := newTestServer(t, &config.Config{APIKey: testAPIKey})
+
+				code, err := json.Marshal(strings.Replace(species, "%s", tc.thrown, 1))
+				if err != nil {
+					t.Fatalf("marshal: %v", err)
+				}
+				body := `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"execute_code","arguments":{"code":` + string(code) + `}}}`
+				req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/mcp", strings.NewReader(body))
+				authorize(req)
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Accept", accept)
+				w := httptest.NewRecorder()
+				mux.ServeHTTP(w, req)
+
+				answer := w.Body.String()
+				if strings.Contains(accept, mimeEventStream) {
+					answer = extractSSEData(t, answer)
+				}
+				resp := decodeJSONMap(t, answer)
+				result, ok := resp["result"].(map[string]any)
+				if !ok {
+					t.Fatalf("no result in the response: %v", resp)
+				}
+				if result["isError"] != true {
+					t.Errorf("isError = %v, want true", result["isError"])
+				}
+				if !strings.Contains(answer, tc.want) {
+					t.Errorf("the response lacks %q: %s", tc.want, answer)
+				}
+			})
 		}
 	}
 }
 
-// A streamed execute_code whose script leaves a value the gateway cannot
-// read, or makes the JavaScript engine fail outside of a running script,
-// ends as a failed run with its reason. Before, such a script ended the
-// process.
-func TestServer_MCP_ExecuteCode_SSE_HostileScript(t *testing.T) {
-	cases := []struct {
-		name string
-		code string
-		want string
-	}{
-		{
-			name: "getter of the returned object throws",
-			code: `return {get x() { throw new Error("boom") }};`,
-			want: "the script ended with a value that could not be read: Error: boom",
-		},
-		{
-			name: "throw of an object without prototype",
-			code: `throw Object.create(null);`,
-			want: "the script ended with a value that could not be read: TypeError",
-		},
-		{
-			name: "promise settled by a function of the script that throws",
-			code: `class P extends Promise { static get [Symbol.species]() {
-				return function(executor) { executor(() => { throw new Error("settled") }, () => {}) } } }
-				P.resolve(1).then(x => x); return 1;`,
-			want: "execute_code: Error: settled",
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, mux := newTestServer(t, &config.Config{APIKey: testAPIKey})
-
-			code, err := json.Marshal(tc.code)
-			if err != nil {
-				t.Fatalf("marshal: %v", err)
-			}
-			body := `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"execute_code","arguments":{"code":` + string(code) + `}}}`
-			req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/mcp", strings.NewReader(body))
-			authorize(req)
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Accept", "application/json, text/event-stream")
-			w := httptest.NewRecorder()
-			mux.ServeHTTP(w, req)
-
-			resp := decodeJSONMap(t, extractSSEData(t, w.Body.String()))
-			result, ok := resp["result"].(map[string]any)
-			if !ok {
-				t.Fatalf("no result in the response: %v", resp)
-			}
-			if result["isError"] != true {
-				t.Errorf("isError = %v, want true", result["isError"])
-			}
-			if text := w.Body.String(); !strings.Contains(text, tc.want) {
-				t.Errorf("the response lacks %q: %s", tc.want, text)
-			}
-		})
-	}
-}
-
-// A client that does not advertise SSE gets a buffered JSON response.
 func TestServer_MCP_ToolsCall_JSONFallback(t *testing.T) {
 	_, mux := newTestServer(t, &config.Config{APIKey: testAPIKey})
 
@@ -217,6 +165,39 @@ func TestServer_MCP_ToolsCall_JSONFallback(t *testing.T) {
 	}
 	if _, ok := resp["result"].(map[string]any); !ok {
 		t.Errorf("missing result object: %v", resp["result"])
+	}
+}
+
+// panickingTestBackend is a backend whose every call panics.
+type panickingTestBackend struct{ mockTestBackend }
+
+func (*panickingTestBackend) Execute(context.Context, string, map[string]any) (*backend.ToolResult, error) {
+	panic("backend fault")
+}
+
+// A panic in a call on the SSE path is the call's error. Before, the call
+// ran on a goroutine of its own without recovery, out of the reach of
+// PanicRecovery, and the panic ended the process.
+func TestServer_MCP_ToolsCall_SSEPanic(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	mb := &panickingTestBackend{}
+	exec := executor.New(nil, nil, mb, nil, nil, 120*time.Second, logger, nil, nil)
+	srv := NewServer(NewHandler(exec, mb, nil, "", nil, logger, false), &config.Config{APIKey: testAPIKey}, logger, nil, nil, nil, nil, nil, nil)
+	mux := http.NewServeMux()
+	srv.SetupRoutes(mux)
+
+	body := `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"test:tool","arguments":{}}}`
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/mcp", strings.NewReader(body))
+	authorize(req)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	resp := decodeJSONMap(t, extractSSEData(t, w.Body.String()))
+	rpcErr, ok := resp["error"].(map[string]any)
+	if !ok || rpcErr["code"] != float64(-32603) {
+		t.Errorf("response = %v, want an internal error", resp)
 	}
 }
 

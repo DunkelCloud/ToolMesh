@@ -16,7 +16,9 @@ package composite
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 	"time"
 
@@ -86,35 +88,24 @@ func Execute(
 		}
 	}()
 
-	// Wrap code in an async IIFE so `await` works on api.* calls.
+	// Wrap code in a strict async IIFE so `await` works on api.* calls; this
+	// is the text ScanCode checks.
 	// goja processes the microtask queue (Promises) in leave() when RunString returns,
 	// so the Promise will be resolved by the time we inspect it.
-	wrappedCode := fmt.Sprintf("(async function() {\n\"use strict\";\n%s\n})()", comp.Code)
+	wrappedCode := WrapScript(comp.Code)
 
 	val, err := RunString(rt, wrappedCode)
 	if err != nil {
-		// Detached first: taking the text of the error can be interrupted
-		// in turn.
-		err = Detached(err)
-		if interrupt := InterruptOf(err); interrupt != nil {
-			// The run is interrupted with the error of its context. Keep
-			// it in the chain: a caller tells a deadline that passed from
-			// any other failure by it.
-			if cause, ok := interrupt.Value().(error); ok {
-				return &Result{
-					ConsoleOutput: consoleOutput,
-					AuditEvents:   auditEvents,
-				}, fmt.Errorf("composite %s: interrupted: %w", compositeName, cause)
-			}
+		if interrupt, ok := Interrupted(err); ok {
 			return &Result{
 				ConsoleOutput: consoleOutput,
 				AuditEvents:   auditEvents,
-			}, fmt.Errorf("composite %s: interrupted: %s", compositeName, interrupt.Value())
+			}, fmt.Errorf("composite %s: %w", compositeName, interrupted(interrupt))
 		}
 		return &Result{
 			ConsoleOutput: consoleOutput,
 			AuditEvents:   auditEvents,
-		}, fmt.Errorf("composite %s: %w", compositeName, err)
+		}, fmt.Errorf("composite %s: %w", compositeName, ThrownError(err))
 	}
 
 	// Resolve promise — goja's leave() already drained the microtask queue
@@ -135,30 +126,45 @@ func Execute(
 
 // ResolvePromise extracts the resolved value from a goja Promise.
 // goja processes its microtask queue before returning from RunString,
-// so the Promise should already be fulfilled or rejected.
-//
-// Reading the value runs code of the script once more: exporting an object
-// calls its getters, and the text of a rejection is made by the toString of
-// the rejected value. No script is running then that could catch what that
-// code throws, so goja raises it as a Go panic, and so it does with the
-// interrupt that ends a getter which does not return. ResolvePromise
-// returns both as an error. An interrupt stays in the chain as a
-// *goja.InterruptedError, so that a caller tells a deadline or a stop of
-// its own from a failure of the script (see InterruptOf).
-func ResolvePromise(val goja.Value) (result any, err error) {
+// so the Promise should already be fulfilled or rejected. The export runs
+// the getters of the value, outside the script: what one throws, an error
+// goja raises itself while one runs, such as a TypeError, and an interrupt
+// or a call stack grown too deep, which goja hands over as a panic there,
+// is an error. Any other panic is not the script's (see raisedByGoja).
+func ResolvePromise(val goja.Value) (out any, err error) {
+	result, err := SettledValue(val)
+	if result == nil || err != nil {
+		return nil, err
+	}
 	defer func() {
-		if p := recover(); p != nil {
-			result, err = nil, unreadable(p)
+		switch stop := recover().(type) {
+		case nil:
+		case *goja.InterruptedError:
+			out, err = nil, interrupted(stop)
+		default:
+			if !raisedByGoja(stop) {
+				panic(stop)
+			}
+			out, err = nil, fmt.Errorf("return value: %w", ThrownError(stop))
 		}
 	}()
+	return result.Export(), nil
+}
 
+// promiseType is the Go type goja exports a Promise as.
+var promiseType = reflect.TypeFor[*goja.Promise]()
+
+// SettledValue is ResolvePromise without the export: the script value the
+// Promise val was fulfilled with, or val itself when it is no Promise; nil
+// for undefined and null.
+func SettledValue(val goja.Value) (goja.Value, error) {
 	if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
 		return nil, nil
 	}
 
 	promise, ok := PromiseOf(val)
 	if !ok {
-		return val.Export(), nil
+		return val, nil
 	}
 
 	switch promise.State() {
@@ -167,24 +173,101 @@ func ResolvePromise(val goja.Value) (result any, err error) {
 		if result == nil || goja.IsUndefined(result) || goja.IsNull(result) {
 			return nil, nil
 		}
-		return result.Export(), nil
+		return result, nil
 	case goja.PromiseStateRejected:
 		result := promise.Result()
 		if result == nil {
 			return nil, fmt.Errorf("promise rejected with nil")
 		}
-		return nil, fmt.Errorf("promise rejected: %s", result.String())
+		return nil, fmt.Errorf("promise rejected: %w", ThrownError(result))
 	default:
 		return nil, fmt.Errorf("promise still pending after execution")
 	}
 }
 
-// unreadable is the error for what goja raised while the value a script
-// ended with was read.
-func unreadable(p any) error {
-	err := raised(p)
-	if interrupt, ok := err.(*goja.InterruptedError); ok { //nolint:errorlint // raised returns the interrupt itself
-		return fmt.Errorf("interrupted: %w", interrupt)
+// PromiseOf returns val as the Promise it is, if it is one. It asks for the
+// type first: exporting any other object would export everything it holds,
+// and run its getters.
+func PromiseOf(val goja.Value) (*goja.Promise, bool) {
+	obj, ok := val.(*goja.Object)
+	if !ok || obj.ExportType() != promiseType {
+		return nil, false
 	}
-	return fmt.Errorf("the script ended with a value that could not be read: %w", err)
+	promise, ok := obj.Export().(*goja.Promise)
+	return promise, ok
+}
+
+// interrupted is the error for an interrupt. Its reason stays in the chain
+// when it is an error, as the end of a run's time is: a caller tells a
+// deadline that passed from any other failure by it.
+func interrupted(stop *goja.InterruptedError) error {
+	if cause, ok := stop.Value().(error); ok {
+		return fmt.Errorf("interrupted: %w", cause)
+	}
+	return fmt.Errorf("interrupted: %s", stop.Value())
+}
+
+// noTextForm is the text of a thrown value whose text cannot be taken.
+const noTextForm = "a thrown value without a text form"
+
+// ThrownError is what a script threw, a goja Exception or the value itself,
+// as an error with its text, taken here once. goja takes the text of an
+// object with its toString or valueOf, which run outside the script when Go
+// asks: what they throw, an error goja raises itself, as for an object that
+// has neither, and a call stack grown too deep come as a panic there, and
+// the error then says that the value has no text. An interrupt while they
+// run is the error instead. Any other panic, such as a runtime error of Go
+// code they called, is not the script's and goes on (see raisedByGoja).
+func ThrownError(thrown any) (err error) {
+	defer func() {
+		switch stop := recover().(type) {
+		case nil:
+		case *goja.InterruptedError:
+			err = interrupted(stop)
+		default:
+			if !raisedByGoja(stop) {
+				panic(stop)
+			}
+			err = errors.New(noTextForm)
+		}
+	}()
+	switch x := thrown.(type) {
+	case *goja.StackOverflowError:
+		// goja gives it the place of the call and no text.
+		return errors.New("stack overflow" + x.Error())
+	case goja.Value:
+		return errors.New(x.String())
+	case error:
+		return errors.New(x.Error())
+	default:
+		return fmt.Errorf("%v", x)
+	}
+}
+
+// gojaPackage is the import path of goja.
+var gojaPackage = reflect.TypeFor[goja.Exception]().PkgPath()
+
+// raisedByGoja reports whether stop, recovered from a panic while goja ran
+// script code for Go, is what goja raises for a script: an exception, a
+// value the script threw, a call stack grown too deep, or an error of goja's
+// own such as a TypeError, which it may raise as a value of an unexported
+// type when Go asks it for a conversion. Anything else, such as a runtime
+// error of Go code the script called, is a bug and not the script's.
+func raisedByGoja(stop any) bool {
+	t := reflect.TypeOf(stop)
+	if t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t != nil && t.PkgPath() == gojaPackage
+}
+
+// Interrupted returns the interrupt a run of goja ended with, if err, as
+// RunString returned it, is one. goja returns an interrupt as it is.
+// errors.As is no way to find it: it would also unwrap an exception, and
+// goja runs script code for that, outside the run, as it looks for a
+// GoError on the prototype chain of the thrown value, which a Proxy answers
+// with its getPrototypeOf trap.
+func Interrupted(err error) (*goja.InterruptedError, bool) {
+	interrupt, ok := err.(*goja.InterruptedError) //nolint:errorlint // see above: the chain must not be walked
+	return interrupt, ok
 }

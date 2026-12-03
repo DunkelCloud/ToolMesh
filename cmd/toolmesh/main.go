@@ -474,6 +474,13 @@ func main() {
 	mcpHandler := mcp.NewHandler(exec, compositeBackend, coercer, rawTS, metricsReg, logger, cfg.DebugTools)
 	mcpHandler.SetCodeTimeout(time.Duration(cfg.CodeTimeout) * time.Second)
 	mcpHandler.SetCodeMaxConcurrent(cfg.CodeMaxConcurrent)
+	if err := mcpHandler.SetCodeOnError(cfg.CodeOnError); err != nil {
+		logger.Error("failed to apply TOOLMESH_CODE_ON_ERROR", "error", err)
+		os.Exit(1)
+	}
+	if cfg.CodeOnError == config.CodeOnErrorReturn {
+		logger.Info("execute_code hands a failed tool call to the script as a value (TOOLMESH_CODE_ON_ERROR=return); a script that does not check its results carries on without the data")
+	}
 	uploadLimits := blob.DefaultUploadLimits()
 	uploadLimits.MaxBytes = cfg.FileBrokerMaxFileBytes
 	mcpHandler.SetBlobStore(blobStore, uploadLimits)

@@ -1749,6 +1749,123 @@ Each `execute_code` run gets its own JavaScript runtime (goja), which has no mem
 
 > Long tool calls no longer trip a "connector isn't responding" error: ToolMesh streams the `tools/call` response over SSE and emits keepalives while the backend works, so the MCP client's idle timer never fires mid-call. The per-request write deadline is also lifted for tool calls, so these timeouts — not the HTTP server's `WriteTimeout` — are the real bound.
 
+## Errors in execute_code
+
+A tool call that fails inside an `execute_code` script throws. The script
+catches a `ToolError` and decides whether it goes on:
+
+```javascript
+const pages = [];
+for (const id of ids) {
+  try {
+    pages.push(await toolmesh.wiki_read_page({ id }));
+  } catch (e) {
+    if (e.code !== "not_found") throw e;   // a missing page is fine, anything else is not
+  }
+}
+return pages;
+```
+
+A `ToolError` is an `Error` (`e instanceof ToolError` holds, and so does
+`e instanceof toolmesh.ToolError`) with these properties:
+
+| Property | Content |
+|----------|---------|
+| `name` | `"ToolError"` |
+| `message` | What failed, as text. Starts with the call: `toolmesh.<tool> failed: ...`. Cut after 4096 bytes; the response lists the whole error result |
+| `tool` | Canonical name of the tool, `<backend>_<tool>` |
+| `backend` | Name of the backend that owns the tool; empty for a built-in tool such as `request_grant` |
+| `trace_id` | ID of the call in the log and in the audit trail. Empty when the call failed before it was recorded (arguments that could not be coerced) and for a built-in tool |
+| `code` | What kind of failure it is, see the next table |
+| `http_status` | The status the API answered with. Only for an API's answer |
+| `provider_code` | The API's own error code (`errors.code_path` of the DADL). Only when the API gave one |
+| `api_message` | The API's message (`errors.message_path`). Only when the API gave one |
+| `retryable` | `true` when the failure is temporary and the same call can be made again without doing anything twice |
+| `result` | The content of the error result, when the backend answered the failure with a JSON object or array: for a command over SSH that ended with an exit code, `e.result.exit_code` and `e.result.stdout`; for an MCP server, the JSON it sent with `isError`. Absent otherwise, and for the error status of a REST API, whose message is `api_message`. Not enumerable, so `JSON.stringify(e)` and a returned error leave it out |
+
+A URL in `message`, `api_message` or `provider_code` has lost its query,
+where a credential can sit.
+
+| `code` | Failure |
+|--------|---------|
+| `not_found`, `conflict`, `rate_limited`, `unauthorized`, ... | The API answered with an error status. The code is the semantic code of the [DADL spec, section 8.2](dadl-spec-v0.2.md): what `errors.map` of the tool names, else the default for the status |
+| `invalid_input` | The arguments do not match the tool's declaration, or the API answered 400 or 422 |
+| `denied` | The caller is not authorized to call the tool |
+| `gate_rejected` | A [gate policy](#gate-policies) rejected the call, or its response |
+| `timeout` | The call did not end in time (`TOOLMESH_EXEC_TIMEOUT`, the backend's own timeout, or status 408) |
+| `tool_error` | The call failed and no more is known: an MCP server answered with `isError`, the connection failed, a command over SSH ended with an error |
+
+A DADL can map a status to a code of its own (`insufficient_funds`), and a
+backend can use one (`user_credential_missing` for a
+[credential of the user](#credentials-of-users) that is not stored). Treat a
+code the script does not know like `tool_error`.
+
+`retryable` is `true` when the API answered with a status the DADL lists
+under `retry_on` or `not_ready_on`, ToolMesh has made the retries the DADL
+allows, and the call is one ToolMesh repeats itself. For a `POST` or `PATCH`
+without `idempotency` or `retry_unsafe` it stays `false`: the API may have
+carried the write out. It is also `true` for a
+[resumable upload](#resumable-uploads) that stopped incomplete: the same
+call again continues it.
+
+A failure the script does not catch ends it. So does a failure that ends in
+a promise whose rejection nothing handles when the script is done, such as
+the callback of `items.forEach(async (item) => { ... })`, or a promise the
+script started and never awaited: the script would reach its end without
+the failure and without the data, so the run fails and says so. Use
+`for (const item of items) { await ... }` or `await Promise.all(...)`. In
+both cases the response lists the calls that were made and says what
+happened, and in the second case what the script returned; the results of
+read calls are listed by their size only, since the script is run again,
+unless the call set `include_results`.
+
+Three things end a script whatever it catches: a call refused for a missing
+[hint proof](#backend-hints), the time limit of the run
+(`TOOLMESH_CODE_TIMEOUT`) and the limit of 50 calls.
+
+In the response every failed call is listed with its arguments (`params`,
+secrets redacted) and with `toolError`, an object with the properties above
+except `result`, which the entry itself carries. That holds whether the
+script caught the failure or not.
+
+Composites of a DADL throw the same `ToolError` for a failed `api.*` call.
+There `message` starts with `composite <name>: api.<tool> failed:`,
+`trace_id` is the ID of the composite's own call, and `result` does not
+occur: a composite calls the REST tools of its own backend.
+
+### Failures as values (`TOOLMESH_CODE_ON_ERROR=return`)
+
+Before v0.7.0 a failed call did not throw. It resolved to a value, and the
+script went on:
+
+| Failure | The call resolved to |
+|---------|----------------------|
+| Arguments could not be coerced | `undefined` |
+| The call ended without a result (connection failed, timeout) | an object `{error, tool}` |
+| An error result (API error status, denied, gate, `isError`) | the error text; when that text is JSON, the parsed value, which cannot be told from a result |
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `TOOLMESH_CODE_ON_ERROR` | `throw` | How a failed tool call reaches an `execute_code` script. `throw`: the call throws a `ToolError`. `return`: the call resolves to the values of the table above. Any other value stops the server at startup. |
+
+Set `TOOLMESH_CODE_ON_ERROR=return` when scripts or stored prompts rely on
+the old behavior, for example a loop that is meant to go on after a failed
+call.
+ToolMesh then says in the description of `execute_code` and at the top of
+every `discover_tools` listing that failed calls do not throw, so that a
+model checks the values.
+
+One run can choose the other mode with the argument `on_error` of
+`execute_code` (`"throw"` or `"return"`). Use it to move scripts over one at
+a time: give a script `try`/`catch` around its calls, run it with
+`on_error: "throw"`, and switch the server once all of them run that way.
+`toolmesh_codemode_swallowed_errors_total` ([metrics](metrics.md)) counts
+the scripts that finished with a failed call behind them. As long as it
+grows, scripts on this server get failures they may not look at.
+
+The reasons for the change are in
+[ADR-0008](adr/0008-tool-errors-in-execute-code.md).
+
 ## File Broker
 
 The file broker holds files that tool calls pass around without sending their content through the conversation: `upload_file` fetches a public URL into it, `POST /files/upload` takes a file directly (multipart field `file`, optional `ttl`), and tools with a binary response (audio, images, PDFs) return a download URL under `/blobs/<id>` instead of the bytes. Files are kept in `blobs/` in the data directory for their TTL: 1 hour by default, at most 24 hours for uploads, at most 100 MiB each unless `TOOLMESH_FILE_BROKER_MAX_FILE_BYTES` says otherwise. Files left there by a previous run are removed at startup, since the index of files lives in memory.

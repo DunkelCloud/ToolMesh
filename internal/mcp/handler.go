@@ -158,6 +158,25 @@ func (h *Handler) SetCodeMaxConcurrent(n int) {
 	}
 }
 
+// SetCodeOnError sets how a failed tool call reaches an execute_code script
+// that does not choose with on_error (TOOLMESH_CODE_ON_ERROR): OnErrorThrow, the
+// default, or OnErrorReturn.
+func (h *Handler) SetCodeOnError(mode string) error {
+	if h.codeRunner == nil {
+		return nil
+	}
+	return h.codeRunner.SetOnError(mode)
+}
+
+// codeOnError returns how a failed tool call reaches an execute_code script
+// by default.
+func (h *Handler) codeOnError() string {
+	if h.codeRunner == nil {
+		return OnErrorThrow
+	}
+	return h.codeRunner.OnError()
+}
+
 // isBuiltinTool reports whether a tool name is dispatched directly by the
 // handler instead of through the executor.
 func (h *Handler) isBuiltinTool(name string) bool {
@@ -420,7 +439,7 @@ func (h *Handler) handleDiscoverTools(ctx context.Context, params map[string]any
 		if queryStr == "" && h.rawTS != "" && re.MatchString(h.rawTS) {
 			body = h.rawTS + "\n\n"
 		}
-		body += GenerateToolDefinitions(shown, notes)
+		body += GenerateToolDefinitions(shown, notes, h.codeOnError())
 	case detailSummary:
 		body = GenerateToolSummaries(shown, notes)
 	case detailNames:
@@ -450,7 +469,8 @@ func (h *Handler) handleDiscoverTools(ctx context.Context, params map[string]any
 			grantRequired++
 		}
 	}
-	definitions := body + discoveryFooter(matched, len(tools), len(shown), effectiveDetail, detail == detailAuto, queryStr, grantRequired)
+	definitions := errorContractNote(h.codeOnError()) + body +
+		discoveryFooter(matched, len(tools), len(shown), effectiveDetail, detail == detailAuto, queryStr, grantRequired)
 
 	h.logger.InfoContext(ctx, "discover_tools",
 		argNamePattern, patternStr,
@@ -625,7 +645,27 @@ func (h *Handler) handleExecuteCode(ctx context.Context, params map[string]any) 
 		}
 	}
 
-	result, err := h.codeRunner.ExecuteWithOptions(ctx, code, ExecuteOptions{IncludeResults: includeResults, Proofs: proofs})
+	// on_error is optional: this run's choice of how a failed call reaches
+	// the code. Anything but the two modes is refused rather than ignored,
+	// since the caller wrote the code for the mode it asked for.
+	onError := ""
+	if raw, given := params[argNameOnError]; given && raw != nil {
+		mode, isString := raw.(string)
+		mode = strings.ToLower(strings.TrimSpace(mode))
+		// An empty string is an argument left out, as some clients send it.
+		if !isString || (mode != "" && !ValidOnError(mode)) {
+			return &backend.ToolResult{
+				IsError: true,
+				Content: []any{map[string]any{
+					contentKeyType: contentKeyText,
+					contentKeyText: fmt.Sprintf("Parameter 'on_error' must be %q or %q", OnErrorThrow, OnErrorReturn),
+				}},
+			}
+		}
+		onError = mode
+	}
+
+	result, err := h.codeRunner.ExecuteWithOptions(ctx, code, ExecuteOptions{IncludeResults: includeResults, Proofs: proofs, OnError: onError})
 	if err != nil {
 		h.logger.WarnContext(ctx, "execute_code failed", outcomeError, err)
 		// If we got a partial result (e.g. some calls succeeded before error),
@@ -649,6 +689,19 @@ func (h *Handler) handleExecuteCode(ctx context.Context, params map[string]any) 
 	}
 
 	return result
+}
+
+// executeCodeErrorNote is the part of the execute_code description that
+// says how a failed tool call reaches the code on this server.
+func executeCodeErrorNote(onError string) string {
+	if onError == OnErrorReturn {
+		return "On this server a failed tool call does not throw (on_error \"return\"): it resolves to undefined, an {error, tool} object or the error text, " +
+			"so check each result before using it; on_error:\"throw\" makes it reject with a ToolError (e.code, e.message, ...) instead."
+	}
+	return "A failed tool call throws a ToolError: e.code (the API's failure such as not_found, conflict or rate_limited, or invalid_input, denied, gate_rejected, timeout, tool_error), " +
+		"e.message, e.tool, e.backend, e.trace_id, e.retryable, for an API's answer e.http_status, e.provider_code and e.api_message, " +
+		"and e.result when the backend answered the failure with a JSON object (the exit_code and stdout of a failed command). " +
+		"Uncaught, it ends the script; wrap a call in try/catch where the script should go on, per item in a loop."
 }
 
 // proofsParam reads the proofs argument of execute_code: a list of proof
@@ -729,7 +782,7 @@ func (h *Handler) BuildToolList(ctx context.Context) ([]ToolDefinition, error) {
 	backendDesc := h.buildBackendDescription()
 
 	discoverToolsDesc := "Discovery tool for ToolMesh. Two search modes: `pattern` (case-insensitive regex matched against tool names and descriptions, e.g. \"github\" or \"^netbox_list\") and `query` (free text, BM25-ranked, returns the top 25 most relevant tools — preferred for exploratory searches like \"dns record management\"). Output detail auto-scales with result count: few matches return full TypeScript signatures, more matches return one-line summaries, then names only, then a per-backend overview; override with detail:\"full\"|\"summary\"|\"names\"|\"overview\" and cap results with limit:N. Every response ends with a footer stating matched/shown counts and refine hints. Call this as a SEPARATE MCP tool — inside execute_code use toolmesh.discover(query) and toolmesh.describe(name) instead."
-	executeCodeDesc := "Executes JavaScript that calls backend tools via toolmesh.<backend>_<function>(...). Tools are exposed as a flat snake_case namespace — `toolmesh.github_list_user_repos`, NOT `toolmesh.github.list_user_repos`. Example: `const repos = await toolmesh.github_list_user_repos({username: \"octocat\"}); return repos.slice(0, 5);`. The value you `return` is the response — project/filter inside the code and return only what you need; each tool call is then listed as a compact {tool, status, resultBytes} entry (failed calls keep their full error). Without an explicit `return`, the full results of all calls are returned in order; include_results:true forces full results alongside a return value. In-sandbox discovery: `toolmesh.discover(\"<free text>\", limit?)` returns ranked {name, description, backend} matches and `toolmesh.describe(\"<tool_name>\")` returns the full parameter schema — use them instead of guessing function names or parameters. Rights: `toolmesh.tell_me_my_rights({tools: [...]})` tells which tools you may call and which kits would add the rest, `toolmesh.request_grant({kit, reason})` asks for a kit; the same calls exist as separate MCP tools where listed.discover_tools is NOT a toolmesh.* member and must NOT be invoked from inside this `code` parameter"
+	executeCodeDesc := "Executes JavaScript that calls backend tools via toolmesh.<backend>_<function>(...). Tools are exposed as a flat snake_case namespace — `toolmesh.github_list_user_repos`, NOT `toolmesh.github.list_user_repos`. Example: `const repos = await toolmesh.github_list_user_repos({username: \"octocat\"}); return repos.slice(0, 5);`. The value you `return` is the response — project/filter inside the code and return only what you need; each tool call is then listed as a compact {tool, status, resultBytes} entry (failed calls keep their full error). " + executeCodeErrorNote(h.codeOnError()) + " Without an explicit `return`, the full results of all calls are returned in order; include_results:true forces full results alongside a return value. In-sandbox discovery: `toolmesh.discover(\"<free text>\", limit?)` returns ranked {name, description, backend} matches and `toolmesh.describe(\"<tool_name>\")` returns the full parameter schema — use them instead of guessing function names or parameters. Rights: `toolmesh.tell_me_my_rights({tools: [...]})` tells which tools you may call and which kits would add the rest, `toolmesh.request_grant({kit, reason})` asks for a kit; the same calls exist as separate MCP tools where listed.discover_tools is NOT a toolmesh.* member and must NOT be invoked from inside this `code` parameter"
 	if backendDesc != "" {
 		executeCodeDesc += ". " + backendDesc
 	}
@@ -751,7 +804,7 @@ func (h *Handler) BuildToolList(ctx context.Context) ([]ToolDefinition, error) {
 					},
 					argNameDetail: map[string]any{
 						contentKeyType: jsonTypeString,
-						"enum":         []string{detailAuto, detailFull, detailSummary, detailNames, detailOverview},
+						schemaKeyEnum:  []string{detailAuto, detailFull, detailSummary, detailNames, detailOverview},
 						schemaKeyDescription: "Output detail level. \"auto\" (default) scales with result count: ≤" +
 							fmt.Sprintf("%d", discoverFullMax) + " full TypeScript signatures, ≤" +
 							fmt.Sprintf("%d", discoverSummaryMax) + " one-line summaries, ≤" +
@@ -781,6 +834,13 @@ func (h *Handler) BuildToolList(ctx context.Context) ([]ToolDefinition, error) {
 					argNameIncludeResults: map[string]any{
 						contentKeyType:       jsonTypeBoolean,
 						schemaKeyDescription: "Include the full result of every tool call in the response even when the code returns a value. Default false: with an explicit return, successful calls are compacted to {tool, status, resultBytes} and only the return value carries data.",
+					},
+					argNameOnError: map[string]any{
+						contentKeyType: jsonTypeString,
+						schemaKeyEnum:  []string{OnErrorThrow, OnErrorReturn},
+						schemaKeyDescription: "How a failed tool call reaches the code. \"throw\": the call rejects with a ToolError that try/catch handles. " +
+							"\"return\": the call resolves to undefined, an {error, tool} object or the error text, and the code has to check every result. " +
+							"Leave it out for this server's default, \"" + h.codeOnError() + "\".",
 					},
 					argNameProofs: map[string]any{
 						contentKeyType:       jsonTypeArray,

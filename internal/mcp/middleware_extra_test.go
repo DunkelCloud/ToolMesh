@@ -17,11 +17,15 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/dop251/goja"
 )
 
 func TestSecurityHeaders(t *testing.T) {
@@ -59,6 +63,28 @@ func TestPanicRecovery(t *testing.T) {
 	}
 	if !bytes.Contains(buf.Bytes(), []byte("panic")) {
 		t.Errorf("expected panic to be logged, got %s", buf.String())
+	}
+}
+
+// TestPanicText_ScriptValueIsNotRead: a value of the JavaScript engine is
+// logged by its type. Its text would be made by code of the script, here a
+// toString that throws.
+func TestPanicText_ScriptValueIsNotRead(t *testing.T) {
+	rt := goja.New()
+	_, err := rt.RunString(`throw {toString() { throw new Error("must not run") }}`)
+	var exception *goja.Exception
+	if !errors.As(err, &exception) {
+		t.Fatalf("RunString error = %v, want an exception", err)
+	}
+	for _, rec := range []any{exception, exception.Value()} {
+		got := panicText(rec)
+		if !strings.Contains(got, "raised by a script") || strings.Contains(got, "must not run") {
+			t.Errorf("panicText(%T) = %q", rec, got)
+		}
+	}
+	const text = "disk full"
+	if got := panicText(errors.New(text)); got != text {
+		t.Errorf("panicText of an error = %q, want its text", got)
 	}
 }
 

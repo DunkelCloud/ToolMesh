@@ -135,19 +135,29 @@ start, at zero.
 
 - `ok` — the script ran to completion without throwing.
 - `error` — the script did not run to completion: the static analysis
-  rejected it, it threw an exception it did not catch, it went over the budget
-  of 50 tool calls, or the client canceled the request.
+  rejected it, it threw an exception it did not catch (among them the
+  `ToolError` of a failed tool call), it went over the budget of 50 tool
+  calls, or the client canceled the request.
 - `timeout` — the script ran out of its wall-clock budget
   (`TOOLMESH_CODE_TIMEOUT`).
 
 ### `toolmesh_codemode_swallowed_errors_total` (counter)
 
-Scripts that ran to completion although a tool call in them failed. Inside
-`execute_code` a failed tool call does not throw: the script gets the failure
-as the call's value and runs on. This counter shows how often a script
-finished regardless, possibly without the data it asked for. ToolMesh cannot
-tell a script that checked the value from one that went on without it, so
-both count. Scripts that end in `error` or `timeout` are not counted.
+Scripts that ran to completion although a tool call in them failed and was
+handed to the script as a value. That happens only where failed calls do not
+throw: on a server with `TOOLMESH_CODE_ON_ERROR=return`, or in a run that
+passes `on_error: "return"` (see
+[Errors in execute_code](configuration.md#errors-in-execute_code)). The
+script gets the failure as the call's value and runs on. This counter shows
+how often a script finished regardless, possibly without the data it asked
+for. ToolMesh cannot tell a script that checked the value from one that went
+on without it, so both count. Scripts that end in `error` or `timeout` are
+not counted.
+
+With the default, `throw`, the counter stays at zero: a script has to catch
+a failed call to finish at all. On a server that runs with `return`, it is
+the number to watch before switching to `throw`. Each count is a script that
+would have stopped at the failed call unless it catches it.
 
 A script counts once per backend and reason, however many of its calls failed
 that way; a script with failures from two backends counts once for each.

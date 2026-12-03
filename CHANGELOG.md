@@ -11,8 +11,81 @@ for the full narrative and details.
 
 ## [Unreleased]
 
+### Changed (BREAKING)
+
+- **A failed tool call in `execute_code` throws.** Until now it resolved to a
+  value (`undefined`, an object `{error, tool}` or the error text, depending
+  on where the call failed) and the script went on, often without the data
+  it had asked for. Now the call throws a `ToolError` with a semantic `code`
+  (`not_found`, `rate_limited`, `invalid_input`, `denied`, `gate_rejected`,
+  `timeout`, `tool_error`, ...), `message`, `tool`, `backend`, `trace_id`,
+  `retryable` and, for an API's answer, `http_status`, `provider_code` and
+  `api_message`. Authorization denials and gate rejections carry a code as
+  well. An uncaught `ToolError` ends the script; the response lists the calls
+  made up to it. Composites throw the same `ToolError` for a failed `api.*`
+  call, so `e.code` now exists there for denials, gate rejections and
+  transport errors too, and their errors got `name`, `tool`, `backend`,
+  `trace_id` and `retryable`. `e instanceof ToolError` holds in both. In
+  `execute_code`, when a backend answers a failure with a JSON object or
+  array, such as the exit code and output of a command over SSH, the script
+  has it as `e.result`. A failed call left in a promise that nothing
+  handles (`items.forEach(async ...)`) fails the run instead of getting
+  lost.
+  **Upgrading:** a script that is meant to go on after a failed call needs
+  `try`/`catch` around the call, per item in a loop. A script that tested
+  the returned value (`if (r.error)`, `r === undefined`, a text starting with
+  `Error:`) no longer gets there: the call throws first. To keep the old
+  behavior while scripts and stored prompts are changed, set
+  `TOOLMESH_CODE_ON_ERROR=return`; one run can choose with the new argument
+  `on_error` of `execute_code`. In both modes the response lists a failed
+  call with the fields of its error under `toolError`. See
+  [Errors in execute_code](docs/configuration.md#errors-in-execute_code) and
+  [ADR-0008](docs/adr/0008-tool-errors-in-execute-code.md).
+- `toolmesh_codemode_swallowed_errors_total` counts only where failed calls
+  do not throw (`TOOLMESH_CODE_ON_ERROR=return` or `on_error: "return"`).
+  With the default it stays at zero.
+- In a composite, `e.http_status` of a failed `api.*` call is absent when
+  the failure is not an HTTP response. It was `0` for the few errors with a
+  code and no status. The text of a composite that fails on a child call it
+  does not catch names `ToolError` where it named `GoError`. The message of
+  a failed `api.*` call is cut after 4096 bytes, and a URL in it loses its
+  userinfo, query and fragment, as error texts do everywhere else; a
+  composite that follows a URL an API put into its error message gets that
+  URL without its query.
+- The limit of 50 tool calls ends an `execute_code` script even when the
+  script catches errors. Until now the call beyond the limit threw an error
+  the script could catch; with `try`/`catch` around every call it would have
+  taken the calls that were never made for failed ones. The limit also ends
+  the run when the runtime rather than the script makes the calls, such as
+  tool functions that are the getters of the return value, and no call
+  follows it.
+- Error results carry more in their metadata, which `execute_code` lists:
+  a denied or gate-rejected call its `error_code` and `traceId`; a call that
+  ran out of time `error_code: timeout`, also when the time ran out between
+  retries or in a composite; a temporary failure that is safe to repeat
+  `retryable: true`.
+
 ### Security
 
+- A script in `execute_code` could end the ToolMesh process through a
+  function of its own that the JavaScript engine calls to settle a promise
+  (a `Promise` subclass that names its constructor through
+  `Symbol.species`). The engine does not catch what such a function throws,
+  so it left the run as a panic. Where that panic was recovered, the text
+  of the thrown value was taken for the error or the log, which runs the
+  script's `toString` once more: one that throws a value whose text throws
+  as well could end the process, and one that did not return went on
+  running after the call had ended.
+  Such a run now fails with an error like any other, lists the calls it
+  made, and code that does not return ends at the deadline of the run; a
+  composite fails with an error the same way. A panic in a streamed tool
+  call is logged with its stack, and no recovery takes the text of a value
+  a script threw. Running `execute_code` requires a caller that is signed
+  in.
+- A URL in the metadata of an error result, such as the message an API gave
+  or the audit events of a composite, loses its userinfo, query and
+  fragment, as the URLs in the result's text already did. `execute_code`
+  lists that metadata in its response.
 - The example for `TOOLMESH_TRUSTED_PROXIES` in `.env.example`,
   `docs/configuration.md` and `docker-compose.yml` no longer lists the
   Compose network (`172.18.0.0/16`). The network contains its gateway, and

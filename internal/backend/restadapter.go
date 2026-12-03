@@ -38,6 +38,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/composite"
 	"github.com/DunkelCloud/ToolMesh/internal/credentials"
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
+	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 	"github.com/DunkelCloud/ToolMesh/internal/userctx"
 )
 
@@ -925,7 +926,7 @@ func (a *RESTAdapter) execute(ctx context.Context, toolName string, params map[s
 			// Spec §8 retry safety: a POST/PATCH without idempotency and
 			// without retry_unsafe fails on the first retryable error —
 			// the provider may already have executed the operation.
-			return a.apiErrorResultNote(apiErr,
+			return a.apiErrorResultNote(notRetryable(apiErr),
 				"automatic retry suppressed: non-idempotent write without idempotency or retry_unsafe (DADL spec 8)"), nil
 		}
 		if strategy, ok := retryStrategyFor(errConfig, tool.NotReadyError(resp.StatusCode) != nil); ok {
@@ -971,15 +972,22 @@ func (a *RESTAdapter) execute(ctx context.Context, toolName string, params map[s
 					return a.apiErrorResult(err), nil
 				}
 				if err != nil {
-					return &ToolResult{
+					return withFailureCode(&ToolResult{
 						Content: []any{textContent(fmt.Sprintf("Error after re-auth: %s", err))},
 						IsError: true,
-					}, nil
+					}, err), nil
 				}
 				_, apiErr = classify(resp.StatusCode, body)
 			}
 		}
 		if apiErr != nil {
+			// A status that says "temporary" invites the caller to send
+			// the call again. For a write ToolMesh itself must not repeat
+			// (see above) that would do the work twice, on every way here:
+			// the resend after re-auth included.
+			if !dadl.CanAutoRetry(&tool) {
+				apiErr = notRetryable(apiErr)
+			}
 			return a.apiErrorResult(apiErr), nil
 		}
 	}
@@ -2097,8 +2105,27 @@ func errorToolResult(err error) *ToolResult {
 		if apiErr.ProviderCode != "" {
 			result.Metadata[metadataKeyProviderCode] = apiErr.ProviderCode
 		}
+		if apiErr.Retryable {
+			result.Metadata[metadataKeyRetryable] = true
+		}
+		return result
 	}
-	return result
+	// No answer of the API: a deadline that passed, for one, while the call
+	// waited to send the request again.
+	return withFailureCode(result, err)
+}
+
+// notRetryable returns err with the Retryable flag of its dadl.APIError
+// cleared, for a call the provider may already have carried out: the status
+// says "temporary", but sending the request again could do the work twice.
+func notRetryable(err error) error {
+	var apiErr *dadl.APIError
+	if !errors.As(err, &apiErr) || !apiErr.Retryable {
+		return err
+	}
+	once := *apiErr
+	once.Retryable = false
+	return &once
 }
 
 // paramErrorResult builds the error ToolResult for a call rejected by
@@ -2125,7 +2152,8 @@ func (a *RESTAdapter) apiErrorResultNote(err error, note string) *ToolResult {
 }
 
 // apiErrorFromMetadata reconstructs the structured §8.2 error from an
-// IsError ToolResult, or nil when the result carries no semantic code.
+// IsError ToolResult, or nil when the result carries no semantic code or
+// only a code.
 func apiErrorFromMetadata(result *ToolResult) *dadl.APIError {
 	if result == nil || result.Metadata == nil {
 		return nil
@@ -2136,8 +2164,14 @@ func apiErrorFromMetadata(result *ToolResult) *dadl.APIError {
 	}
 	status, _ := result.Metadata[metadataKeyStatusCode].(int)
 	msg, _ := result.Metadata[metadataKeyErrorMessage].(string)
+	if status == 0 && msg == "" {
+		// A code alone, such as timeout: no answer of an API stands behind
+		// the result, so there is no API error to rebuild.
+		return nil
+	}
 	provider, _ := result.Metadata[metadataKeyProviderCode].(string)
-	return &dadl.APIError{Code: code, HTTPStatus: status, Message: msg, ProviderCode: provider}
+	retryable, _ := result.Metadata[metadataKeyRetryable].(bool)
+	return &dadl.APIError{Code: code, HTTPStatus: status, Message: msg, ProviderCode: provider, Retryable: retryable}
 }
 
 func (a *RESTAdapter) effectivePaginationConfig(tool *dadl.ToolDef) *dadl.PaginationConfig {
@@ -2524,15 +2558,19 @@ const errorBodyWithheld = "(body not shown: the response.redact of the tool cann
 // streamed binary call, which does not read the body as an error message):
 // the §8.2 default semantic code and the status, in the text and in the
 // metadata, so that error-handling code can branch on them, and as much of
-// the body as errorBodyText quotes.
+// the body as errorBodyText quotes, in the text and as the API's message.
 func (a *RESTAdapter) statusErrorResult(tool *dadl.ToolDef, status int, body []byte) *ToolResult {
 	code := dadl.DefaultSemanticCode(status)
+	quoted := a.errorBodyText(tool, body)
 	return &ToolResult{
-		Content: []any{textContent(fmt.Sprintf("[%s] HTTP %d: %s", code, status, a.errorBodyText(tool, body)))},
+		Content: []any{textContent(fmt.Sprintf("[%s] HTTP %d: %s", code, status, quoted))},
 		IsError: true,
+		// What is quoted of the body is the API's message: a composite that
+		// calls the tool gets it as the message of the error it catches.
 		Metadata: map[string]any{
-			metadataKeyErrorCode:  code,
-			metadataKeyStatusCode: status,
+			metadataKeyErrorCode:    code,
+			metadataKeyStatusCode:   status,
+			metadataKeyErrorMessage: quoted,
 		},
 	}
 }
@@ -2883,9 +2921,9 @@ func (a *RESTAdapter) executeComposite(ctx context.Context, name string, comp *d
 		toolNames = append(toolNames, tn)
 	}
 
-	// The executor delegates api.* calls to the RESTAdapter's own Execute,
+	// child delegates one api.* call to the RESTAdapter's own Execute,
 	// converting ToolResult to a plain value for the sandbox.
-	executor := func(ctx context.Context, toolName string, toolParams map[string]any) (any, error) {
+	child := func(ctx context.Context, toolName string, toolParams map[string]any) (any, error) {
 		// A child api.* call bypasses the top-level executor pipeline, so apply
 		// the same authorization and pre-execution gate here, keyed on the
 		// canonical "<backend>_<tool>" name. Fail closed: a missing guard or a
@@ -2920,9 +2958,28 @@ func (a *RESTAdapter) executeComposite(ctx context.Context, name string, comp *d
 			if apiErr := apiErrorFromMetadata(result); apiErr != nil {
 				return nil, apiErr
 			}
-			return nil, fmt.Errorf("tool %s returned error: %v", toolName, result.Content)
+			// No API answer behind the result: keep the code it carries
+			// (timeout, or none).
+			failure := ToolErrorOf(result)
+			failure.Message = fmt.Sprintf("tool %s returned error: %v", toolName, result.Content)
+			return nil, failure
 		}
 		return extractToolResultContent(result), nil
+	}
+
+	// The sandbox throws a failed child call as a ToolError, so every
+	// failure names the tool and the backend, and carries the trace ID of
+	// the composite's own call, which the child belongs to.
+	executor := func(ctx context.Context, toolName string, toolParams map[string]any) (any, error) {
+		value, err := child(ctx, toolName, toolParams)
+		if err != nil {
+			te := toolerr.From(err)
+			te.Tool = a.spec.Backend.Name + "_" + toolName
+			te.Backend = a.spec.Backend.Name
+			te.TraceID = toolerr.TraceID(ctx)
+			return nil, te
+		}
+		return value, nil
 	}
 
 	result, err := composite.Execute(ctx, comp, name, toolNames, executor, params)
@@ -2932,7 +2989,7 @@ func (a *RESTAdapter) executeComposite(ctx context.Context, name string, comp *d
 			"composite", name,
 			"error", err,
 		)
-		return &ToolResult{
+		return withFailureCode(&ToolResult{
 			Content: []any{textContent(fmt.Sprintf("Error: %s", err))},
 			IsError: true,
 			Metadata: map[string]any{
@@ -2941,7 +2998,7 @@ func (a *RESTAdapter) executeComposite(ctx context.Context, name string, comp *d
 				"consoleOutput": result.ConsoleOutput,
 				"auditEvents":   result.AuditEvents,
 			},
-		}, nil
+		}, err), nil
 	}
 
 	// Marshal the result value to JSON for the MCP content block

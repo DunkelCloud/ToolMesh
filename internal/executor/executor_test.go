@@ -566,6 +566,12 @@ func TestExecuteTool_ErrorResultRedactsURLQuery(t *testing.T) {
 					contentKeyType: contentKeyText,
 					contentKeyText: `Error: max retries exceeded: Get "https://api.example.com/v1?api_key=` + secret + `": EOF`,
 				}},
+				// What an API says in its error travels in the metadata
+				// too, for code that branches on it.
+				Metadata: map[string]any{
+					"error_message": "no such item, see https://api.example.com/v1?api_key=" + secret,
+					"statusCode":    404,
+				},
 			}, nil
 		},
 	}
@@ -577,5 +583,12 @@ func TestExecuteTool_ErrorResultRedactsURLQuery(t *testing.T) {
 	}
 	if text := resultText(res); strings.Contains(text, secret) || !strings.Contains(text, "https://api.example.com/v1") {
 		t.Errorf("result text = %q", text)
+	}
+	message, _ := res.Metadata["error_message"].(string)
+	if strings.Contains(message, secret) || !strings.Contains(message, "https://api.example.com/v1") {
+		t.Errorf("metadata error_message = %q", message)
+	}
+	if res.Metadata["statusCode"] != 404 {
+		t.Errorf("metadata that is no text changed: %v", res.Metadata)
 	}
 }

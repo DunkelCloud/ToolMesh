@@ -152,7 +152,7 @@ func New(opts Options) *Registry {
 	swallowedErrors := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: metricsNamespace,
 		Name:      "codemode_swallowed_errors_total",
-		Help:      "execute_code scripts that ended without throwing although a tool call in them failed, counted once per script, backend and reason. reason=dispatch|coercion|tool_error.",
+		Help:      "execute_code scripts that ran to their end although a tool call in them failed and reached them as a value (on_error return), counted once per script, backend and reason. reason=dispatch|coercion|tool_error.",
 	}, []string{labelBackend, "reason"})
 
 	healthUp := prometheus.NewGaugeVec(prometheus.GaugeOpts{

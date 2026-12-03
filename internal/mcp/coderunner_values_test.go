@@ -344,8 +344,8 @@ func TestCodeMode_ReturnValueGetterStops(t *testing.T) {
 	t.Run("call stack too deep", func(t *testing.T) {
 		f := newAVFixture(t, false)
 		_, err := f.runner.Execute(f.ctx, `const down = (n) => down(n + 1) + 1; return {get deep() { return down(0); }};`)
-		if err == nil || !strings.Contains(err.Error(), "execute_code: return value: ") {
-			t.Fatalf("error = %v, want the return value named", err)
+		if err == nil || !strings.Contains(err.Error(), "execute_code: return value: stack overflow at ") {
+			t.Fatalf("error = %v, want the return value and the stack overflow named", err)
 		}
 	})
 
@@ -638,7 +638,7 @@ func TestCodeMode_NumberTextsWithoutJSONForm(t *testing.T) {
 
 	for _, text := range []string{"NaN", "Infinity", "-inf"} {
 		mb.calls = nil
-		res, err := runner.Execute(testCtx(), `await toolmesh.test_foo({limit: "`+text+`"}); return 1;`)
+		res, err := runner.Execute(testCtx(), `try { await toolmesh.test_foo({limit: "`+text+`"}); } catch (e) {} return 1;`)
 		if err != nil {
 			t.Fatalf("%s: %v", text, err)
 		}

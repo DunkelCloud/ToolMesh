@@ -130,6 +130,12 @@ type Config struct {
 	// memory limit of its own. TOOLMESH_CODE_MAX_CONCURRENT, default 16.
 	CodeMaxConcurrent int
 
+	// CodeOnError is how a failed tool call reaches an execute_code script
+	// that does not choose with the on_error argument: "throw" (default),
+	// the call rejects with a ToolError, or "return", the call resolves to
+	// a value as it did before the ToolError existed. TOOLMESH_CODE_ON_ERROR.
+	CodeOnError string
+
 	// Authorization. AuthzMode is "embedded" (default), "external" or
 	// "disabled" (TOOLMESH_AUTHZ_MODE; the deprecated OPENFGA_MODE maps onto
 	// it when it is not set). AuthzModeSource says which of the two set it,
@@ -334,6 +340,12 @@ type Config struct {
 	DevMode bool
 }
 
+// Values of TOOLMESH_CODE_ON_ERROR.
+const (
+	CodeOnErrorThrow  = "throw"
+	CodeOnErrorReturn = "return"
+)
+
 // Load reads configuration from environment variables with sensible defaults.
 func Load() (*Config, error) {
 	cfg := &Config{
@@ -446,6 +458,17 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("invalid TOOLMESH_CODE_MAX_CONCURRENT: %d (must be 0 for no limit, or positive)", codeMax)
 	}
 	cfg.CodeMaxConcurrent = codeMax
+
+	// Fail fast on a typo: a value that is neither mode would otherwise
+	// leave the operator on the default while they believe they chose.
+	onError := strings.ToLower(strings.TrimSpace(envStr("TOOLMESH_CODE_ON_ERROR", CodeOnErrorThrow)))
+	if onError == "" {
+		onError = CodeOnErrorThrow
+	}
+	if onError != CodeOnErrorThrow && onError != CodeOnErrorReturn {
+		return nil, fmt.Errorf("invalid TOOLMESH_CODE_ON_ERROR: %q (must be %q or %q)", onError, CodeOnErrorThrow, CodeOnErrorReturn)
+	}
+	cfg.CodeOnError = onError
 
 	// Fail fast on a typo here: the value only ever surfaces as a Location
 	// header on the site root, where a silently-ignored setting would look

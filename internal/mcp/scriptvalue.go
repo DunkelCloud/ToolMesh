@@ -174,7 +174,7 @@ func scriptReturn(ctx context.Context, sb *scriptSandbox, v goja.Value) (out any
 		case *goja.InterruptedError:
 			out, err = nil, interruptedRun(stop)
 		case *goja.StackOverflowError:
-			out, err = nil, fmt.Errorf("execute_code: return value: %w", stop)
+			out, err = nil, fmt.Errorf("execute_code: return value: %w", composite.ThrownError(stop))
 		default:
 			panic(stop)
 		}

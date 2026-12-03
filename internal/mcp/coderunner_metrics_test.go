@@ -214,7 +214,10 @@ func TestExecuteCode_Metrics(t *testing.T) {
 			h, m := newMetricsTestHandler(&mb)
 			h.SetCodeTimeout(tc.timeout)
 
-			if _, err := h.HandleToolCall(testCtx(), toolExecuteCode, map[string]any{argNameCode: tc.code}); err != nil {
+			// Swallowed errors exist with on_error "return" only: a failure
+			// that is thrown cannot be carried past.
+			args := map[string]any{argNameCode: tc.code, argNameOnError: OnErrorReturn}
+			if _, err := h.HandleToolCall(testCtx(), toolExecuteCode, args); err != nil {
 				t.Fatalf("HandleToolCall: %v", err)
 			}
 

@@ -33,6 +33,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/gate"
 	"github.com/DunkelCloud/ToolMesh/internal/metrics"
 	"github.com/DunkelCloud/ToolMesh/internal/telemetry"
+	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 	"github.com/DunkelCloud/ToolMesh/internal/urlredact"
 	"github.com/DunkelCloud/ToolMesh/internal/userctx"
 	"github.com/google/uuid"
@@ -287,7 +288,7 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 			entry.Status = statusError
 			entry.Error = fmt.Sprintf("authz check failed: %v", err)
 			e.recordAudit(ctx, entry)
-			return nil, fmt.Errorf("authz check failed: %w", err)
+			return nil, callFailure(traceID, fmt.Errorf("authz check failed: %w", err))
 		}
 		if !allowed {
 			// Deny with remedy: name the kits that would allow the call, so
@@ -304,13 +305,8 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 				addMetadata(&entry, metaRemedyKits, strings.Join(kits, ","))
 			}
 			e.recordAudit(ctx, entry)
-			return &backend.ToolResult{
-				IsError: true,
-				Content: []any{map[string]any{
-					contentKeyType: contentKeyText,
-					contentKeyText: fmt.Sprintf("User %s is not authorized to execute tool %s.%s", uc.UserID, req.ToolName, remedy),
-				}},
-			}, nil
+			return backend.RefusalResult(toolerr.CodeDenied, traceID,
+				fmt.Sprintf("User %s is not authorized to execute tool %s.%s", uc.UserID, req.ToolName, remedy)), nil
 		}
 		if kit = e.appliedKit(authzReq); kit != "" {
 			addMetadata(&entry, metaKitApplied, kit)
@@ -359,7 +355,12 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 			entry.Status = statusError
 			entry.Error = err.Error()
 			e.recordAudit(ctx, entry)
-			return backend.ParamErrorResult(err), nil
+			rejected := backend.ParamErrorResult(err)
+			if rejected.Metadata == nil {
+				rejected.Metadata = make(map[string]any)
+			}
+			rejected.Metadata[backend.MetadataKeyTraceID] = traceID
+			return rejected, nil
 		}
 		// The gate and the backend see the effective arguments: declared
 		// defaults filled in, numeric strings as numbers, numbers and
@@ -404,13 +405,7 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 			if remedy != "" {
 				msg = strings.TrimSuffix(msg, ".") + "." + remedy
 			}
-			return &backend.ToolResult{
-				IsError: true,
-				Content: []any{map[string]any{
-					contentKeyType: contentKeyText,
-					contentKeyText: msg,
-				}},
-			}, nil
+			return backend.RefusalResult(toolerr.CodeGateRejected, traceID, msg), nil
 		}
 		if len(pre.Modifications) > 0 {
 			entry.Modifications = append(entry.Modifications, pre.Modifications...)
@@ -432,6 +427,9 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 
 	execCtx, execCancel := context.WithTimeout(ctx, e.timeout)
 	defer execCancel()
+	// A failure raised below this call, such as a composite's child call,
+	// names the trace ID of the call it belongs to.
+	execCtx = toolerr.WithTraceID(execCtx, traceID)
 
 	result, err := e.backend.Execute(execCtx, req.ToolName, req.Params)
 	if err != nil {
@@ -444,7 +442,7 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 		entry.Status = statusError
 		entry.Error = err.Error()
 		e.recordAudit(ctx, entry)
-		return nil, fmt.Errorf("backend execution failed for %s: %w", req.ToolName, err)
+		return nil, callFailure(traceID, fmt.Errorf("backend execution failed for %s: %w", req.ToolName, err))
 	}
 	if result != nil && result.IsError {
 		redactErrorResult(result)
@@ -489,13 +487,8 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 			entry.Status = statusDenied
 			entry.Error = fmt.Sprintf("gate rejected (post-execution): %v", err)
 			e.recordAudit(ctx, entry)
-			return &backend.ToolResult{
-				IsError: true,
-				Content: []any{map[string]any{
-					contentKeyType: contentKeyText,
-					contentKeyText: fmt.Sprintf("Gate rejected (post-execution): %s", err),
-				}},
-			}, nil
+			return backend.RefusalResult(toolerr.CodeGateRejected, traceID,
+				fmt.Sprintf("Gate rejected (post-execution): %s", err)), nil
 		}
 		if len(post.Modifications) > 0 {
 			entry.Modifications = append(entry.Modifications, post.Modifications...)
@@ -510,7 +503,7 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 	duration := time.Since(start).Milliseconds()
 	result.Metadata["latencyMs"] = duration
 	result.Metadata["user"] = uc.UserID
-	result.Metadata["traceId"] = traceID
+	result.Metadata[backend.MetadataKeyTraceID] = traceID
 
 	// Step 6: Record audit entry (success)
 	entry.DurationMs = duration
@@ -530,6 +523,15 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 	)
 
 	return result, nil
+}
+
+// callFailure is the error of a call that ended without a result, with the
+// trace ID of the call, so that a script that catches it can name the call.
+// Its text is err's own.
+func callFailure(traceID string, err error) error {
+	failure := toolerr.From(err)
+	failure.TraceID = traceID
+	return failure
 }
 
 // CheckChild authorizes and pre-gates a nested tool call made from inside a
@@ -561,7 +563,8 @@ func (e *Executor) CheckChild(ctx context.Context, toolName string, params map[s
 			return fmt.Errorf("authz check failed for child tool %s: %w", toolName, err)
 		}
 		if !allowed {
-			return fmt.Errorf("user %s is not authorized to execute child tool %s", uc.UserID, toolName)
+			return toolerr.New(toolerr.CodeDenied,
+				fmt.Sprintf("user %s is not authorized to execute child tool %s", uc.UserID, toolName))
 		}
 		kit = e.appliedKit(authzReq)
 	}
@@ -577,7 +580,7 @@ func (e *Executor) CheckChild(ctx context.Context, toolName string, params map[s
 		}
 		pre, err := e.gate.EvaluatePre(gctx)
 		if err != nil {
-			return fmt.Errorf("gate rejected child tool %s: %w", toolName, err)
+			return toolerr.Coded(toolerr.CodeGateRejected, fmt.Errorf("gate rejected child tool %s: %w", toolName, err))
 		}
 		if len(pre.Skipped) > 0 {
 			e.logger.InfoContext(ctx, "kit replaces the pre-execution gate for child tool",
@@ -632,7 +635,7 @@ func (e *Executor) recordAudit(ctx context.Context, entry audit.AuditEntry) {
 }
 
 // redactErrorResult removes userinfo, query and fragment from every URL in
-// the text content of an error result. Such a text is often built from an
+// the text content and in the metadata texts of an error result. Such a text is often built from an
 // error whose structure is gone (a retry that failed, a token request), and
 // a request URL in it can carry a query-injected credential.
 func redactErrorResult(result *backend.ToolResult) {
@@ -643,6 +646,14 @@ func redactErrorResult(result *backend.ToolResult) {
 		}
 		if text, ok := m[contentKeyText].(string); ok {
 			m[contentKeyText] = urlredact.Text(text)
+		}
+	}
+	// The metadata repeats parts of the error for code that branches on
+	// them, such as the message an API gave. They reach the caller as the
+	// text does, so they get the same treatment.
+	for key, value := range result.Metadata {
+		if text, ok := value.(string); ok {
+			result.Metadata[key] = urlredact.Text(text)
 		}
 	}
 }

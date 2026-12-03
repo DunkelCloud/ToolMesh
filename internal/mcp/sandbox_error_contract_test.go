@@ -23,13 +23,25 @@ package mcp
 // script: it calls the tool, catches whatever is thrown and reports what it
 // saw.
 //
-// Each case has three subtests:
+// The contract (docs/adr/0008-tool-errors-in-execute-code.md): a failed call
+// throws a ToolError, the same in both sandboxes. execute_code can also hand
+// the failure to the script as a value (on_error "return"), the shape it had
+// before the ToolError existed.
 //
-//   - execute_code: the shape the script sees in execute_code today.
-//   - composite: the shape the script sees in a composite today.
-//   - contract: whether both sandboxes report the failure the same way —
-//     both throw with the same code, both return the same kind of value, or
-//     both abort the run.
+// Each case has four subtests:
+//
+//   - execute_code on_error=throw: the ToolError the script catches.
+//   - execute_code on_error=return: the value the script gets instead. These
+//     shapes are frozen; a change here breaks scripts that run with
+//     TOOLMESH_CODE_ON_ERROR=return.
+//   - composite: what the script catches in a composite.
+//   - contract: whether execute_code (on_error "throw") and a composite
+//     report the failure the same way — the same ToolError fields, or both
+//     abort the run.
+//
+// In both modes the execute_code response lists the failed call with the
+// fields of the ToolError under toolError; the execute_code subtests check
+// that entry too.
 //
 // Where the sandboxes differ, the case records the divergence and the
 // contract subtest is skipped with it, so a divergence is never accepted
@@ -59,6 +71,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 	"github.com/DunkelCloud/ToolMesh/internal/executor"
 	"github.com/DunkelCloud/ToolMesh/internal/gate"
+	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 	"github.com/DunkelCloud/ToolMesh/internal/tsdef"
 	"github.com/DunkelCloud/ToolMesh/internal/userctx"
 )
@@ -68,6 +81,7 @@ const (
 	ecUser         = "u1"
 	ecShop         = "shop"  // REST backend (DADL) holding the probe composites
 	ecRelay        = "relay" // upstream MCP backend
+	ecEcho         = "echo"  // built-in backend with a coerced tool
 	ecProbe        = "probe"
 	ecProbeShort   = "probe_short"
 	ecParamID      = "id"
@@ -84,7 +98,17 @@ const (
 	ecKindObject   = "object"
 	ecKindUndef    = "undefined"
 	ecKindError    = "error"
+	ecFormatJSON   = "json"
+	ecSlowDown     = "slow down"
 	ecUpstreamText = "upstream lookup failed: no record 42"
+	ecUpstreamJSON = `{"error": "not_found", "detail": "no record 42"}`
+	ecUnknownParam = `tool "list_items": unknown parameter "limt" (did you mean "limit"?); declared parameters: limit (integer, in: query)`
+)
+
+// Parts of the error texts of the timeout and deadline cases.
+const (
+	ecClientTimeout = "Client.Timeout exceeded"
+	ecDeadline      = "context deadline exceeded"
 )
 
 // Timing of the two deadline cases. The REST client gives up on a request
@@ -100,7 +124,7 @@ const (
 
 // ecProbeScript is the script body both sandboxes run; the sandbox-specific
 // prefix defines call(). It reports either the value the call resolved to or
-// the error it threw, with the semantic fields a composite error carries.
+// the error it threw, with the fields of a ToolError.
 const ecProbeScript = `
 let out;
 try {
@@ -110,9 +134,16 @@ try {
   if (out.kind === "object") { out.keys = Object.keys(v).sort().join(","); }
 } catch (e) {
   out = {threw: true, kind: "error", text: String(e && e.message !== undefined ? e.message : e)};
+  out.is_error = e instanceof Error;
+  if (e && e.name !== undefined) { out.name = e.name; }
   if (e && e.code !== undefined) { out.code = e.code; }
   if (e && e.http_status !== undefined) { out.http_status = e.http_status; }
   if (e && e.provider_code !== undefined) { out.provider_code = e.provider_code; }
+  if (e && e.api_message !== undefined) { out.api_message = e.api_message; }
+  if (e && e.tool !== undefined) { out.tool = e.tool; }
+  if (e && e.backend !== undefined) { out.backend = e.backend; }
+  if (e && e.retryable !== undefined) { out.retryable = e.retryable; }
+  if (e && e.trace_id) { out.traced = true; }
 }
 return out;
 `
@@ -136,7 +167,8 @@ if (ctx.phase === "pre" && ctx.tool === "shop_report") {
 
 // ecShape is the expected outcome of the probe in one sandbox. Every field
 // but the text must match exactly; the text must start with prefix and
-// contain contains.
+// contain contains. A shape that threw is a ToolError: the probe must have
+// caught an Error of that name which names the case's tool and its backend.
 type ecShape struct {
 	aborted      bool
 	threw        bool
@@ -145,8 +177,13 @@ type ecShape struct {
 	code         string
 	httpStatus   int
 	providerCode string
-	prefix       string
-	contains     string
+	apiMessage   string
+	retryable    bool
+	// untraced says that the failure carries no trace ID: it happened
+	// before the call was recorded.
+	untraced bool
+	prefix   string
+	contains string
 }
 
 // ecOutcome is what the probe reported, or — when Aborted — that the run
@@ -158,32 +195,65 @@ type ecOutcome struct {
 	Kind         string `json:"kind"`
 	Text         string `json:"text"`
 	Keys         string `json:"keys"`
+	IsError      bool   `json:"is_error"`
+	Name         string `json:"name"`
 	Code         string `json:"code"`
 	HTTPStatus   int    `json:"http_status"`
 	ProviderCode string `json:"provider_code"`
+	APIMessage   string `json:"api_message"`
+	Tool         string `json:"tool"`
+	Backend      string `json:"backend"`
+	Retryable    bool   `json:"retryable"`
+	Traced       bool   `json:"traced"`
 }
 
 // signal is how the outcome lets the script tell what happened, the part of
 // the outcome both sandboxes must share to report a failure the same way.
+// For a thrown error that is every field of the ToolError but the text of
+// its message and the value of its trace ID.
 func (o ecOutcome) signal() string {
 	switch {
 	case o.Aborted:
 		return "aborts the run"
 	case o.Threw:
-		return fmt.Sprintf("throws (code %q)", o.Code)
+		return fmt.Sprintf("throws %s (code %q, http_status %d, provider_code %q, api_message %q, tool %q, backend %q, retryable %t, traced %t)",
+			o.Name, o.Code, o.HTTPStatus, o.ProviderCode, o.APIMessage, o.Tool, o.Backend, o.Retryable, o.Traced)
 	default:
 		return "returns a value of kind " + o.Kind
 	}
 }
 
-func (s ecShape) check(t *testing.T, got ecOutcome) {
+// check compares what the probe reported for the tool with the shape.
+func (s ecShape) check(t *testing.T, tool string, got ecOutcome) {
 	t.Helper()
 	if got.Aborted != s.aborted || got.Threw != s.threw || got.Kind != s.kind ||
 		got.Keys != s.keys || got.Code != s.code || got.HTTPStatus != s.httpStatus ||
-		got.ProviderCode != s.providerCode ||
+		got.ProviderCode != s.providerCode || got.APIMessage != s.apiMessage || got.Retryable != s.retryable ||
 		!strings.HasPrefix(got.Text, s.prefix) || !strings.Contains(got.Text, s.contains) {
 		t.Errorf("probe outcome\n got: %+v\nwant: %+v", got, s)
 	}
+	if !s.threw {
+		return
+	}
+	if !got.IsError || got.Name != toolerr.Name {
+		t.Errorf("caught an error named %q (instanceof Error: %t), want a %s", got.Name, got.IsError, toolerr.Name)
+	}
+	if got.Tool != tool || got.Backend != ecBackendOf(tool) {
+		t.Errorf("error names tool %q of backend %q, want %q of %q", got.Tool, got.Backend, tool, ecBackendOf(tool))
+	}
+	if got.Traced == s.untraced {
+		t.Errorf("error carries a trace ID: %t, want %t", got.Traced, !s.untraced)
+	}
+}
+
+// ecBackendOf names the fixture backend that owns a tool.
+func ecBackendOf(tool string) string {
+	for _, name := range []string{ecShop, ecRelay, ecEcho} {
+		if strings.HasPrefix(tool, name+"_") {
+			return name
+		}
+	}
+	return ""
 }
 
 // ecCase is one failure, driven through both sandboxes.
@@ -197,13 +267,16 @@ type ecCase struct {
 	// and the timeout of the short probe composite.
 	shortRun bool
 
-	codeMode ecShape
+	// throws is what the script catches in execute_code with on_error
+	// "throw"; returns is the value it gets with on_error "return".
+	throws  ecShape
+	returns ecShape
 	// composite is nil when a composite cannot make the call at all;
 	// noComposite says why.
 	composite   *ecShape
 	noComposite string
-	// divergence names how the sandboxes report the failure differently;
-	// empty when they agree.
+	// divergence names how execute_code (on_error "throw") and a composite
+	// report the failure differently; empty when they agree.
 	divergence string
 }
 
@@ -215,22 +288,79 @@ func TestSandboxErrorContract(t *testing.T) {
 			name: "REST error mapped by the errors config",
 			tool: "shop_get_item",
 			args: map[string]any{ecParamID: ecMissingID},
-			codeMode: ecShape{
+			throws: ecShape{
+				threw: true, kind: ecKindError,
+				code: dadl.ErrCodeNotFound, httpStatus: http.StatusNotFound, providerCode: "item_missing",
+				apiMessage: "No item with id missing",
+				prefix:     "toolmesh.shop_get_item failed: [not_found] HTTP 404: No item with id missing (provider_code=item_missing)",
+			},
+			returns: ecShape{
 				kind:   ecKindString,
 				prefix: "Error: [not_found] HTTP 404: No item with id missing (provider_code=item_missing)",
 			},
 			composite: &ecShape{
 				threw: true, kind: ecKindError,
 				code: dadl.ErrCodeNotFound, httpStatus: http.StatusNotFound, providerCode: "item_missing",
-				prefix: "composite probe: api.get_item failed: [not_found] HTTP 404",
+				apiMessage: "No item with id missing",
+				prefix:     "composite probe: api.get_item failed: [not_found] HTTP 404",
 			},
-			divergence: "execute_code returns the error text as a string; a composite throws an error carrying code, http_status and provider_code",
+		},
+		{
+			name: "temporary REST error of a call that can be repeated",
+			tool: "shop_get_quota",
+			throws: ecShape{
+				threw: true, kind: ecKindError,
+				code: dadl.ErrCodeRateLimited, httpStatus: http.StatusTooManyRequests, retryable: true,
+				apiMessage: ecSlowDown,
+				prefix:     "toolmesh.shop_get_quota failed: [rate_limited] HTTP 429: " + ecSlowDown,
+			},
+			returns: ecShape{
+				kind:   ecKindString,
+				prefix: "Error: [rate_limited] HTTP 429: " + ecSlowDown,
+			},
+			composite: &ecShape{
+				threw: true, kind: ecKindError,
+				code: dadl.ErrCodeRateLimited, httpStatus: http.StatusTooManyRequests, retryable: true,
+				apiMessage: ecSlowDown,
+				prefix:     "composite probe: api.get_quota failed: [rate_limited] HTTP 429: " + ecSlowDown,
+			},
+		},
+		{
+			// The status says "temporary", but the API may have carried the
+			// write out: the error must not invite a script to repeat it.
+			name: "temporary REST error of a write that must not be repeated",
+			tool: "shop_charge",
+			throws: ecShape{
+				threw: true, kind: ecKindError,
+				code: dadl.ErrCodeRateLimited, httpStatus: http.StatusTooManyRequests,
+				apiMessage: ecSlowDown,
+				prefix:     "toolmesh.shop_charge failed: [rate_limited] HTTP 429: " + ecSlowDown,
+				contains:   "automatic retry suppressed",
+			},
+			returns: ecShape{
+				kind:     ecKindString,
+				prefix:   "Error: [rate_limited] HTTP 429: " + ecSlowDown,
+				contains: "automatic retry suppressed",
+			},
+			composite: &ecShape{
+				threw: true, kind: ecKindError,
+				code: dadl.ErrCodeRateLimited, httpStatus: http.StatusTooManyRequests,
+				apiMessage: ecSlowDown,
+				prefix:     "composite probe: api.charge failed: [rate_limited] HTTP 429: " + ecSlowDown,
+			},
 		},
 		{
 			name: "undeclared parameter rejected before the request",
 			tool: "shop_list_items",
 			args: map[string]any{"limt": 5},
-			codeMode: ecShape{
+			throws: ecShape{
+				threw: true, kind: ecKindError,
+				code: dadl.ErrCodeInvalidInput, httpStatus: http.StatusBadRequest,
+				apiMessage: ecUnknownParam,
+				prefix:     `toolmesh.shop_list_items failed: tool "list_items": unknown parameter "limt"`,
+				contains:   `did you mean "limit"`,
+			},
+			returns: ecShape{
 				kind:     ecKindString,
 				prefix:   `Error: tool "list_items": unknown parameter "limt"`,
 				contains: `did you mean "limit"`,
@@ -238,54 +368,74 @@ func TestSandboxErrorContract(t *testing.T) {
 			composite: &ecShape{
 				threw: true, kind: ecKindError,
 				code: dadl.ErrCodeInvalidInput, httpStatus: http.StatusBadRequest,
-				prefix: "composite probe: api.list_items failed:",
+				apiMessage: ecUnknownParam,
+				prefix:     "composite probe: api.list_items failed:",
 			},
-			divergence: "execute_code returns the rejection as a string; a composite throws it with code invalid_input",
 		},
 		{
 			// In the standard wiring the coercer is keyed by the bare names of
 			// the TypeScript tool definitions, while calls carry the backend
 			// prefix, so it does not apply to routed tools. The fixture keys
 			// it by the canonical name to reach this branch.
-			name:        "argument the coercer cannot convert",
-			tool:        "echo_add",
-			args:        map[string]any{"a": "two", "b": 1},
-			codeMode:    ecShape{kind: ecKindUndef},
+			name: "argument the coercer cannot convert",
+			tool: "echo_add",
+			args: map[string]any{"a": "two", "b": 1},
+			throws: ecShape{
+				threw: true, kind: ecKindError,
+				code: dadl.ErrCodeInvalidInput, untraced: true,
+				prefix: "toolmesh.echo_add failed: coercion failed:",
+			},
+			returns:     ecShape{kind: ecKindUndef},
 			noComposite: "a composite calls only the tools of its own DADL backend, and those are not coerced",
 		},
 		{
 			name: "call denied by authorization",
 			tool: "shop_delete_item",
 			args: map[string]any{ecParamID: "42"},
-			codeMode: ecShape{
+			throws: ecShape{
+				threw: true, kind: ecKindError,
+				code:   toolerr.CodeDenied,
+				prefix: "toolmesh.shop_delete_item failed: User u1 is not authorized to execute tool shop_delete_item.",
+			},
+			returns: ecShape{
 				kind:   ecKindString,
 				prefix: "User u1 is not authorized to execute tool shop_delete_item.",
 			},
 			composite: &ecShape{
 				threw: true, kind: ecKindError,
+				code:   toolerr.CodeDenied,
 				prefix: "composite probe: api.delete_item failed: user u1 is not authorized to execute child tool shop_delete_item",
 			},
-			divergence: "execute_code returns the denial as a string without the \"Error: \" prefix; a composite throws it without a code",
 		},
 		{
 			name: "call rejected by the pre-execution gate",
 			tool: "shop_archive_item",
 			args: map[string]any{ecParamID: "42"},
-			codeMode: ecShape{
+			throws: ecShape{
+				threw: true, kind: ecKindError,
+				code:   toolerr.CodeGateRejected,
+				prefix: "toolmesh.shop_archive_item failed: Gate rejected (pre-execution): evaluator goja rejected: policy errcontract.js: archiving needs an approval",
+			},
+			returns: ecShape{
 				kind:   ecKindString,
 				prefix: "Gate rejected (pre-execution): evaluator goja rejected: policy errcontract.js: archiving needs an approval",
 			},
 			composite: &ecShape{
 				threw: true, kind: ecKindError,
+				code:     toolerr.CodeGateRejected,
 				prefix:   "composite probe: api.archive_item failed: gate rejected child tool shop_archive_item",
 				contains: "archiving needs an approval",
 			},
-			divergence: "execute_code returns the rejection as a string without the \"Error: \" prefix; a composite throws it without a code",
 		},
 		{
 			name: "response rejected by the post-execution gate",
 			tool: "shop_get_secret",
-			codeMode: ecShape{
+			throws: ecShape{
+				threw: true, kind: ecKindError,
+				code:   toolerr.CodeGateRejected,
+				prefix: "toolmesh.shop_get_secret failed: Gate rejected (post-execution): evaluator goja rejected: policy errcontract.js: response withheld: it contains a credential",
+			},
+			returns: ecShape{
 				kind:   ecKindString,
 				prefix: "Gate rejected (post-execution): evaluator goja rejected: policy errcontract.js: response withheld: it contains a credential",
 			},
@@ -295,103 +445,177 @@ func TestSandboxErrorContract(t *testing.T) {
 			divergence: "a composite's child call does not pass the post-execution gate (it runs once, on the composite's result), so the composite receives the response the gate rejects in execute_code",
 		},
 		{
-			name:        "MCP upstream reports isError with a text message",
-			tool:        "relay_lookup",
-			args:        map[string]any{ecParamID: "42"},
-			codeMode:    ecShape{kind: ecKindString, prefix: ecUpstreamText},
+			name: "MCP upstream reports isError with a text message",
+			tool: "relay_lookup",
+			args: map[string]any{ecParamID: "42"},
+			throws: ecShape{
+				threw: true, kind: ecKindError,
+				code:   toolerr.CodeToolError,
+				prefix: "toolmesh.relay_lookup failed: " + ecUpstreamText,
+			},
+			returns:     ecShape{kind: ecKindString, prefix: ecUpstreamText},
 			noComposite: "a composite calls only the tools of its own DADL backend",
 		},
 		{
-			// The parsed error text cannot be told apart from a successful
-			// result.
-			name:        "MCP upstream reports isError with a JSON text",
-			tool:        "relay_lookup_json",
-			args:        map[string]any{ecParamID: "42"},
-			codeMode:    ecShape{kind: ecKindObject, keys: "detail,error", contains: `"error":"not_found"`},
+			// As a value, the parsed error text cannot be told apart from a
+			// successful result. Thrown, it can.
+			name: "MCP upstream reports isError with a JSON text",
+			tool: "relay_lookup_json",
+			args: map[string]any{ecParamID: "42"},
+			throws: ecShape{
+				threw: true, kind: ecKindError,
+				code:   toolerr.CodeToolError,
+				prefix: "toolmesh.relay_lookup_json failed: " + ecUpstreamJSON,
+			},
+			returns:     ecShape{kind: ecKindObject, keys: "detail,error", contains: `"error":"not_found"`},
 			noComposite: "a composite calls only the tools of its own DADL backend",
 		},
 		{
 			name: "REST tool error without a semantic code",
 			tool: "shop_import_items",
 			args: map[string]any{"source": "tm-blob://a1b2c3d4"},
-			codeMode: ecShape{
+			throws: ecShape{
+				threw: true, kind: ecKindError,
+				code:   toolerr.CodeToolError,
+				prefix: `toolmesh.shop_import_items failed: parameter "source": blob handle "tm-blob://a1b2c3d4" needs an explicit format fragment`,
+			},
+			returns: ecShape{
 				kind:   ecKindString,
 				prefix: `Error: parameter "source": blob handle "tm-blob://a1b2c3d4" needs an explicit format fragment`,
 			},
 			composite: &ecShape{
 				threw: true, kind: ecKindError,
+				code:     toolerr.CodeToolError,
 				prefix:   "composite probe: api.import_items failed: tool import_items returned error:",
 				contains: "needs an explicit format fragment",
 			},
-			divergence: "execute_code returns the error text as a string; a composite throws it without a code",
 		},
 		{
 			name: "backend request timeout",
 			tool: "shop_export_items",
-			codeMode: ecShape{
+			throws: ecShape{
+				threw: true, kind: ecKindError,
+				code:     dadl.ErrCodeTimeout,
+				prefix:   `toolmesh.shop_export_items failed: backend execution failed for shop_export_items: execute REST tool "export_items": http request:`,
+				contains: ecClientTimeout,
+			},
+			returns: ecShape{
 				kind: ecKindObject, keys: "error,tool",
 				prefix:   `{"error":"backend execution failed for shop_export_items: execute REST tool \"export_items\": http request:`,
-				contains: "Client.Timeout exceeded",
+				contains: ecClientTimeout,
 			},
 			composite: &ecShape{
 				threw: true, kind: ecKindError,
+				code:     dadl.ErrCodeTimeout,
 				prefix:   `composite probe: api.export_items failed: execute REST tool "export_items": http request:`,
-				contains: "Client.Timeout exceeded",
+				contains: ecClientTimeout,
 			},
-			divergence: "execute_code returns an object {error, tool}; a composite throws without a code",
 		},
 		{
 			// A canceled request context takes the same path: the sandbox is
-			// interrupted, and the script gets no chance to handle it.
+			// interrupted, and the script gets no chance to handle it,
+			// whatever on_error says.
 			name:     "run deadline passes during a call",
 			tool:     "shop_report",
 			shortRun: true,
-			codeMode: ecShape{
+			throws: ecShape{
 				aborted:  true,
 				prefix:   "execute_code: interrupted:",
-				contains: "context deadline exceeded",
+				contains: ecDeadline,
+			},
+			returns: ecShape{
+				aborted:  true,
+				prefix:   "execute_code: interrupted:",
+				contains: ecDeadline,
 			},
 			composite: &ecShape{
 				aborted:  true,
 				prefix:   "Error: composite probe_short: interrupted:",
-				contains: "context deadline exceeded",
+				contains: ecDeadline,
 			},
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			codeMode := f.runCodeMode(t, tc)
+			thrown, thrownEntry := f.runCodeMode(t, tc, OnErrorThrow)
+			returned, returnedEntry := f.runCodeMode(t, tc, OnErrorReturn)
 			var comp ecOutcome
 			if tc.composite != nil {
 				comp = f.runComposite(t, tc)
 			}
 
-			t.Run("execute_code", func(t *testing.T) {
-				tc.codeMode.check(t, codeMode)
+			t.Run("execute_code on_error=throw", func(t *testing.T) {
+				tc.throws.check(t, tc.tool, thrown)
+				tc.checkEntry(t, thrownEntry)
+			})
+			t.Run("execute_code on_error=return", func(t *testing.T) {
+				tc.returns.check(t, tc.tool, returned)
+				tc.checkEntry(t, returnedEntry)
 			})
 			t.Run("composite", func(t *testing.T) {
 				if tc.composite == nil {
 					t.Skip("no composite counterpart: " + tc.noComposite)
 				}
-				tc.composite.check(t, comp)
+				tc.composite.check(t, tc.tool, comp)
 			})
 			t.Run("contract", func(t *testing.T) {
 				if tc.composite == nil {
 					t.Skip("no composite counterpart: " + tc.noComposite)
 				}
-				same := codeMode.signal() == comp.signal()
+				same := thrown.signal() == comp.signal()
 				switch {
 				case tc.divergence == "" && !same:
-					t.Errorf("sandboxes disagree: execute_code %s, a composite %s", codeMode.signal(), comp.signal())
+					t.Errorf("sandboxes disagree:\nexecute_code %s\na composite  %s", thrown.signal(), comp.signal())
 				case tc.divergence != "" && same:
-					t.Errorf("both sandboxes now %s; remove the divergence note %q", codeMode.signal(), tc.divergence)
+					t.Errorf("both sandboxes now %s; remove the divergence note %q", thrown.signal(), tc.divergence)
 				case tc.divergence != "":
 					t.Skipf("TODO: known divergence (execute_code %s, a composite %s): %s",
-						codeMode.signal(), comp.signal(), tc.divergence)
+						thrown.signal(), comp.signal(), tc.divergence)
 				}
 			})
 		})
+	}
+}
+
+// checkEntry compares the toolError of the failed call's entry in an
+// execute_code response with what the script catches with on_error "throw":
+// the response carries the same fields in both modes. entry is nil when the
+// run was aborted before it could list anything.
+func (tc ecCase) checkEntry(t *testing.T, entry map[string]any) {
+	t.Helper()
+	want := tc.throws
+	if want.aborted {
+		return
+	}
+	if entry == nil {
+		t.Fatal("the response lists no failed call")
+	}
+	te, ok := entry[resultKeyToolError].(map[string]any)
+	if !ok {
+		t.Fatalf("the failed call's entry carries no %s: %v", resultKeyToolError, entry)
+	}
+	text, _ := te[toolerr.FieldMessage].(string)
+	status, _ := te[toolerr.FieldHTTPStatus].(float64)
+	provider, _ := te[toolerr.FieldProviderCode].(string)
+	apiMessage, _ := te[toolerr.FieldAPIMessage].(string)
+	traceID, _ := te[toolerr.FieldTraceID].(string)
+	if te[toolerr.FieldName] != toolerr.Name || te[toolerr.FieldCode] != want.code ||
+		int(status) != want.httpStatus || provider != want.providerCode || apiMessage != want.apiMessage ||
+		te[toolerr.FieldRetryable] != want.retryable ||
+		te[toolerr.FieldTool] != tc.tool || te[toolerr.FieldBackend] != ecBackendOf(tc.tool) ||
+		(traceID == "") != want.untraced ||
+		!strings.HasPrefix(text, want.prefix) || !strings.Contains(text, want.contains) {
+		t.Errorf("%s of the entry\n got: %v\nwant: %+v", resultKeyToolError, te, want)
+	}
+	// The entry keeps what it has always carried next to it.
+	_, hasText := entry[outcomeError].(string)
+	_, hasResult := entry[resultKeyResult].(map[string]any)
+	if !hasText && !hasResult {
+		t.Errorf("the entry lost its error text or result: %v", entry)
+	}
+	if _, has := entry[resultKeyParams]; !has {
+		t.Errorf("the entry lost the arguments of the failed call: %v", entry)
 	}
 }
 
@@ -428,7 +652,7 @@ func newECFixture(t *testing.T) *ecFixture {
 	t.Cleanup(relay.Close)
 
 	cb := backend.NewCompositeBackend(map[string]backend.ToolBackend{ecShop: shop})
-	cb.AddNamed("echo", backend.NewEchoBackend())
+	cb.AddNamed(ecEcho, backend.NewEchoBackend())
 	cb.AddPassthrough(relay)
 	if _, ok := relay.LookupTool("relay_lookup"); !ok {
 		t.Fatal("upstream MCP backend did not register its tools")
@@ -482,8 +706,10 @@ func newECFixture(t *testing.T) *ecFixture {
 	}
 }
 
-// runCodeMode runs the probe in execute_code against tc.tool.
-func (f *ecFixture) runCodeMode(t *testing.T, tc ecCase) ecOutcome {
+// runCodeMode runs the probe in execute_code against tc.tool, with the given
+// on_error mode. Next to the probe's report it returns the entry of the
+// failed call in the response, nil when the response lists none.
+func (f *ecFixture) runCodeMode(t *testing.T, tc ecCase, onError string) (ecOutcome, map[string]any) {
 	t.Helper()
 	if tc.shortRun {
 		f.runner.SetTimeout(ecShortRun)
@@ -498,26 +724,37 @@ func (f *ecFixture) runCodeMode(t *testing.T, tc ecCase) ecOutcome {
 	}
 	code := fmt.Sprintf("const call = () => toolmesh.%s(%s);\n%s", sanitizeName(tc.tool), args, ecProbeScript)
 
-	res, err := f.runner.ExecuteWithOptions(f.ctx, code, ExecuteOptions{})
+	res, err := f.runner.ExecuteWithOptions(f.ctx, code, ExecuteOptions{OnError: onError})
 	if err != nil {
-		return ecOutcome{Aborted: true, Text: err.Error()}
+		return ecOutcome{Aborted: true, Text: err.Error()}, nil
 	}
 	text := ecResultText(t, res)
 	if res.IsError {
-		return ecOutcome{Aborted: true, Text: text}
+		return ecOutcome{Aborted: true, Text: text}, nil
 	}
 
 	// With tool calls the response lists them, followed by {return: ...}.
+	// The probe makes one call, so the first entry is the failed one.
 	var entries []map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(text), &entries); err == nil {
+		var failed map[string]any
+		if len(entries) > 1 {
+			first, merr := json.Marshal(entries[0])
+			if merr != nil {
+				t.Fatal(merr)
+			}
+			if err := json.Unmarshal(first, &failed); err != nil {
+				t.Fatalf("decode the call entry %s: %v", first, err)
+			}
+		}
 		for _, e := range entries {
 			if ret, ok := e[resultKeyReturn]; ok {
-				return ecDecode(t, ret)
+				return ecDecode(t, ret), failed
 			}
 		}
 		t.Fatalf("execute_code response has no return entry: %s", text)
 	}
-	return ecDecode(t, []byte(text))
+	return ecDecode(t, []byte(text)), nil
 }
 
 // runComposite runs the probe composite of the shop backend against
@@ -595,7 +832,7 @@ func ecSpec(baseURL string) *dadl.Spec {
 				"get_item": {
 					Method: http.MethodGet, Path: "/items/{id}", Access: ecAccessRead, Params: idParam,
 					Errors: &dadl.ErrorConfig{
-						Format:      "json",
+						Format:      ecFormatJSON,
 						MessagePath: "$.error.message",
 						CodePath:    "$.error.code",
 						Map:         map[int]string{http.StatusNotFound: dadl.ErrCodeNotFound},
@@ -613,7 +850,18 @@ func ecSpec(baseURL string) *dadl.Spec {
 					Params: map[string]dadl.ParamDef{"source": {Type: ecTypeString, In: "body", Required: true}},
 				},
 				"export_items": {Method: http.MethodGet, Path: "/export", Access: ecAccessRead},
-				"report":       {Method: http.MethodGet, Path: "/report", Access: ecAccessRead},
+				// The API answers both with a status the DADL lists as
+				// temporary. The read may be sent again; the write, which
+				// declares no idempotency, may not.
+				"get_quota": {
+					Method: http.MethodGet, Path: "/quota", Access: ecAccessRead,
+					Errors: &dadl.ErrorConfig{Format: ecFormatJSON, MessagePath: "$.message", RetryOn: []int{http.StatusTooManyRequests}},
+				},
+				"charge": {
+					Method: http.MethodPost, Path: "/charge", Access: ecAccessWrite,
+					Errors: &dadl.ErrorConfig{Format: ecFormatJSON, MessagePath: "$.message", RetryOn: []int{http.StatusTooManyRequests}},
+				},
+				"report": {Method: http.MethodGet, Path: "/report", Access: ecAccessRead},
 			},
 			Composites: map[string]dadl.CompositeDef{
 				ecProbe:      probe,
@@ -661,6 +909,11 @@ func newECAPI(t *testing.T) *httptest.Server {
 		case <-time.After(10 * ecHTTPTimeout):
 		}
 	})
+	slowDown := func(w http.ResponseWriter, _ *http.Request) {
+		reply(w, http.StatusTooManyRequests, `{"message": "`+ecSlowDown+`"}`)
+	}
+	mux.HandleFunc("GET /quota", slowDown)
+	mux.HandleFunc("POST /charge", slowDown)
 	mux.HandleFunc("GET /report", func(w http.ResponseWriter, _ *http.Request) {
 		reply(w, http.StatusOK, `{"rows": 0}`)
 	})
@@ -689,7 +942,7 @@ func newECUpstream(t *testing.T) *httptest.Server {
 	server.AddTool(&mcpsdk.Tool{Name: "lookup", Description: "Looks up a record", InputSchema: schema},
 		failWith(ecUpstreamText))
 	server.AddTool(&mcpsdk.Tool{Name: "lookup_json", Description: "Looks up a record, answering in JSON", InputSchema: schema},
-		failWith(`{"error": "not_found", "detail": "no record 42"}`))
+		failWith(ecUpstreamJSON))
 
 	srv := httptest.NewServer(mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server { return server }, nil))
 	t.Cleanup(func() {

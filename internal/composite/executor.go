@@ -94,13 +94,13 @@ func Execute(
 	// so the Promise will be resolved by the time we inspect it.
 	wrappedCode := WrapScript(comp.Code)
 
-	val, err := rt.RunString(wrappedCode)
+	val, err := RunString(rt, wrappedCode)
 	if err != nil {
 		if interrupt, ok := Interrupted(err); ok {
 			return &Result{
 				ConsoleOutput: consoleOutput,
 				AuditEvents:   auditEvents,
-			}, fmt.Errorf("composite %s: interrupted: %s", compositeName, interrupt.Value())
+			}, fmt.Errorf("composite %s: %w", compositeName, interrupted(interrupt))
 		}
 		return &Result{
 			ConsoleOutput: consoleOutput,
@@ -140,7 +140,7 @@ func ResolvePromise(val goja.Value) (out any, err error) {
 		switch stop := recover().(type) {
 		case nil:
 		case *goja.InterruptedError:
-			out, err = nil, fmt.Errorf("interrupted: %s", stop.Value())
+			out, err = nil, interrupted(stop)
 		default:
 			if !raisedByGoja(stop) {
 				panic(stop)
@@ -162,12 +162,7 @@ func SettledValue(val goja.Value) (goja.Value, error) {
 		return nil, nil
 	}
 
-	// Exporting any other object would export everything it holds.
-	obj, ok := val.(*goja.Object)
-	if !ok || obj.ExportType() != promiseType {
-		return val, nil
-	}
-	promise, ok := obj.Export().(*goja.Promise)
+	promise, ok := PromiseOf(val)
 	if !ok {
 		return val, nil
 	}
@@ -190,6 +185,28 @@ func SettledValue(val goja.Value) (goja.Value, error) {
 	}
 }
 
+// PromiseOf returns val as the Promise it is, if it is one. It asks for the
+// type first: exporting any other object would export everything it holds,
+// and run its getters.
+func PromiseOf(val goja.Value) (*goja.Promise, bool) {
+	obj, ok := val.(*goja.Object)
+	if !ok || obj.ExportType() != promiseType {
+		return nil, false
+	}
+	promise, ok := obj.Export().(*goja.Promise)
+	return promise, ok
+}
+
+// interrupted is the error for an interrupt. Its reason stays in the chain
+// when it is an error, as the end of a run's time is: a caller tells a
+// deadline that passed from any other failure by it.
+func interrupted(stop *goja.InterruptedError) error {
+	if cause, ok := stop.Value().(error); ok {
+		return fmt.Errorf("interrupted: %w", cause)
+	}
+	return fmt.Errorf("interrupted: %s", stop.Value())
+}
+
 // noTextForm is the text of a thrown value whose text cannot be taken.
 const noTextForm = "a thrown value without a text form"
 
@@ -200,13 +217,16 @@ const noTextForm = "a thrown value without a text form"
 // has neither, and a call stack grown too deep come as a panic there, and
 // the error then says that the value has no text. An interrupt while they
 // run is the error instead. Any other panic, such as a runtime error of Go
-// code they called, is not the script's and goes on (see raisedByGoja).
+// code they called, is not the script's and goes on (see raisedByGoja). An
+// error that is not goja's is returned as it is: it is tied to no script,
+// and when it is the error RunString made of a panic, its text is taken
+// already and its chain holds the reason of an interrupt.
 func ThrownError(thrown any) (err error) {
 	defer func() {
 		switch stop := recover().(type) {
 		case nil:
 		case *goja.InterruptedError:
-			err = fmt.Errorf("interrupted: %s", stop.Value())
+			err = interrupted(stop)
 		default:
 			if !raisedByGoja(stop) {
 				panic(stop)
@@ -215,9 +235,15 @@ func ThrownError(thrown any) (err error) {
 		}
 	}()
 	switch x := thrown.(type) {
+	case *goja.StackOverflowError:
+		// goja gives it the place of the call and no text.
+		return errors.New("stack overflow" + x.Error())
 	case goja.Value:
 		return errors.New(x.String())
 	case error:
+		if !raisedByGoja(x) {
+			return x
+		}
 		return errors.New(x.Error())
 	default:
 		return fmt.Errorf("%v", x)

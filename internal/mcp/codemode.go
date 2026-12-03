@@ -260,12 +260,46 @@ func (n grantNotes) note(tool string) string {
 	}
 }
 
+// errorContractNote is the line discover_tools puts before every listing:
+// how a failed call reaches a script on this server (onError is the
+// server's default, OnErrorThrow or OnErrorReturn), and what the other way
+// is. A model reads it right before it writes the script.
+func errorContractNote(onError string) string {
+	if onError == OnErrorReturn {
+		return "// Errors: on this server a failed call does not throw (on_error: \"return\"). It resolves to undefined, " +
+			"to an {error, tool} object or to the error text, so check every result before you use it. " +
+			"With on_error:\"throw\" passed to execute_code a failed call rejects with a ToolError instead.\n"
+	}
+	return "// Errors: a failed call throws a ToolError (on_error: \"throw\") with code, message, tool, backend, trace_id, retryable " +
+		"and, for an API's answer, http_status, provider_code and api_message. " +
+		"Catch it per call to go on after a failure; uncaught, it ends the script.\n"
+}
+
+// toolErrorDeclaration declares, inside the toolmesh namespace, the error a
+// failed call rejects with.
+const toolErrorDeclaration = `  /** What a failed call rejects with (e instanceof ToolError). code is the API's failure in DADL terms (not_found, conflict, rate_limited, ...) or one of invalid_input, denied, gate_rejected, timeout, tool_error. */
+  interface ToolError extends Error {
+    name: "ToolError"; message: string; tool: string; backend: string; trace_id: string;
+    code: string; http_status?: number; provider_code?: string; api_message?: string; retryable: boolean;
+    result?: any; // not enumerable: the error result's content when the backend answered with a JSON object or array, e.g. exit_code and stdout of a failed command
+  }
+
+`
+
 // GenerateToolDefinitions creates TypeScript-like interface definitions for
-// discover_tools. Tools in notes are marked grant_required.
-func GenerateToolDefinitions(tools []backend.ToolDescriptor, notes grantNotes) string {
+// discover_tools. Tools in notes are marked grant_required. onError is how
+// a failed call reaches a script by default (OnErrorThrow or OnErrorReturn):
+// the declarations say whether the functions reject, and with what.
+func GenerateToolDefinitions(tools []backend.ToolDescriptor, notes grantNotes, onError string) string {
 	var sb strings.Builder
 	sb.WriteString("// Available ToolMesh tools\n")
 	sb.WriteString("declare namespace toolmesh {\n")
+	sb.WriteString(toolErrorDeclaration)
+	if onError == OnErrorReturn {
+		sb.WriteString("  // On this server the functions below do not reject when a call fails (on_error: \"return\"); with on_error:\"throw\" they reject with a ToolError.\n\n")
+	} else {
+		sb.WriteString("  // Every function below rejects with a ToolError when its call fails.\n\n")
+	}
 
 	for _, tool := range tools {
 		fmt.Fprintf(&sb, "  /** %s */\n", tool.Description)

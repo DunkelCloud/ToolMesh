@@ -158,6 +158,10 @@ func scriptArgs(ctx context.Context, sb *scriptSandbox, call goja.FunctionCall) 
 // with what it threw. One that still runs when the run is interrupted, at
 // the end of its time or for a hint stop, ends it as the interrupt ends any
 // run (see interruptedRun); one that calls too deeply ends it with that.
+// When the interrupt comes while the text of what a getter threw is taken,
+// the error is "return value: interrupted" with the reason instead (see
+// composite.ThrownError); for a hint stop, the run ends with the stop all
+// the same.
 func scriptReturn(ctx context.Context, sb *scriptSandbox, v goja.Value) (out any, err error) {
 	if v == nil {
 		return nil, nil

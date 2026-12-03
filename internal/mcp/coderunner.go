@@ -787,8 +787,7 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 
 	val, err := rt.RunString(wrappedCode)
 	if err != nil {
-		var interrupt *goja.InterruptedError
-		if errors.As(err, &interrupt) {
+		if interrupt, ok := composite.Interrupted(err); ok {
 			return fail(interruptedRun(interrupt))
 		}
 		return fail(fmt.Errorf("execute_code: %w", composite.ThrownError(err)))

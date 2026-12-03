@@ -16,11 +16,13 @@ package composite
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
+	"github.com/dop251/goja"
 )
 
 // mockExecutor returns a ToolExecutor that responds with predefined results.
@@ -33,6 +35,10 @@ func mockExecutor(results map[string]any) ToolExecutor {
 		return r, nil
 	}
 }
+
+// shortTimeout is the time of a composite whose script is meant to end in
+// an error or to run into its end.
+const shortTimeout = "300ms"
 
 func TestExecute(t *testing.T) {
 	tests := []struct {
@@ -192,7 +198,7 @@ func TestExecute_ReturnValueGetters(t *testing.T) {
 		`return Object.defineProperty({}, "a", {get: Map.prototype.clear, enumerable: true});`: "return value: TypeError: ",
 		`return {get a() { throw Object.create(null); }};`:                                     "return value: " + noTextForm,
 	} {
-		comp := dadl.CompositeDef{Code: code, Timeout: "300ms"}
+		comp := dadl.CompositeDef{Code: code, Timeout: shortTimeout}
 		_, err := Execute(context.Background(), &comp, "getters", nil, mockExecutor(nil), map[string]any{})
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: error = %v, want %q", code, err, want)
@@ -203,22 +209,64 @@ func TestExecute_ReturnValueGetters(t *testing.T) {
 // TestExecute_RejectionWithoutText pins that a composite whose promise is
 // rejected with a value without a text form, such as an object without a
 // prototype or one whose toString throws, ends with an error that says so,
-// and one whose toString still runs at the end of its time like any
-// timeout. Before, goja handed what the toString threw over as a panic,
-// which left Execute.
+// also when goja raises its own error for the text as a value of a type it
+// does not export, and one whose toString still runs at the end of its time
+// like any timeout. Before, goja handed what the toString threw over as a
+// panic, which left Execute.
 func TestExecute_RejectionWithoutText(t *testing.T) {
 	for code, want := range map[string]string{
 		`throw Object.create(null);`:                                 "promise rejected: " + noTextForm,
 		`throw {toString() { throw new Error("rejection text"); }};`: "promise rejected: " + noTextForm,
+		`throw {[Symbol.toPrimitive]: BigInt};`:                      "promise rejected: " + noTextForm,
 		`throw {toString() { for (;;) {} }};`:                        "promise rejected: interrupted: composite rejections: ",
 		`throw new Error("plain rejection");`:                        "promise rejected: Error: plain rejection",
 	} {
-		comp := dadl.CompositeDef{Code: code, Timeout: "300ms"}
+		comp := dadl.CompositeDef{Code: code, Timeout: shortTimeout}
 		_, err := Execute(context.Background(), &comp, "rejections", nil, mockExecutor(nil), map[string]any{})
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: error = %v, want %q", code, err, want)
 		}
 	}
+}
+
+// TestExecute_ProxyThrownOutsideTheWrapper pins that a composite that
+// throws a Proxy outside the function its code is wrapped in ends with an
+// error; goja runs none of the Proxy's traps for that. Before, errors.As
+// looked for an interrupt in the exception, and goja walked the prototype
+// chain of the thrown value for it outside the run: what a getPrototypeOf
+// trap threw, or a revoked Proxy, left Execute as a panic.
+func TestExecute_ProxyThrownOutsideTheWrapper(t *testing.T) {
+	for thrown, want := range map[string]string{
+		`throw new Proxy({}, {getPrototypeOf() { throw new Error("trap"); }});`: "composite outside: [object Object]",
+		`const r = Proxy.revocable({}, {}); r.revoke(); throw r.proxy;`:         "composite outside: " + noTextForm,
+	} {
+		comp := dadl.CompositeDef{Code: "})();\n" + thrown + "\n(async function() {", Timeout: shortTimeout}
+		_, err := Execute(context.Background(), &comp, "outside", nil, mockExecutor(nil), map[string]any{})
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: error = %v, want %q", thrown, err, want)
+		}
+	}
+}
+
+// TestThrownError_PanicOfGoCode pins that ThrownError lets a panic of Go
+// code the toString of a thrown value called go on, as it goes on when the
+// script makes the call itself: it is a bug, not a value without a text
+// form. Before, ThrownError took every panic for one.
+func TestThrownError_PanicOfGoCode(t *testing.T) {
+	errGoBug := errors.New("a bug in Go code")
+	rt := goja.New()
+	_ = rt.Set("goBug", func(goja.FunctionCall) goja.Value { panic(errGoBug) })
+	thrown, err := rt.RunString(`({toString() { goBug(); return "never"; }})`)
+	if err != nil {
+		t.Fatalf("make the value: %v", err)
+	}
+	defer func() {
+		if stop, _ := recover().(error); !errors.Is(stop, errGoBug) {
+			t.Errorf("panic = %v, want the panic of the Go code", stop)
+		}
+	}()
+	err = ThrownError(thrown)
+	t.Errorf("error = %v, want the panic of the Go code", err)
 }
 
 func TestExecute_SandboxViolations(t *testing.T) {

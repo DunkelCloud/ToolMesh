@@ -95,8 +95,7 @@ func Execute(
 
 	val, err := rt.RunString(wrappedCode)
 	if err != nil {
-		var interrupt *goja.InterruptedError
-		if errors.As(err, &interrupt) {
+		if interrupt, ok := Interrupted(err); ok {
 			return &Result{
 				ConsoleOutput: consoleOutput,
 				AuditEvents:   auditEvents,
@@ -105,7 +104,7 @@ func Execute(
 		return &Result{
 			ConsoleOutput: consoleOutput,
 			AuditEvents:   auditEvents,
-		}, fmt.Errorf("composite %s: %w", compositeName, err)
+		}, fmt.Errorf("composite %s: %w", compositeName, ThrownError(err))
 	}
 
 	// Resolve promise — goja's leave() already drained the microtask queue
@@ -130,7 +129,7 @@ func Execute(
 // the getters of the value, outside the script: what one throws, an error
 // goja raises itself while one runs, such as a TypeError, and an interrupt
 // or a call stack grown too deep, which goja hands over as a panic there,
-// is an error.
+// is an error. Any other panic is not the script's (see raisedByGoja).
 func ResolvePromise(val goja.Value) (out any, err error) {
 	result, err := SettledValue(val)
 	if result == nil || err != nil {
@@ -139,12 +138,13 @@ func ResolvePromise(val goja.Value) (out any, err error) {
 	defer func() {
 		switch stop := recover().(type) {
 		case nil:
-		case *goja.Exception, goja.Value, *goja.StackOverflowError:
-			out, err = nil, fmt.Errorf("return value: %w", ThrownError(stop))
 		case *goja.InterruptedError:
 			out, err = nil, fmt.Errorf("interrupted: %s", stop.Value())
 		default:
-			panic(stop)
+			if !raisedByGoja(stop) {
+				panic(stop)
+			}
+			out, err = nil, fmt.Errorf("return value: %w", ThrownError(stop))
 		}
 	}()
 	return result.Export(), nil
@@ -198,7 +198,8 @@ const noTextForm = "a thrown value without a text form"
 // asks: what they throw, an error goja raises itself, as for an object that
 // has neither, and a call stack grown too deep come as a panic there, and
 // the error then says that the value has no text. An interrupt while they
-// run is the error instead.
+// run is the error instead. Any other panic, such as a runtime error of Go
+// code they called, is not the script's and goes on (see raisedByGoja).
 func ThrownError(thrown any) (err error) {
 	defer func() {
 		switch stop := recover().(type) {
@@ -206,6 +207,9 @@ func ThrownError(thrown any) (err error) {
 		case *goja.InterruptedError:
 			err = fmt.Errorf("interrupted: %s", stop.Value())
 		default:
+			if !raisedByGoja(stop) {
+				panic(stop)
+			}
 			err = errors.New(noTextForm)
 		}
 	}()
@@ -217,4 +221,32 @@ func ThrownError(thrown any) (err error) {
 	default:
 		return fmt.Errorf("%v", x)
 	}
+}
+
+// gojaPackage is the import path of goja.
+var gojaPackage = reflect.TypeFor[goja.Exception]().PkgPath()
+
+// raisedByGoja reports whether stop, recovered from a panic while goja ran
+// script code for Go, is what goja raises for a script: an exception, a
+// value the script threw, a call stack grown too deep, or an error of goja's
+// own such as a TypeError, which it may raise as a value of an unexported
+// type when Go asks it for a conversion. Anything else, such as a runtime
+// error of Go code the script called, is a bug and not the script's.
+func raisedByGoja(stop any) bool {
+	t := reflect.TypeOf(stop)
+	if t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t != nil && t.PkgPath() == gojaPackage
+}
+
+// Interrupted returns the interrupt a run of goja ended with, if err, as
+// RunString returned it, is one. goja returns an interrupt as it is.
+// errors.As is no way to find it: it would also unwrap an exception, and
+// goja runs script code for that, outside the run, as it looks for a
+// GoError on the prototype chain of the thrown value, which a Proxy answers
+// with its getPrototypeOf trap.
+func Interrupted(err error) (*goja.InterruptedError, bool) {
+	interrupt, ok := err.(*goja.InterruptedError) //nolint:errorlint // see above: the chain must not be walked
+	return interrupt, ok
 }

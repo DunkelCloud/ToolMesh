@@ -381,6 +381,41 @@ func TestCodeMode_ThrownValueWithoutText(t *testing.T) {
 	}
 }
 
+// TestCodeMode_ProxyThrownOutsideTheWrapper pins that a run whose script
+// throws a Proxy outside the function it is wrapped in ends with the error
+// of the script and lists the call it made; goja runs none of the Proxy's
+// traps for that. Before, errors.As looked for an interrupt in the
+// exception, and goja walked the prototype chain of the thrown value for it
+// outside the run: a revoked Proxy, or a getPrototypeOf trap that threw,
+// ran into the end of the run's time or was the refused call, left
+// ExecuteWithOptions as a panic without the calls listed, and a call such a
+// trap made was not listed either.
+func TestCodeMode_ProxyThrownOutsideTheWrapper(t *testing.T) {
+	day := time.Date(2026, 3, 14, 10, 0, 0, 0, time.UTC)
+	for name, thrown := range map[string]string{
+		"revoked":              `const r = Proxy.revocable({}, {}); r.revoke(); throw r.proxy;`,
+		"trap that throws":     `throw new Proxy({}, {getPrototypeOf() { throw new Error("trap"); }});`,
+		"trap that loops":      `throw new Proxy({}, {getPrototypeOf() { for (;;) {} }});`,
+		"refused call as trap": `throw new Proxy({}, {getPrototypeOf: toolmesh["test_" + "foo"]});`,
+		"trap that calls":      `throw new Proxy({}, {getPrototypeOf() { toolmesh.test_bar({}); throw 1; }});`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner, b := newProofRunner(t, day)
+			runner.timeout = 300 * time.Millisecond
+			result, err := runner.Execute(ctxForUser("alice"), "await toolmesh.test_bar({});\n})();\n"+thrown+"\n(async function() {")
+			if err == nil || !strings.HasPrefix(err.Error(), "execute_code: ") {
+				t.Errorf("error = %v, want the error of the script", err)
+			}
+			if got := calledTools(b); len(got) != 1 || got[0] != testToolBar {
+				t.Errorf("backend calls = %v, want only the call of the script", got)
+			}
+			if result == nil {
+				t.Error("no partial result, want the call listed")
+			}
+		})
+	}
+}
+
 // TestCodeMode_ReturnValueMapRunsNoScript pins that reading a Map of the
 // return value runs no code of the script, also not a promise reaction a
 // getter left pending. Before, goja ran such reactions when the Map was

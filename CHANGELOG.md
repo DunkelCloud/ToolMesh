@@ -479,6 +479,12 @@ for the full narrative and details.
   a thrown value without a text form`; `execute_code` lists the calls the
   script made. Until now the request ended with an internal error, and over
   a stream (`Accept: text/event-stream`) it ended the ToolMesh process.
+- A script of `execute_code` or a composite tool that throws a `Proxy`
+  outside the function its code is wrapped in, such as a revoked one or one
+  whose `getPrototypeOf` trap throws, ends with the error of the script;
+  `execute_code` lists the calls the script made. Until now the runtime ran
+  the trap after the script had ended, and the request ended with an
+  internal error.
 - A panic during a tool call that is answered as a stream (`Accept:
   text/event-stream`) is the error of the call, a JSON-RPC internal error
   as on the buffered path. Until now it ended the ToolMesh process.

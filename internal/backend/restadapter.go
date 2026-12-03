@@ -31,7 +31,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-	"unicode"
 
 	"github.com/DunkelCloud/ToolMesh/internal/blob"
 	"github.com/DunkelCloud/ToolMesh/internal/composite"
@@ -1545,7 +1544,7 @@ func joinURL(baseURL, toolPath string) (string, error) {
 // checkPathStaysRelative refuses a tool path that is an absolute URL only
 // after its parameters were filled in. joinURL sends an absolute path to
 // the host it names, which is meant for a DADL that writes that host
-// itself. url.PathEscape leaves ":" as it is, so a template such as
+// itself. escapePathSegment leaves ":" as it is, so a template such as
 // "{a}//{b}/x" turns into "https://other.example/x" with the values
 // "https:" and "other.example": a URL on a host of the caller's choosing.
 // The credential binding would keep the backend's credentials from going
@@ -1607,71 +1606,41 @@ func (a *RESTAdapter) buildPath(tool *dadl.ToolDef, params map[string]any) (stri
 		if str == "" {
 			return "", fmt.Errorf("path parameter %q cannot be empty", name)
 		}
-		// url.PathEscape keeps "." and "..", and URL resolution would then
+		// The escaping keeps "." and "..", and URL resolution would then
 		// turn them into dot segments that walk up the path, e.g.
-		// /projects/{id}/issues with id ".." reaching /issues. The value is
-		// refused whatever its position, also where it could not form a
-		// segment of its own ({id}.json); such values are not legitimate
-		// IDs. An encoded slash in a value (a%2F..%2Fb) stays one segment
-		// here; see the DADL docs on proxies that decode %2F.
-		// The same holds for a dot segment with white space around it,
-		// which a server or proxy may trim.
-		if trimmed := strings.TrimSpace(str); trimmed == "." || trimmed == ".." {
-			return "", fmt.Errorf("path parameter %q cannot be %q", name, str)
+		// /projects/{id}/issues with id ".." reaching /issues. Such values
+		// are refused whatever their position, also where they could not
+		// form a segment of their own ({id}.json), and so are values that a
+		// server or proxy could read as one, or as an empty segment: see
+		// checkPathParamValue. A single trailing "/" (an S3 folder marker
+		// such as "reports/") is taken only for a greedy label that ends
+		// the tool path and is the parameter's only placeholder.
+		greedy := "{" + name + "+}"
+		plain := "{" + name + "}"
+		template, _, _ := strings.Cut(tool.Path, "?")
+		trailingSlash := strings.HasSuffix(template, greedy) && !strings.Contains(tool.Path, plain)
+		if err := checkPathParamValue(name, str, trailingSlash); err != nil {
+			return "", err
 		}
-		// No ID holds a control character, and a layer that cuts a value at
-		// a NUL or drops such characters would see another value, ".."
-		// among them.
-		if strings.IndexFunc(str, unicode.IsControl) >= 0 {
-			return "", fmt.Errorf("path parameter %q cannot contain control characters", name)
-		}
-		// A server can read more into a segment than the URL says. Many
-		// (Tomcat, Jetty and what is built on them) cut a ";..." suffix off
-		// every segment before they route, and some read "\" as "/".
-		// url.PathEscape sends the two as %3B and %5C; a server, or a proxy
-		// in front of it, that decodes them first would read "..;" and
-		// "..\" as the dot segments refused above, and "42;x" as another ID
-		// than the one a policy has seen. Both characters are refused
-		// wherever they stand in the value.
-		if i := strings.IndexAny(str, `;\`); i >= 0 {
-			return "", fmt.Errorf("path parameter %q cannot contain %q", name, str[i:i+1])
-		}
-		if greedy := "{" + name + "+}"; strings.Contains(path, greedy) {
-			template, _, _ := strings.Cut(tool.Path, "?")
-			escaped, err := escapeGreedyPathValue(name, str, strings.HasSuffix(template, greedy))
-			if err != nil {
-				return "", err
-			}
-			path = strings.ReplaceAll(path, greedy, escaped)
-		}
-		path = strings.ReplaceAll(path, "{"+name+"}", url.PathEscape(str))
+		path = fillPathPlaceholder(path, greedy, func(whole bool) string { return escapeGreedyPathValue(str, whole) })
+		path = fillPathPlaceholder(path, plain, func(whole bool) string { return escapePathSegment(str, whole) })
 	}
 	return path, nil
 }
 
 // escapeGreedyPathValue escapes the value of a greedy label ({name+}, as AWS
 // writes it for S3 object keys: /{Bucket}/{Key+}): a "/" in the value stays
-// a path separator, every segment between them is escaped like any path
-// parameter, and a segment that is "." or ".." (white space around it
-// included) is refused, so the value cannot walk up the path.
-//
-// An empty segment is refused as well, so the value cannot start with "/"
-// or hold "//": a server or proxy that merges slashes would read
-// /bucket// as /bucket/, the bucket instead of an object, as it would an
-// empty value. A single trailing "/" (an S3 folder marker such as
-// "reports/") is taken when the label ends the tool path (trailingSlash).
-func escapeGreedyPathValue(name, value string, trailingSlash bool) (string, error) {
+// a path separator, and every segment between them is escaped like any path
+// parameter. checkPathParamValue has refused a value with a "." or ".."
+// segment, so the value cannot walk up the path, and one with an empty
+// segment: a server or proxy that merges slashes would read /bucket// as
+// /bucket/, the bucket instead of an object, as it would an empty value.
+func escapeGreedyPathValue(value string, whole bool) string {
 	segments := strings.Split(value, "/")
 	for i, segment := range segments {
-		if segment == "" && (i == 0 || i < len(segments)-1 || !trailingSlash) {
-			return "", fmt.Errorf("path parameter %q cannot have an empty segment (a leading \"/\" or \"//\")", name)
-		}
-		if trimmed := strings.TrimSpace(segment); trimmed == "." || trimmed == ".." {
-			return "", fmt.Errorf("path parameter %q cannot have a %q segment", name, segment)
-		}
-		segments[i] = url.PathEscape(segment)
+		segments[i] = escapePathSegment(segment, whole)
 	}
-	return strings.Join(segments, "/"), nil
+	return strings.Join(segments, "/")
 }
 
 func (a *RESTAdapter) buildQuery(tool *dadl.ToolDef, params map[string]any) string {

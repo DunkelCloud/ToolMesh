@@ -292,6 +292,7 @@ func TestSigV4CanonicalPath(t *testing.T) {
 		{"unreserved stay", "https://h.example.com/a-b_c.d~e", sigV4ServiceS3, "/a-b_c.d~e", "/a-b_c.d~e"},
 		{"non-ASCII", "https://h.example.com/b/%C3%A4", sigV4ServiceS3, "/b/%C3%A4", "/b/%C3%A4"},
 		{"sub-delims encoded", "https://h.example.com/b/k=v;x:y@z", sigV4ServiceS3, "/b/k%3Dv%3Bx%3Ay%40z", "/b/k%3Dv%3Bx%3Ay%40z"},
+		{"sub-delims a path parameter sends as they are", "https://h.example.com/b/(1)*!',x", sigV4ServiceS3, "/b/%281%29%2A%21%27%2Cx", "/b/%281%29%2A%21%27%2Cx"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

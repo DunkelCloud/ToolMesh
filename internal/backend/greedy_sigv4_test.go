@@ -64,6 +64,8 @@ func TestBuildPath_GreedyLabel(t *testing.T) {
 		{name: "dot segment", bucket: glBkt, key: "./a", wantErr: glSegment},
 		{name: "padded dot-dot segment", bucket: glBkt, key: "a/ .. /b", wantErr: glSegment},
 		{name: "whole value dot-dot", bucket: glBkt, key: "..", wantErr: "cannot be"},
+		{name: "encoded dot-dot segment", bucket: glBkt, key: "a/%2e%2e/b", wantErr: glSegment},
+		{name: "sub-delims stay", bucket: glBkt, key: "dir/(1)*.txt", want: "/bkt/dir/(1)*.txt"},
 	}
 	// A trailing slash leaves an empty segment in the middle of a path
 	// that goes on after the label.

@@ -53,10 +53,20 @@ backends:
   #   # types) are also auto-demoted to "<backend>_<tool>" form even when no
   #   # cross-backend conflict exists. Without this fallback ChatGPT's MCP
   #   # connector rejects the entire tools/list with "Invalid MCP tool schema".
+  #   # The names of ToolMesh's own tools (discover_tools, execute_code,
+  #   # tell_me_my_rights, request_grant, upload_file, create_upload_url,
+  #   # debug_echo, debug_generate) are demoted the same way, so that they
+  #   # keep calling the built-in tools.
   #   # The first demotion emits a WARN log so operators can see it kicked in.
   #   expose_tools:
   #     - web_search
   #     - fetch_url
+  #   # Optional: give the tools above the behavior hints the server declares
+  #   # for them (readOnlyHint, destructiveHint, ...) in tools/list. Off by
+  #   # default: a client may run a tool marked read-only without asking its
+  #   # user, so set it only for a server whose hints you have checked and
+  #   # trust. See docs/configuration.md, "MCP server backends".
+  #   trust_annotations: true
 
   # MCP server over STDIO (local process)
   # - name: local-tools

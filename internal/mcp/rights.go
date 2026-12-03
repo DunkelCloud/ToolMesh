@@ -88,6 +88,8 @@ func rightsToolDefinition() ToolDefinition {
 				},
 			},
 		},
+		// Reads the caller's rights; it calls no backend.
+		Annotations: localReadAnnotations(),
 	}
 }
 

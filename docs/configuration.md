@@ -49,6 +49,36 @@ Results of this revision carry `resultType`. The tool list and the result of `se
 - **In the metrics.** `toolmesh_mcp_requests_total` counts requests by method and revision, and the refused ones as `protocol="refused"`; see [metrics.md](metrics.md). It shows which revisions the clients of an instance speak.
 - **Origins.** With `TOOLMESH_CORS_ORIGINS` set, a request to `/mcp` whose `Origin` header names a page outside the list is answered `403` before its credential is looked at. Clients that are no browser send no `Origin` and are not affected. Without a list no origin is refused.
 
+### Tool annotations
+
+`tools/list` gives the tools the behavior hints of MCP (`annotations`): whether a tool only reads (`readOnlyHint`), whether it may delete or overwrite (`destructiveHint`), and whether it reaches beyond a closed domain such as ToolMesh itself (`openWorldHint`). A client may decide by them whether to ask its user before a call; ChatGPT, for example, asks before every tool that is not marked read-only. A hint that is not listed has the protocol's default: not read-only, destructive, open world. The hints are what a client is told; who may call a tool is decided by [authorization](#authorization) and [gate policies](#gate-policies), whatever the hints say.
+
+| Tool | `readOnlyHint` | `destructiveHint` | `openWorldHint` |
+|------|----------------|-------------------|-----------------|
+| `discover_tools` | `true` | | |
+| `tell_me_my_rights` | `true` | | `false` |
+| `execute_code` | `false` | `true` | `true` |
+| `request_grant` | `false` | `false` | `false` |
+| `upload_file` | `false` | `false` | `true` |
+| `create_upload_url` | `false` | `false` | `false` |
+| `debug_echo`, `debug_generate` | `true` | | `false` |
+
+`execute_code` is not read-only even for a script that only reads: a script can call every tool its caller may call. `discover_tools` calls no backend, but its answer carries the names and descriptions the backends give their tools, text that an MCP server writes itself; it therefore states no `openWorldHint`.
+
+A tool under `expose_tools`, or under `expose.tools` of a unit, gets the hints of its `access` class, as its DADL or the unit declares it:
+
+| `access` | `readOnlyHint` | `destructiveHint` |
+|----------|----------------|-------------------|
+| `read` | `true` | |
+| `write` | `false` | |
+| `admin`, `dangerous` | `false` | `true` |
+
+A `write` tool states no `destructiveHint`, so the protocol's default, destructive, applies: DADLs classify updates and many deletions as `write`, and `destructiveHint: false` would tell a client that the tool only adds. A class of a DADL's or a unit's own, such as `billing`, says nothing about these hints, and its tools get none; neither does a tool without a class. A client may run a tool classified `read` without asking its user, so a DADL classifies a tool `read` only if it changes nothing. A tool of an MCP server backend has no class: it gets the hints its server declares where the entry sets `trust_annotations: true` (see [MCP server backends](#mcp-server-backends)), and none otherwise.
+
+Read-only does not mean harmless. A tool marked read-only, by its `read` class or by a server whose hints you trust, that passes free-form input to a service outside your control, such as a web search or a URL fetcher, can carry data from the conversation out, and under `expose_tools` a client may run it without asking its user. Where the user should be asked before such a call, leave the tool out of `expose_tools`: it stays reachable through `execute_code`, which is not read-only.
+
+A tool cannot be promoted under the name of one of ToolMesh's own tools (`discover_tools`, `execute_code`, `tell_me_my_rights`, `request_grant`, `upload_file`, `create_upload_url`, `debug_echo`, `debug_generate`), whether the instance offers that tool or not. Such a tool is listed under its full name, `<backend>_<tool>`, and the log says so once with the warning `expose_tools alias is the name of a ToolMesh built-in tool`. A tool whose full name is itself the name of a built-in tool is not promoted at all, since there is no other name to list it under: the tool `code` of a unit named `execute`, which is promoted under its full name `execute_code`, or the tool `file` of a backend named `upload` that has to be listed under its full name because another backend promotes `file` as well. The log says so once with the warning `promoted tool's canonical name is the name of a ToolMesh built-in tool`; renaming the backend or unit lets the tool be promoted. Either way the name keeps calling the built-in tool, and `tools/list` carries it once, with the built-in tool's hints.
+
 ## TLS
 
 By default ToolMesh serves plain http and expects a reverse proxy in front of it that ends TLS. It can also serve https itself, so that an instance needs no proxy. The certificate then comes from two files, or from an ACME certificate authority such as [Let's Encrypt](https://letsencrypt.org), which issues it for the host name of `TOOLMESH_ISSUER` and renews it. All of this is optional: an instance behind a proxy sets none of these variables and runs as before.
@@ -1867,6 +1897,16 @@ Logging is deprecated as well, but a backend is not reported for it: servers bui
 
 A tool parameter that a backend marks with `x-mcp-header` is repeated in the `Mcp-Param-…` header of ToolMesh's request to that backend, as the revision asks. The mark is not passed on in the schema ToolMesh lists for the tool.
 
+An MCP server can declare [behavior hints](#tool-annotations) for its tools (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). A client may run a tool marked read-only without asking its user, so a server that marks a writing tool read-only, by mistake or on purpose, takes that question away from the user. ToolMesh therefore does not pass a server's hints on by default. An entry with `trust_annotations: true` has `tools/list` give its tools under `expose_tools` the hints its server declares, as the server declares them at the time: a server that changes them while ToolMesh runs changes them in `tools/list` as well. Set it only for a server whose hints you have checked and whose operator you trust. `readOnlyHint` and `idempotentHint` are passed on when they are `true`; `false` is their default. On a REST or SSH entry the setting does nothing and is reported with the warning `trust_annotations is honored for MCP server backends only, ignoring it`.
+
+```yaml
+  - name: docs
+    transport: http
+    url: "https://docs.example.com/mcp"
+    expose_tools: [search_docs]
+    trust_annotations: true       # pass on the server's hints for search_docs
+```
+
 Where the name of one MCP backend starts the name of another, as `git` and `git_hub` do, a tool name belongs to the backend with the longest name that starts it: `git_hub_search` is the tool `search` of `git_hub`, on every call. That is the rule the rights of a call are checked by. A call that this backend does not offer fails; it is not passed on to the backend with the shorter name. A tool of the shorter backend whose name falls under the longer one (`hub_search` of `git`) cannot be called. It is not listed and not promoted, and the log names it with the warning `tool is not reachable: its name is routed to another backend`. Renaming one of the two backends makes it reachable again. The same holds for backends of any transport: with a REST backend `git_hub`, a tool `hub_search` of the MCP backend `git` is neither listed nor promoted, and the same warning names it, since calls of `git_hub_search` reach `git_hub`.
 
 Two tools can also share a name in `execute_code`, where a script calls a tool as `toolmesh.<name>` and every character of the tool name other than a letter, a digit or `_` becomes `_`. The tool `read` of a backend `notes-app` and the tool `app_read` of a backend `notes` are both `toolmesh.notes_app_read`. Such a name belongs to the tool of the backend with the longer name, here `notes-app`, whatever order the backends are listed in. Between backends with names of the same length, and between two tools of one backend, the tool whose name needs no replacing keeps it, otherwise the name that sorts first. The other tool cannot be called from `execute_code`. `discover_tools`, `toolmesh.discover` and `toolmesh.describe` do not show it, and `tell_me_my_rights`, which takes tool names as `discover_tools` prints them, answers for the tool the name reaches. A direct call of the other tool's full name, or of its name under `expose_tools`, still reaches it, and `tell_me_my_rights` answers for it when asked with its name under `expose_tools` or with a full name that has a character a sandbox name cannot have; a full name that is at once the sandbox name of the first tool is answered for the first tool. The log names it with the warning `tool is not reachable from execute_code: another tool has its sandbox name`, with the names of both tools and their backends, once while the two share the name: at startup, or at the first `execute_code` run after the tool list changed. One tool list logs at most 20 such pairs, and a line with the number of the others. Renaming one of the two backends makes both reachable; two tools of one backend can only be told apart by renaming one of them on that backend.
@@ -1890,7 +1930,7 @@ An MCP server can add and remove tools while it runs, and come back from a resta
 
 A changed list shows in `discover_tools`, in `execute_code` and, for tools under `expose_tools`, in `tools/list`. A script that is running in `execute_code` keeps the tools it started with; the next script gets the new ones. Every reading goes through the checks of the first: `include_tools` decides what the backend exposes, a tool whose name is routed to another backend is left out, and the entries of `include_tools` and `expose_tools` are compared with what the backend offers. A tool under `expose_tools` that the backend did not offer at startup is promoted once the backend offers it.
 
-A reading that finds another list is logged as `backend tool list changed`, with the names of the tools `added`, `removed` and `changed`, at most 20 names each. A tool counts as changed when it keeps its name and gets another description or another input schema. A reading that finds the list as it was logs nothing. While a backend is slow to answer, calls to the other backends and to its own tools go on.
+A reading that finds another list is logged as `backend tool list changed`, with the names of the tools `added`, `removed` and `changed`, at most 20 names each. A tool counts as changed when it keeps its name and gets another description, another input schema or, with `trust_annotations`, other hints. A reading that finds the list as it was logs nothing. While a backend is slow to answer, calls to the other backends and to its own tools go on.
 
 A backend of revision 2026-07-28 that returns its tool list in pages gets a new session after 1000 pages read with a cursor, logged as `replacing the session of backend`. The SDK ToolMesh uses keeps every such page for as long as a session lasts. Calls that are running on the old session finish there.
 

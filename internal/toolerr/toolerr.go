@@ -77,9 +77,11 @@ type Error struct {
 	Retryable bool
 	// Result is the content of the error result the backend answered with,
 	// when that content is a JSON object or array, such as the exit code
-	// and the output of a command that failed; nil otherwise. A sandbox
-	// gives it to the script as the property result. It is no part of
-	// Fields: an execute_code response lists the result itself.
+	// and the output of a command that failed; nil otherwise. The sandbox
+	// that throws the error sets it, as a value of its own runtime, and
+	// the script has it as the property result; anything else is not
+	// handed to a script. It is no part of Fields: an execute_code
+	// response lists the result itself.
 	Result any
 
 	cause error

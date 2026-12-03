@@ -136,9 +136,11 @@ rejection nothing handles (`items.forEach(async ...)`, a promise that was
 started and never awaited): there the script would reach its end without
 the failure and without the data, which is the silent continuation this
 decision removes. The run fails and names the cause. This is stricter than
-a script may expect: one that starts several calls, looks at the first
-failure and returns fails as well, because the other failures were never
-looked at.
+a script may expect: one that starts several calls and awaits only the
+first fails as well when another of them failed, because nothing ever
+looked at that failure. A call handed to `Promise.all` or
+`Promise.allSettled` is looked at: its rejection has a handler, and the
+script gets the first failure through the promise it awaits.
 
 **What ends a run still ends it.** A call refused for a missing hint proof,
 the run's deadline and the limit of 50 calls stop the script in both modes,

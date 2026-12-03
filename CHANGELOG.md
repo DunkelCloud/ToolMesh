@@ -70,17 +70,17 @@ for the full narrative and details.
 - A script in `execute_code` could end the ToolMesh process through a
   function of its own that the JavaScript engine calls to settle a promise
   (a `Promise` subclass that names its constructor through
-  `Symbol.species`). The engine does not catch what such a function throws.
-  The call was answered with an internal error; when the thrown value had
-  no text either, such as an object whose `toString` throws in turn, taking
-  its text for that error ended the process, with or without a streamed
-  response, and a `toString` that did not return went on running after the
-  call had ended. Such a run now fails with an error like any other, lists
-  the calls it made, and code that does not return ends at the deadline of
-  the run; a composite fails with an error the same way. A panic in a
-  streamed tool call is logged with its stack, as on the buffered path, and
-  neither path takes the text of a value a script threw for the log.
-  Running `execute_code` requires a caller that is signed in.
+  `Symbol.species`). The engine does not catch what such a function throws,
+  so it left the run as a panic. Where that panic was recovered, the text
+  of the thrown value was taken for the error or the log, which runs the
+  script's `toString` once more: one that throws in turn ended the process,
+  and one that did not return went on running after the call had ended.
+  Such a run now fails with an error like any other, lists the calls it
+  made, and code that does not return ends at the deadline of the run; a
+  composite fails with an error the same way. A panic in a streamed tool
+  call is logged with its stack, and no recovery takes the text of a value
+  a script threw. Running `execute_code` requires a caller that is signed
+  in.
 - A URL in the metadata of an error result, such as the message an API gave
   or the audit events of a composite, loses its userinfo, query and
   fragment, as the URLs in the result's text already did. `execute_code`

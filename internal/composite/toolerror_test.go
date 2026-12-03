@@ -20,6 +20,9 @@ import (
 	"fmt"
 	"net/http"
 	"testing"
+	"time"
+
+	"github.com/dop251/goja"
 
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
@@ -153,5 +156,117 @@ func TestExecute_TimeoutKeepsTheDeadlineInTheChain(t *testing.T) {
 	}
 	if want := "composite probe: interrupted: composite probe: context deadline exceeded"; err.Error() != want {
 		t.Errorf("text = %q, want %q", err, want)
+	}
+}
+
+// TestToolErrors_BuildsWithoutRunningTheScript: goja calls a tool function
+// itself, with no frame of the script open, when the function is a getter
+// of the value a script returned. A ToolError built then must not run the
+// promise reactions the script left pending, and must leave an interrupt
+// that is under way to the script it is meant for. Before, the reactions
+// ran while the error was built, and an interrupt raised in one was taken
+// for an error of the constructor: the deadline of the run was gone, and a
+// script that went on after it never ended.
+func TestToolErrors_BuildsWithoutRunningTheScript(t *testing.T) {
+	failure := toolerr.New(dadl.ErrCodeNotFound, "no such item")
+
+	// pending leaves a reaction pending in rt: a getter schedules it, and
+	// goja runs the getter for the export without working off the jobs.
+	pending := func(t *testing.T, rt *goja.Runtime) {
+		t.Helper()
+		val, err := rt.RunString(`({get a() { Promise.resolve().then(() => { ran() }); return 1 }})`)
+		if err != nil {
+			t.Fatalf("RunString: %v", err)
+		}
+		val.Export()
+	}
+
+	t.Run("no pending reaction runs", func(t *testing.T) {
+		rt := goja.New()
+		newToolError := ToolErrors(rt)
+		ran := 0
+		_ = rt.Set("ran", func() { ran++ })
+		pending(t, rt)
+
+		if obj := newToolError(failure); obj == nil || obj.Get(toolerr.FieldCode).String() != dadl.ErrCodeNotFound {
+			t.Fatalf("ToolError = %v, want the fields of the failure", obj)
+		}
+		if ran != 0 {
+			t.Errorf("the pending reaction ran %d times while the error was built", ran)
+		}
+	})
+
+	t.Run("an interrupt stays for the script", func(t *testing.T) {
+		rt := goja.New()
+		newToolError := ToolErrors(rt)
+		_ = rt.Set("ran", func() {})
+		pending(t, rt)
+		rt.Interrupt(context.DeadlineExceeded)
+
+		obj := newToolError(failure)
+		if proto := rt.Get(toolerr.Name).ToObject(rt).Get("prototype"); obj == nil || !obj.Prototype().SameAs(proto) {
+			t.Errorf("ToolError = %v, want an error of the class", obj)
+		}
+		_, err := rt.RunString(`1`)
+		if _, ok := Interrupted(err); !ok || !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("the script ran on after the error was built: %v, want the interrupt", err)
+		}
+	})
+
+	t.Run("only a value of the sandbox becomes the result", func(t *testing.T) {
+		rt := goja.New()
+		newToolError := ToolErrors(rt)
+
+		withMap := *failure
+		withMap.Result = map[string]any{"exit_code": 3}
+		if got := newToolError(&withMap).Get(toolerr.FieldResult); got != nil {
+			t.Errorf("a Go map became the result: %v", got)
+		}
+
+		own := rt.NewObject()
+		_ = own.Set("exit_code", 3)
+		withValue := *failure
+		withValue.Result = own
+		obj := newToolError(&withValue)
+		if got := obj.Get(toolerr.FieldResult); got == nil || !got.SameAs(own) {
+			t.Errorf("result = %v, want the object of the sandbox", got)
+		}
+		for _, key := range obj.Keys() {
+			if key == toolerr.FieldResult {
+				t.Error("the result is enumerable")
+			}
+		}
+	})
+}
+
+// TestExecute_FailedCallKeepsTheDeadline: a composite whose return value
+// has a failing tool function as a getter, next to a getter that left a
+// reaction pending, ends at its deadline. The text of the error it ends on
+// is the script's to make, and here it does not return.
+func TestExecute_FailedCallKeepsTheDeadline(t *testing.T) {
+	failing := func(context.Context, string, map[string]any) (any, error) {
+		return nil, toolerr.New(dadl.ErrCodeNotFound, "no such item")
+	}
+	comp := dadl.CompositeDef{
+		Code: `
+			Error.prototype.toString = function() { for (;;) {} };
+			const ret = {};
+			Object.defineProperty(ret, "a", {enumerable: true, get() { Promise.resolve().then(() => { for (;;) {} }); return 1; }});
+			Object.defineProperty(ret, "b", {enumerable: true, get: api.lookup});
+			return ret;`,
+		Timeout: shortTimeout,
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := Execute(context.Background(), &comp, "late", []string{teTool}, failing, map[string]any{})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("error = %v, want the deadline", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the composite still runs 10 s after a deadline of " + shortTimeout)
 	}
 }

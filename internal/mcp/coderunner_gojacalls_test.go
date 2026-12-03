@@ -52,11 +52,12 @@ const (
 // taken either.
 func TestCodeRunner_PromiseSettledByTheScript(t *testing.T) {
 	for body, want := range map[string]string{
-		`throw new Error("settled")`:                            "execute_code: Error: settled",
-		`throw Object.create(null)`:                             gcNoText,
-		`throw {toString() { throw {toString() { throw 1 }} }}`: gcNoText,
-		`throw {toString() { for (;;) {} }}`:                    "execute_code: interrupted: execute_code: context deadline exceeded",
-		`for (;;) {}`:                                           "execute_code: interrupted: execute_code: context deadline exceeded",
+		`throw new Error("settled")`:                                                  "execute_code: Error: settled",
+		`throw Object.create(null)`:                                                   gcNoText,
+		`throw {toString() { throw {toString() { throw 1 }} }}`:                       gcNoText,
+		`function T() { this.toString = function() { throw new T() } } throw new T()`: gcNoText,
+		`throw {toString() { for (;;) {} }}`:                                          "execute_code: interrupted: execute_code: context deadline exceeded",
+		`for (;;) {}`:                                                                 "execute_code: interrupted: execute_code: context deadline exceeded",
 	} {
 		mb := &codeRunnerTestBackend{}
 		runner := newTestCodeRunner(t, mb)
@@ -217,5 +218,67 @@ func TestCodeRunner_DescribedSchemaIsTheScriptsOwn(t *testing.T) {
 	}
 	if after, _ := json.Marshal(schema); string(after) != string(before) {
 		t.Errorf("the descriptor's schema is %s, want %s", after, before)
+	}
+}
+
+// gcFooFails is a backend whose tool foo fails and whose other tools
+// succeed.
+func gcFooFails() *codeRunnerTestBackend {
+	return &codeRunnerTestBackend{
+		handler: func(tool string, _ map[string]any) (*backend.ToolResult, error) {
+			content := []any{map[string]any{contentKeyType: contentKeyText, contentKeyText: "no such item"}}
+			return &backend.ToolResult{IsError: tool == testToolFoo, Content: content}, nil
+		},
+	}
+}
+
+// TestCodeRunner_FailedCallInGojasOwnCall: a tool function that goja calls
+// itself, as a getter of the value the script returned, and that fails
+// throws its ToolError without anything else of the script running: not
+// the promise reactions the script left pending, and so not a call one of
+// them makes. Before, they ran while the error was built.
+func TestCodeRunner_FailedCallInGojasOwnCall(t *testing.T) {
+	mb := gcFooFails()
+	runner := newTestCodeRunner(t, mb)
+
+	_, err := runner.ExecuteWithOptions(testCtx(), `
+		const ret = {};
+		Object.defineProperty(ret, "a", {enumerable: true, get() { Promise.resolve().then(() => { toolmesh.test_bar({}); }); return 1; }});
+		Object.defineProperty(ret, "b", {enumerable: true, get: toolmesh.test_foo});
+		return ret;`, ExecuteOptions{})
+	if err == nil || !strings.HasPrefix(err.Error(), "execute_code: return value: ToolError: toolmesh.test_foo failed") {
+		t.Errorf("error = %v, want the failed call of the getter", err)
+	}
+	if len(mb.calls) != 1 || mb.calls[0].ToolName != testToolFoo {
+		t.Errorf("backend calls = %+v, want the call of the getter only", mb.calls)
+	}
+}
+
+// TestCodeRunner_FailedCallKeepsTheDeadline: the same run with a reaction
+// and an error text that do not return ends at its deadline. Before, the
+// interrupt of the deadline was raised in the reaction while the ToolError
+// was built and taken for an error of its constructor; it comes once, so
+// nothing ended the text of the error, which is the script's to make.
+func TestCodeRunner_FailedCallKeepsTheDeadline(t *testing.T) {
+	runner := newTestCodeRunner(t, gcFooFails())
+	done := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(testCtx(), 300*time.Millisecond)
+		defer cancel()
+		_, err := runner.ExecuteWithOptions(ctx, `
+			Error.prototype.toString = function() { for (;;) {} };
+			const ret = {};
+			Object.defineProperty(ret, "a", {enumerable: true, get() { Promise.resolve().then(() => { for (;;) {} }); return 1; }});
+			Object.defineProperty(ret, "b", {enumerable: true, get: toolmesh.test_foo});
+			return ret;`, ExecuteOptions{})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "interrupted: execute_code: context deadline exceeded") {
+			t.Errorf("error = %v, want the deadline", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the run still goes on 10 s after a deadline of 300 ms")
 	}
 }

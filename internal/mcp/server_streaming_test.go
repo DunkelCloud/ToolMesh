@@ -104,6 +104,7 @@ func TestServer_MCP_ExecuteCode_PromiseSettledByTheScript(t *testing.T) {
 	}{
 		{"an Error", `throw new Error("settled")`, "execute_code: Error: settled"},
 		{"a value whose text throws in turn", `throw {toString() { throw {toString() { throw 1 }} }}`, gcNoText},
+		{"a value whose text throws a value of its kind", `function T() { this.toString = function() { throw new T() } } throw new T()`, gcNoText},
 	}
 	for _, tc := range cases {
 		for _, accept := range []string{mimeJSON + ", " + mimeEventStream, mimeJSON} {

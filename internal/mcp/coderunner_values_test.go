@@ -344,8 +344,8 @@ func TestCodeMode_ReturnValueGetterStops(t *testing.T) {
 	t.Run("call stack too deep", func(t *testing.T) {
 		f := newAVFixture(t, false)
 		_, err := f.runner.Execute(f.ctx, `const down = (n) => down(n + 1) + 1; return {get deep() { return down(0); }};`)
-		if err == nil || !strings.Contains(err.Error(), "execute_code: return value: ") {
-			t.Fatalf("error = %v, want the return value named", err)
+		if err == nil || !strings.Contains(err.Error(), "execute_code: return value: stack overflow at ") {
+			t.Fatalf("error = %v, want the return value and the stack overflow named", err)
 		}
 	})
 

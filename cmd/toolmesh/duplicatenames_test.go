@@ -31,12 +31,33 @@ import (
 // fails, and main ends with the error, which names the lines of both
 // entries. Until now both entries were loaded, the later one replaced the
 // earlier one, and a REST backend with a health check was monitored twice.
+//
+// A name with spaces around it does not start either: the credential
+// namespaces ignore those spaces, so "checked" and "checked " both owned
+// the credentials of "checked", and the second entry read them without the
+// restriction written in the first.
 func TestBuildBackends_RefusesDuplicateNames(t *testing.T) {
 	tests := []struct {
 		name    string
 		config  string
+		wantIs  error // nil: backend.ErrDuplicateBackendName
 		wantErr string
 	}{
+		{
+			name: "names that differ in a space around them",
+			config: `
+backends:
+  - name: checked
+    transport: rest
+    dadl: checked.dadl
+    include_tools: [nothing]
+  - name: "checked "
+    transport: rest
+    dadl: checked.dadl
+`,
+			wantIs:  backend.ErrBackendNameSpaces,
+			wantErr: `line 7: name has spaces around it: "checked "`,
+		},
 		{
 			name: "two REST entries",
 			config: `
@@ -100,11 +121,15 @@ backends:
 				t.Cleanup(res.mcpAdapter.Close)
 				t.Fatalf("backends were built: %d named, health targets %v", len(res.named), res.healthTargets)
 			}
-			if !errors.Is(err, backend.ErrDuplicateBackendName) {
-				t.Fatalf("error = %v, want %v", err, backend.ErrDuplicateBackendName)
+			wantIs := tt.wantIs
+			if wantIs == nil {
+				wantIs = backend.ErrDuplicateBackendName
+			}
+			if !errors.Is(err, wantIs) {
+				t.Fatalf("error = %v, want %v", err, wantIs)
 			}
 			if !strings.Contains(err.Error(), tt.wantErr) {
-				t.Errorf("error = %q, want it to name both lines: %q", err, tt.wantErr)
+				t.Errorf("error = %q, want it to name the lines: %q", err, tt.wantErr)
 			}
 		})
 	}

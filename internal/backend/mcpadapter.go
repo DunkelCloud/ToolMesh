@@ -63,7 +63,10 @@ type BackendConfig struct {
 // each user's.
 //
 // So are two entries with the same name (ErrDuplicateBackendName): the later
-// one would replace the earlier one without a trace.
+// one would replace the earlier one without a trace. And so is a name with
+// white space around it (ErrBackendNameSpaces), which the credential
+// namespaces would not tell apart from the name without it. See
+// CheckBackendNames.
 func UnmarshalBackendConfig(data []byte, cfg *BackendConfig) error {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
@@ -73,7 +76,7 @@ func UnmarshalBackendConfig(data []byte, cfg *BackendConfig) error {
 		}
 		return err
 	}
-	if err := checkUniqueBackendNames(data); err != nil {
+	if err := CheckBackendNames(data); err != nil {
 		return err
 	}
 	for _, entry := range cfg.Backends {

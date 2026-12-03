@@ -23,16 +23,24 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// ErrDuplicateBackendName is the error UnmarshalBackendConfig wraps when two
-// entries of a backends.yaml have the same name.
+// ErrDuplicateBackendName is the error CheckBackendNames, and with it
+// UnmarshalBackendConfig, wraps when two entries of a backends list have
+// the same name.
 var ErrDuplicateBackendName = errors.New("entries share a name")
 
-// entryNameKey is the key of a backends.yaml entry that holds its name.
+// ErrBackendNameSpaces is the error CheckBackendNames, and with it
+// UnmarshalBackendConfig, wraps when the name of an entry starts or ends
+// with white space.
+var ErrBackendNameSpaces = errors.New("name has spaces around it")
+
+// entryNameKey is the key of a backends entry that holds its name.
 const entryNameKey = "name"
 
-// checkUniqueBackendNames refuses a backends document in which two entries
-// have the same name, whatever their transports. The error names every
-// shared name with the lines of all its entries.
+// CheckBackendNames refuses a document with a backends list, a
+// backends.yaml or a unit.yaml, in which two entries have the same name,
+// whatever their transports, or in which a name starts or ends with white
+// space. The error names every shared name with the lines of all its
+// entries, or the line of the name with white space around it.
 //
 // The loaders key the backends by name, and so do the health monitor and
 // the telemetry. Of two REST or two MCP entries with one name, the later one
@@ -47,18 +55,22 @@ const entryNameKey = "name"
 // replaces the other: a credential in the namespace they share belongs to
 // neither of them (dadl.CredentialOwners), and of two tools with one
 // execute_code name a fixed rule picks one and the log warns about the
-// other.
+// other. White space around a name is the one difference the credential
+// namespaces ignore: "api" and "api " would be two backends that both own
+// the credentials of "api", each with only its own restrictions. Such a
+// name is refused; a tool name should not contain white space anyway.
 //
-// The caller has decoded the document already, so errors of syntax and of
-// keys are left to its decoder.
-func checkUniqueBackendNames(data []byte) error {
+// The caller has decoded the document already, so a document this function
+// cannot read is not expected. It is refused rather than passed, so that no
+// entry escapes the check.
+func CheckBackendNames(data []byte) error {
 	var doc struct {
 		Backends []yaml.Node `yaml:"backends"`
 	}
-	if yaml.Unmarshal(data, &doc) != nil {
-		return nil
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return fmt.Errorf("read the names of the backends: %w", err)
 	}
-	lines := make(map[string][]int)
+	at := make(map[string][]position)
 	var names []string // in the order of their first entry
 	for i := range doc.Backends {
 		item := &doc.Backends[i]
@@ -67,18 +79,26 @@ func checkUniqueBackendNames(data []byte) error {
 		var entry struct {
 			Name string `yaml:"name"`
 		}
-		if item.Decode(&entry) != nil || entry.Name == "" {
+		if err := item.Decode(&entry); err != nil {
+			return fmt.Errorf("line %d: read the name of the backend: %w", item.Line, err)
+		}
+		if entry.Name == "" {
 			continue // an entry without a name is refused by its loader
 		}
-		if _, seen := lines[entry.Name]; !seen {
+		pos := entryNamePosition(item)
+		if strings.TrimSpace(entry.Name) != entry.Name {
+			return fmt.Errorf("line %d: %w: %q; remove them (credential namespaces ignore them, and tool names should not contain them)",
+				pos.line, ErrBackendNameSpaces, entry.Name)
+		}
+		if _, seen := at[entry.Name]; !seen {
 			names = append(names, entry.Name)
 		}
-		lines[entry.Name] = append(lines[entry.Name], entryNameLine(item))
+		at[entry.Name] = append(at[entry.Name], pos)
 	}
 	var shared []string
 	for _, n := range names {
-		if l := lines[n]; len(l) > 1 {
-			shared = append(shared, fmt.Sprintf("%q in lines %s", n, joinLines(l)))
+		if p := at[n]; len(p) > 1 {
+			shared = append(shared, fmt.Sprintf("%q in lines %s", n, joinPositions(p)))
 		}
 	}
 	if len(shared) == 0 {
@@ -88,24 +108,40 @@ func checkUniqueBackendNames(data []byte) error {
 		ErrDuplicateBackendName, strings.Join(shared, ", "))
 }
 
-// entryNameLine returns the line of an entry's name key, or the line of the
-// entry itself when it takes its name from an alias or a merge key.
-func entryNameLine(item *yaml.Node) int {
+// position is where the name of an entry is written.
+type position struct {
+	line, column int
+}
+
+// entryNamePosition returns the position of an entry's name key, or that of
+// the entry itself when it takes its name from an alias or a merge key.
+func entryNamePosition(item *yaml.Node) position {
 	if item.Kind == yaml.MappingNode {
 		for j := 0; j+1 < len(item.Content); j += 2 {
-			if item.Content[j].Value == entryNameKey {
-				return item.Content[j].Line
+			if k := item.Content[j]; k.Value == entryNameKey {
+				return position{line: k.Line, column: k.Column}
 			}
 		}
 	}
-	return item.Line
+	return position{line: item.Line, column: item.Column}
 }
 
-// joinLines lists line numbers for a message: "4 and 9", "4, 9 and 13".
-func joinLines(lines []int) string {
-	s := make([]string, len(lines))
-	for i, l := range lines {
-		s[i] = strconv.Itoa(l)
+// joinPositions lists the positions of a name for a message by their lines,
+// "4 and 9" or "4, 9 and 13", and with their columns when two of them share
+// a line, as in a flow-style list: "1 (column 13) and 1 (column 57)".
+func joinPositions(ps []position) string {
+	withColumns := false
+	lines := make(map[int]bool, len(ps))
+	for _, p := range ps {
+		withColumns = withColumns || lines[p.line]
+		lines[p.line] = true
+	}
+	s := make([]string, len(ps))
+	for i, p := range ps {
+		s[i] = strconv.Itoa(p.line)
+		if withColumns {
+			s[i] += " (column " + strconv.Itoa(p.column) + ")"
+		}
 	}
 	if len(s) == 1 {
 		return s[0]

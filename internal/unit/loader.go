@@ -138,6 +138,13 @@ func LoadUnit(ctx context.Context, dir, dadlDir string, creds credentials.Creden
 	if err := backend.CheckUserCredentialsYAML(data); err != nil {
 		return nil, fmt.Errorf("%s: %w", cfgPath, err)
 	}
+	// Two backends with one name would replace each other below without a
+	// trace, and a restriction written in the earlier one would read as in
+	// force while it is not; refused before any of them is connected, as
+	// in backends.yaml.
+	if err := backend.CheckBackendNames(data); err != nil {
+		return nil, fmt.Errorf("%s: %w", cfgPath, err)
+	}
 	if cfg.Unit == "" {
 		return nil, fmt.Errorf("%s: unit name is required", cfgPath)
 	}

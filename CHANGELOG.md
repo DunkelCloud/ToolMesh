@@ -406,10 +406,18 @@ for the full narrative and details.
   `allowed_hosts` or `credentials`, read as in force while it was not, and
   the backend's health check could be polled twice. Of a REST and an MCP
   entry, calls reached only the REST backend. Names are compared as
-  written, so `github` and `GitHub` are still two backends. **Upgrading:**
-  a file with such entries no longer starts. Remove or rename all but one
-  of them before you upgrade; of two REST or two MCP entries, the one
-  further down the file is the one that was in force. See
+  written, so `github` and `GitHub` are still two backends. A quoted name
+  with white space around it, such as `"wiki "`, is refused as well, with
+  its line: the credential namespaces ignore that white space, so `wiki`
+  and `"wiki "` were two backends that both owned the credentials of
+  `wiki`, each with only its own restrictions. The same holds for the
+  `backends` list of a `unit.yaml`: a unit with two backends of one name,
+  or with a name with white space around it, is not loaded, and the log
+  line `failed to load unit` names the lines. **Upgrading:** a
+  `backends.yaml` with such entries no longer starts, and such a unit no
+  longer loads. Remove or rename all but one of them before you upgrade;
+  of two REST or two MCP entries, the one further down the file is the one
+  that was in force. See
   [Backend Configuration](docs/configuration.md#backend-configuration).
 - With `TOOLMESH_CORS_ORIGINS` set, a request to `/mcp` whose `Origin`
   header names a page outside the list is answered `403`. Until now such a

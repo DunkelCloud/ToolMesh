@@ -120,7 +120,7 @@ func loadSigV4Backend(t *testing.T, url, dadlContent, entryLines string) (backen
 	}
 	var logBuf bytes.Buffer
 	named := make(map[string]backend.ToolBackend)
-	loadRESTBackendsInto(named, backendsPath, dir, nil, credentials.NewEmbeddedStore(), nil, nil, slog.New(slog.NewTextHandler(&logBuf, nil)), nil, nil, nil, nil)
+	loadRESTBackendsInto(named, readBackendsFile(t, backendsPath), dir, nil, credentials.NewEmbeddedStore(), nil, nil, slog.New(slog.NewTextHandler(&logBuf, nil)), nil, nil, nil, nil)
 	return named["objects"], logBuf.String()
 }
 

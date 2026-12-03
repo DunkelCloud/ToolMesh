@@ -396,6 +396,34 @@ for the full narrative and details.
 
 ### Changed
 
+- Two entries in `backends.yaml` with the same `name`, whatever their
+  transports, stop ToolMesh at startup with an error that names the lines
+  of both, such as `entries share a name: "wiki" in lines 12 and 48`. A
+  reload with such a file keeps the previous backends and logs `hot-reload
+  failed, keeping current backends`. Until now, of two REST entries or two
+  MCP entries, the later one replaced the earlier one without a word in the
+  log: a restriction written in the earlier entry, such as `include_tools`,
+  `allowed_hosts` or `credentials`, read as in force while it was not, and
+  the backend's health check could be polled twice. Of a REST and an MCP
+  entry, calls reached only the REST backend. Names are compared as
+  written, so `github` and `GitHub` are still two backends. A quoted name
+  with white space around it, such as `"wiki "`, is refused as well, with
+  its line: the credential namespaces ignore that white space, so `wiki`
+  and `"wiki "` were two backends that both owned the credentials of
+  `wiki`, each with only its own restrictions. The same holds for the
+  `backends` list of a `unit.yaml`: a unit with two backends of one name,
+  or with a name with white space around it, is not loaded, and the log
+  line `failed to load unit` names the lines; so is a unit whose `unit`
+  name has white space around it, which was registered beside a backend
+  of that name without it. A backend of a unit may still have the name of
+  a `backends.yaml` entry or of a backend of another unit: as before, it
+  then shares that entry's credentials, each with the restrictions of its
+  own entry, as the documentation now states. **Upgrading:** a
+  `backends.yaml` with such entries no longer starts, and such a unit no
+  longer loads. Remove or rename all but one of them before you upgrade;
+  of two REST or two MCP entries, the one further down the file is the one
+  that was in force. See
+  [Backend Configuration](docs/configuration.md#backend-configuration).
 - With `TOOLMESH_CORS_ORIGINS` set, a request to `/mcp` whose `Origin`
   header names a page outside the list is answered `403`. Until now such a
   request only got no CORS headers. Clients that are no browser send no
@@ -536,6 +564,16 @@ for the full narrative and details.
   returned, so no call is cut off, and a shutdown ends the sessions in use.
   A reload that fails keeps the running sessions. See
   [Backend Configuration](docs/configuration.md#backend-configuration).
+- A reload of `config/backends.yaml` reads the file once. Until now it read
+  the file again for the REST and SSH backends and for the division of the
+  credential names, after connecting the MCP backends, which can take
+  seconds. A change saved in that time went into the same reload: when it
+  did not load, such as an entry copied and not yet renamed, the reload was
+  logged as successful but left out every REST and SSH backend, and the
+  credentials of a `backends.yaml` entry could go to a unit backend whose
+  name is a prefix of the entry's name. The next reload refused the change
+  and kept that state. A change saved during a reload is now loaded by the
+  next one.
 - An MCP backend that returns its tool list in pages lost every tool after
   the first page, without a line in the log. ToolMesh now follows the cursor
   to the end of the list, for at most 100 pages; a backend that returns a

@@ -417,16 +417,19 @@ for the full narrative and details.
   A `null` element is skipped, and an optional empty array sends nothing.
   Answered with `invalid_input` before the gate, without a request: a
   `required` array without an element other than `null` (`[]`, `[null]`),
-  an element that is an array or object, more than 1000 elements, and an
-  array for a query parameter not declared `array`, `file_url` and `file`
-  included. An empty string is an element: a required array given `[""]`
+  an element that is an array or object, more than 1000 elements, a
+  `NaN` or infinite element and a `Uint8Array` or `Uint8ClampedArray` of
+  an `execute_code` script (JSON has no list form for them, so the gate
+  and the audit log would not see what the API gets), and an array for a
+  query parameter not declared `array`, `file_url` and `file` included.
+  An empty string is an element: a required array given `[""]`
   sends the name with an empty value, as a required string takes `""`. A
   DADL is refused when it is loaded if the array default of a query
   parameter could not go out in this form: an element that is an array,
-  an object or an unquoted date, more than 1000 elements, an array
-  default for a parameter not declared `array`, or a `required` array
-  whose default holds no element other than `null`. Until now the array
-  went out as one value in Go notation, `tags[]=[a b]`, so a filter
+  an object, an unquoted date or `.nan`/`.inf`, more than 1000 elements,
+  an array default for a parameter not declared `array`, or a `required`
+  array whose default holds no element other than `null`. Until now the
+  array went out as one value in Go notation, `tags[]=[a b]`, so a filter
   matched nothing or something else without an error. With
   `pagination.behavior: auto` the pages after the first keep
   the array, and no longer send `<nil>` for a parameter passed as `null`.

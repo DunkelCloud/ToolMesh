@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -153,6 +154,8 @@ func TestBuildQuery_NestedElementRefused(t *testing.T) {
 		{"object element", aqParamIDs, []any{aqCodeA, map[string]any{"k": aqCodeB}}, `query parameter "ids": element 1`},
 		{"too many elements", aqParamIDs, tooMany, `query parameter "ids": an array in a query takes at most 1000 elements`},
 		{"list for another type", fileURLParam, []any{aqCodeA, aqCodeB}, `query parameter "src" is declared file_url`},
+		{"NaN element", aqParamIDs, []any{aqCodeA, math.NaN()}, `query parameter "ids": element 1 is NaN`},
+		{"byte slice", aqParamIDs, []uint8{7, 8, 9}, `query parameter "ids": a byte array`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -325,7 +328,8 @@ func TestExecute_ArrayQueryParamFromComposite(t *testing.T) {
 // TestExecute_ArrayQueryParamRefusals pins what never reaches the gate or
 // the API, each answered with invalid_input as any argument of the wrong
 // type: a JSON text of an array, which is a string, an element without a
-// query form, and more elements than a query takes.
+// query form, more elements than a query takes, a number without a JSON
+// form, and a byte slice.
 func TestExecute_ArrayQueryParamRefusals(t *testing.T) {
 	var srv arrayQueryServer
 	a := newArrayQueryAdapter(t, srv.start(t), false)
@@ -343,6 +347,12 @@ func TestExecute_ArrayQueryParamRefusals(t *testing.T) {
 		{"nested array", []any{aqCodeA, []any{aqCodeB}}, `parameter "codes[]": element 1 is of type array`},
 		{"object element", []any{map[string]any{"k": aqCodeB}}, `parameter "codes[]": element 0 is of type object`},
 		{"too many elements", tooMany, "at most 1000 elements, got 1001"},
+		// A Code Mode script's NaN and Infinity, and its Uint8Array, which
+		// arrives as []uint8 and is base64 text in JSON: the gate and the
+		// audit log could not see the list the API would get.
+		{"NaN element", []any{5.0, math.NaN()}, `parameter "codes[]": element 1 is NaN, but a query carries only finite numbers`},
+		{"infinite element", []any{math.Inf(-1)}, `parameter "codes[]": element 0 is -Inf`},
+		{"byte slice", []uint8{7, 8, 9}, `parameter "codes[]": a byte array (such as a Uint8Array) is base64 text in JSON`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

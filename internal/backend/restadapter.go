@@ -1689,9 +1689,10 @@ func escapeGreedyPathValue(name, value string, trailingSlash bool) (string, erro
 // name and value, so there the elements go out sorted.
 //
 // dadl.ValidateParams refuses what has no form in a query before the gate:
-// an array for a parameter of another type, an element that is not a
-// string, number, boolean or null, more than dadl.MaxQueryArrayElements
-// elements, and a required array without an element that is not nil. The
+// an array for a parameter of another type, a byte slice or an element
+// that is not a string, finite number, boolean or null, more than
+// dadl.MaxQueryArrayElements elements, and a required array without an
+// element that is not nil. The
 // parser refuses a declared default of that kind when the DADL is loaded.
 // All four are checked here again, with the same element rule
 // (dadl.QueryListProblem), for a value that passed neither check, such as

@@ -59,6 +59,13 @@ type Handler struct {
 	debugTools    bool          // when true, expose debug_echo and debug_generate
 	hints         *hintNotifier // first-use backend hint delivery; nil = disabled
 
+	// accessHints maps an access class to the config.AccessHints* value
+	// whose MCP hints the tools of that class under expose_tools get
+	// instead of the default ones (TOOLMESH_ACCESS_ANNOTATIONS); nil keeps
+	// the defaults. Set by SetAccessAnnotations before the handler serves,
+	// only read afterwards.
+	accessHints map[string]string
+
 	// grants handles request_grant and the grants shown by
 	// tell_me_my_rights; nil when kits cannot be granted.
 	grants *grants.Service
@@ -923,7 +930,7 @@ func (h *Handler) promotedToolDefinitions(ctx context.Context) []ToolDefinition 
 			Name:        p.Descriptor.Name,
 			Description: p.Descriptor.Description,
 			InputSchema: p.Descriptor.InputSchema,
-			Annotations: promotedAnnotations(p.Descriptor),
+			Annotations: h.promotedAnnotations(p.Descriptor),
 		})
 	}
 	return out

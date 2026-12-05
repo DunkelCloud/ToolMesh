@@ -85,6 +85,33 @@ func TestLogSecurityPosture(t *testing.T) {
 			wantAbsent:     []string{levelWARN, "relaxed control"},
 		},
 		{
+			name: "access classes marked read-only warn and are named",
+			mutate: func(c *config.Config) {
+				c.AccessAnnotations = map[string]string{config.AccessHintsWrite: config.AccessHintsRead, config.AccessHintsDangerous: config.AccessHintsAdditive}
+			},
+			authConfigured: true,
+			wantLevel:      levelWARN,
+			wantContains: []string{
+				"access classes write are marked read-only", "TOOLMESH_ACCESS_ANNOTATIONS",
+				"access classes dangerous are marked as only adding",
+			},
+			wantAbsent: []string{"classes dangerous are marked read-only", "write, dangerous"},
+		},
+		{
+			name: "other access hints are hardened",
+			mutate: func(c *config.Config) {
+				c.AccessAnnotations = map[string]string{
+					config.AccessHintsRead:      config.AccessHintsRead,
+					config.AccessHintsWrite:     config.AccessHintsDangerous,
+					config.AccessHintsDangerous: config.AccessHintsNone,
+				}
+			},
+			authConfigured: true,
+			wantLevel:      "",
+			wantContains:   []string{"controls are hardened"},
+			wantAbsent:     []string{levelWARN, "marked read-only", "only adding"},
+		},
+		{
 			name:           "authz disabled in production posture warns",
 			mutate:         func(c *config.Config) { c.AuthzMode = config.AuthzModeDisabled },
 			authConfigured: true,

@@ -147,6 +147,12 @@ type Config struct {
 	// a value as it did before the ToolError existed. TOOLMESH_CODE_ON_ERROR.
 	CodeOnError string
 
+	// AccessAnnotations maps an access class to the MCP hints the tools of
+	// that class under expose_tools get instead of the default ones of the
+	// class: one of the AccessHints* values. nil keeps the defaults.
+	// TOOLMESH_ACCESS_ANNOTATIONS, comma-separated <class>=<hints>.
+	AccessAnnotations map[string]string
+
 	// Authorization. AuthzMode is "embedded" (default), "external" or
 	// "disabled" (TOOLMESH_AUTHZ_MODE; the deprecated OPENFGA_MODE maps onto
 	// it when it is not set). AuthzModeSource says which of the two set it,
@@ -489,6 +495,10 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("invalid TOOLMESH_CODE_ON_ERROR: %q (must be %q or %q)", onError, CodeOnErrorThrow, CodeOnErrorReturn)
 	}
 	cfg.CodeOnError = onError
+
+	if err := cfg.loadAccessAnnotations(); err != nil {
+		return nil, err
+	}
 
 	// Fail fast on a typo here: the value only ever surfaces as a Location
 	// header on the site root, where a silently-ignored setting would look

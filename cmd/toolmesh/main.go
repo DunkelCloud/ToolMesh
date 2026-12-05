@@ -498,6 +498,13 @@ func main() {
 	if cfg.CodeOnError == config.CodeOnErrorReturn {
 		logger.Info("execute_code hands a failed tool call to the script as a value (TOOLMESH_CODE_ON_ERROR=return); a script that does not check its results carries on without the data")
 	}
+	if err := mcpHandler.SetAccessAnnotations(cfg.AccessAnnotations); err != nil {
+		logger.Error("failed to apply TOOLMESH_ACCESS_ANNOTATIONS", "error", err)
+		os.Exit(1)
+	}
+	if len(cfg.AccessAnnotations) > 0 {
+		logger.Info("tools under expose_tools get the hints set per access class in TOOLMESH_ACCESS_ANNOTATIONS", "access_annotations", cfg.AccessAnnotations)
+	}
 	uploadLimits := blob.DefaultUploadLimits()
 	uploadLimits.MaxBytes = cfg.FileBrokerMaxFileBytes
 	mcpHandler.SetBlobStore(blobStore, uploadLimits)

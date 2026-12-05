@@ -17,6 +17,7 @@ All configuration is done via environment variables. Copy `.env.example` to `.en
 | `TOOLMESH_ISSUER` | `https://toolmesh.invalid/` | OAuth issuer URL (must end with `/`). The default is a placeholder on a top-level domain that never resolves: set it to the public URL clients use, or the OAuth metadata and the [`401` challenge of `/mcp`](#unauthenticated-requests) name the wrong host. ToolMesh logs a warning at startup while it is unchanged, and also for `https://toolmesh.io/`, the placeholder earlier versions shipped. |
 | `TOOLMESH_ROOT_REDIRECT` | *(empty)* | Absolute `http(s)` URL that `GET /` redirects to (302). Unset, the site root serves the built-in page explaining that this host is an MCP endpoint. Only `/` is redirected — `/mcp` always serves the page, since a visitor there needs the URL to copy. An invalid value fails startup. |
 | `TOOLMESH_TRUSTED_PROXIES` | *(empty: loopback only)* | Addresses of the reverse proxies whose `X-Forwarded-For` header is honored, as comma-separated addresses or CIDRs, or `none`. List proxies, not client networks. A request from any other address is identified by its connection address. See [Client address](#client-address). An invalid entry fails startup. |
+| `TOOLMESH_ACCESS_ANNOTATIONS` | *(empty)* | Other MCP hints for the tools of an access class under `expose_tools`, as comma-separated `<class>=<hints>` entries, for example `write=dangerous`. See [Tool annotations](#tool-annotations). An invalid entry fails startup. |
 | `TOOLMESH_DEV` | `false` | Local-development posture. Reports the startup security-posture summary at `INFO` instead of `WARN`. Relaxes no setting on its own — it only changes the log level of that summary. |
 
 ### Protocol revisions
@@ -74,6 +75,20 @@ A tool under `expose_tools`, or under `expose.tools` of a unit, gets the hints o
 | `admin`, `dangerous` | `false` | `true` |
 
 A `write` tool states no `destructiveHint`, so the protocol's default, destructive, applies: DADLs classify updates and many deletions as `write`, and `destructiveHint: false` would tell a client that the tool only adds. A class of a DADL's or a unit's own, such as `billing`, says nothing about these hints, and its tools get none; neither does a tool without a class. A client may run a tool classified `read` without asking its user, so a DADL classifies a tool `read` only if it changes nothing. A tool of an MCP server backend has no class: it gets the hints its server declares where the entry sets `trust_annotations: true` (see [MCP server backends](#mcp-server-backends)), and none otherwise.
+
+`TOOLMESH_ACCESS_ANNOTATIONS` gives the tools of an access class other hints than the ones above, for the whole instance: comma-separated entries `<class>=<hints>`, for example `write=dangerous,billing=write`. The class is matched as the DADL or unit writes it, a class of its own included. The hints are one of these:
+
+| Hints | `readOnlyHint` | `destructiveHint` |
+|-------|----------------|-------------------|
+| `read` | `true` | |
+| `additive` | `false` | `false` |
+| `write` | `false` | |
+| `admin`, `dangerous` | `false` | `true` |
+| `none` | | |
+
+`additive` tells a client that a tool only adds and never deletes or overwrites; give it to a class only where that holds for every tool of the class. `none` states no hints, so a client applies the protocol's defaults, as for a tool without a class. An entry covers its class in every DADL and unit, also in one added later: a class a DADL defines itself, such as `billing`, may stand for listing in one DADL and for charging in another. At startup the log names the tools under `expose_tools` that an entry marks `read` or `additive`, and the startup summary of the security posture lists every class other than `read` that gets `read`, and every class that gets `additive`, since a client may then call their tools without asking its user, or confirm them more lightly.
+
+What stops the start: an entry that is malformed, names unknown hints or names a class twice; a class with a character other than printable ASCII, such as a space, a letter outside ASCII or an invisible character; a class that differs from `read`, `write`, `admin` or `dangerous` only in case, since DADLs write these classes in lower case and such an entry would leave the class's own hints in force. A class with such a character, a comma or `=` cannot be named at all. A class that no tool under `expose_tools` carries at startup, a misspelled one for example, is named in the warning `TOOLMESH_ACCESS_ANNOTATIONS names an access class that no tool under expose_tools carries`. The setting changes only the hints of tools with a class: those of the built-in tools and of tools of an MCP server stay as described here. It is read at startup.
 
 Read-only does not mean harmless. A tool marked read-only, by its `read` class or by a server whose hints you trust, that passes free-form input to a service outside your control, such as a web search or a URL fetcher, can carry data from the conversation out, and under `expose_tools` a client may run it without asking its user. Where the user should be asked before such a call, leave the tool out of `expose_tools`: it stays reachable through `execute_code`, which is not read-only.
 

@@ -261,6 +261,11 @@ for the full narrative and details.
 
 ### Added
 
+- `AUDIT_STORE` takes both stores at once, comma-separated: with
+  `log,sqlite` every audit entry is a log line for a log pipeline and a row
+  in `data/audit.db` that queries find. A store that fails to write an
+  entry does not keep it from the other. See
+  [Audit](docs/configuration.md#audit).
 - Signed approvals of kits are anchored with OpenTimestamps, so that they
   stay provable should the signature scheme behind them, BIP-322 on
   secp256k1, ever be broken. Right after an approval on the approval page,

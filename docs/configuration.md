@@ -454,8 +454,15 @@ A registration is refused with `400` when its `client_name` is longer than 256 b
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `AUDIT_STORE` | `log` | Audit store: `log` (structured slog output, write-only) or `sqlite` (append-only SQLite database, queryable) |
+| `AUDIT_STORE` | `log` | Audit store: `log` (structured slog output, write-only), `sqlite` (append-only SQLite database in `data/audit.db`, queryable), or both, comma-separated: `log,sqlite` |
 | `AUDIT_RETENTION_DAYS` | `90` | Retention period in days for the sqlite store — entries older than this are automatically deleted |
+
+With `log,sqlite` every entry goes to both: the log line keeps reaching a
+log pipeline such as Graylog, and the database answers queries, such as
+those of [anchoring signed approvals](#anchoring-signed-approvals). A store
+that fails to write an entry does not keep it from the other; ToolMesh logs
+the failure. Queries go to the first store in the list that answers them.
+An unknown name, an empty entry or a name given twice stops the start.
 
 Both stores keep an entry's metadata; the `log` store writes it as a
 `metadata` object in the `audit` line. It carries what the fixed fields
@@ -942,9 +949,10 @@ The default calendars are `https://alice.btc.calendar.opentimestamps.org`,
   other calendars' answers are kept either way.
 - **Approvals from before.** At every start ToolMesh takes the signed
   approvals from the audit trail that it does not keep yet, those within
-  `AUDIT_RETENTION_DAYS` with `AUDIT_STORE=sqlite`, checks their signature
-  and anchors them, up to 256 in one window. Their anchor proves when they
-  existed from the time they are anchored on, not from their approval.
+  `AUDIT_RETENTION_DAYS` when `AUDIT_STORE` has `sqlite`, checks their
+  signature and anchors them, up to 256 in one window. Their anchor proves
+  when they existed from the time they are anchored on, not from their
+  approval.
 - **What it does not do.** It keeps the evidence of approvals made before a
   break; approvals made after one need another signature scheme. The time
   of the approval in the record is ToolMesh's statement; the anchor proves

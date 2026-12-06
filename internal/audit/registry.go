@@ -16,6 +16,9 @@ package audit
 
 import (
 	"fmt"
+	"io"
+	"slices"
+	"strings"
 	"sync"
 )
 
@@ -38,15 +41,54 @@ func Register(name string, factory Factory) {
 	registry[name] = factory
 }
 
-// New creates an AuditStore instance by its registered name.
+// New creates an AuditStore instance by its registered name. A
+// comma-separated list of names, such as "log,sqlite", creates each and
+// returns a MultiStore that records in all of them.
 func New(name string, config map[string]string) (AuditStore, error) {
-	mu.RLock()
-	factory, exists := registry[name]
-	mu.RUnlock()
-	if !exists {
-		return nil, fmt.Errorf("audit: unknown store type %q (registered: %v)", name, Names())
+	names, err := ParseNames(name)
+	if err != nil {
+		return nil, err
 	}
-	return factory(config)
+	stores := make([]AuditStore, 0, len(names))
+	for _, n := range names {
+		mu.RLock()
+		factory, exists := registry[n]
+		mu.RUnlock()
+		if !exists {
+			return nil, fmt.Errorf("audit: unknown store type %q (registered: %v)", n, Names())
+		}
+		s, err := factory(config)
+		if err != nil {
+			for _, made := range stores {
+				if c, ok := made.(io.Closer); ok {
+					_ = c.Close()
+				}
+			}
+			return nil, err
+		}
+		stores = append(stores, s)
+	}
+	if len(stores) == 1 {
+		return stores[0], nil
+	}
+	return NewMultiStore(names, stores), nil
+}
+
+// ParseNames splits a comma-separated list of store names, trimming white
+// space. It refuses an empty list, an empty entry and a name given twice.
+func ParseNames(list string) ([]string, error) {
+	var names []string
+	for part := range strings.SplitSeq(list, ",") {
+		n := strings.TrimSpace(part)
+		if n == "" {
+			return nil, fmt.Errorf("audit: empty store name in %q", list)
+		}
+		if slices.Contains(names, n) {
+			return nil, fmt.Errorf("audit: store %q named twice in %q", n, list)
+		}
+		names = append(names, n)
+	}
+	return names, nil
 }
 
 // Names returns all registered store names.

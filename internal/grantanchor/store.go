@@ -120,8 +120,45 @@ func createSchema(db *sql.DB) error {
 		);
 		CREATE INDEX IF NOT EXISTS idx_entries_grant ON entries(grant_id);
 		CREATE INDEX IF NOT EXISTS idx_entries_window ON entries(window_id);
+		CREATE TABLE IF NOT EXISTS calendar_proofs (
+			window_id    INTEGER NOT NULL REFERENCES windows(id),
+			calendar     TEXT NOT NULL,
+			proof        BLOB,
+			submitted_at TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (window_id, calendar)
+		);
 	`)
 	return err
+}
+
+// CalendarProof is what one calendar has given for a window: its proof,
+// which starts at the window's root, and when the root was last submitted
+// to it. The proof of the window is all of them merged.
+type CalendarProof struct {
+	Calendar string
+	// Proof is nil while the calendar holds no promise for the window.
+	Proof       []byte
+	SubmittedAt time.Time
+}
+
+// CalendarProofs returns what the calendars have given for a window.
+func (s *Store) CalendarProofs(ctx context.Context, windowID int64) ([]CalendarProof, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT calendar, proof, submitted_at FROM calendar_proofs WHERE window_id = ? ORDER BY calendar`, windowID)
+	if err != nil {
+		return nil, fmt.Errorf("grantanchor: read calendar proofs of window %d: %w", windowID, err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []CalendarProof
+	for rows.Next() {
+		var c CalendarProof
+		var submitted string
+		if err := rows.Scan(&c.Calendar, &c.Proof, &submitted); err != nil {
+			return nil, fmt.Errorf("grantanchor: read calendar proofs of window %d: %w", windowID, err)
+		}
+		c.SubmittedAt = parseTime(submitted)
+		out = append(out, c)
+	}
+	return out, rows.Err()
 }
 
 // Close closes the store.
@@ -266,11 +303,26 @@ func (s *Store) windows(ctx context.Context, query string, args ...any) ([]Windo
 	return out, rows.Err()
 }
 
-// SaveProgress stores the proof of a window and when what happened.
-func (s *Store) SaveProgress(ctx context.Context, w Window) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE windows SET proof = ?, submitted_at = ?, checked_at = ?, bitcoin_at = ?, complete_at = ? WHERE id = ?`,
-		w.Proof, formatTime(w.SubmittedAt), formatTime(w.CheckedAt), formatTime(w.BitcoinAt), formatTime(w.CompleteAt), w.ID)
+// SaveProgress stores the proof of a window, when what happened, and what
+// the calendars have given for it, in one transaction.
+func (s *Store) SaveProgress(ctx context.Context, w Window, cals []CalendarProof) error {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		return fmt.Errorf("grantanchor: save window %d: %w", w.ID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `UPDATE windows SET proof = ?, submitted_at = ?, checked_at = ?, bitcoin_at = ?, complete_at = ? WHERE id = ?`,
+		w.Proof, formatTime(w.SubmittedAt), formatTime(w.CheckedAt), formatTime(w.BitcoinAt), formatTime(w.CompleteAt), w.ID); err != nil {
+		return fmt.Errorf("grantanchor: save window %d: %w", w.ID, err)
+	}
+	for _, c := range cals {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO calendar_proofs (window_id, calendar, proof, submitted_at) VALUES (?, ?, ?, ?)
+			ON CONFLICT (window_id, calendar) DO UPDATE SET proof = excluded.proof, submitted_at = excluded.submitted_at`,
+			w.ID, c.Calendar, c.Proof, formatTime(c.SubmittedAt)); err != nil {
+			return fmt.Errorf("grantanchor: save window %d: %w", w.ID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("grantanchor: save window %d: %w", w.ID, err)
 	}
 	return nil

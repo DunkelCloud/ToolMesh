@@ -98,7 +98,7 @@ func proofDataDir(t *testing.T) (string, []byte) {
 		t.Fatal(err)
 	}
 	w.SubmittedAt = time.Now()
-	if err := store.SaveProgress(ctx, w); err != nil {
+	if err := store.SaveProgress(ctx, w, nil); err != nil {
 		t.Fatal(err)
 	}
 	return dir, b.Msg

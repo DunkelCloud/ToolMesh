@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -40,8 +41,9 @@ const (
 	// askEvery is how often the calendars are asked about one window.
 	// Calendars put commitments into Bitcoin within hours.
 	askEvery = 30 * time.Minute
-	// resubmitAfter is how long a window may wait for Bitcoin before its
-	// root is submitted again, in case a calendar lost it.
+	// resubmitAfter is how long a calendar may hold a window's root without
+	// putting it into Bitcoin before the root is submitted to it again, in
+	// case it lost it. Its new promise replaces the old one.
 	resubmitAfter = 48 * time.Hour
 	// giveUpAfter is how long the calendars are asked about a window at
 	// most. A window not in Bitcoin by then is logged as an error; the
@@ -58,23 +60,26 @@ const (
 	maxWindowsPerRound = 64
 )
 
-// What ToolMesh takes from a calendar. A calendar promises once per
-// submission and answers for its own promises; anything beyond is refused.
+// What ToolMesh takes from a calendar. Each calendar's proof of a window
+// is kept apart and has a budget of its own, so that no calendar can crowd
+// out another; the proof of the window is all of them merged.
 const (
+	// maxSubmitAnswerSize bounds the answer to a submission. Real ones are
+	// about 200 bytes.
+	maxSubmitAnswerSize = 2 << 10
+	// calendarProofSize bounds the proof one calendar holds for a window:
+	// its answer to the last submission and the path into Bitcoin. With
+	// at most eight calendars the proof file of a record stays within
+	// what ots.ReadFile reads.
+	calendarProofSize = 6 << 10
 	// maxPendingPerAnswer is how many promises one answer may make.
 	maxPendingPerAnswer = 2
-	// maxAsksPerCalendar is how many of its promises a calendar is asked
-	// about per window and round, however many it has made.
-	maxAsksPerCalendar = 4
 	// maxAttestationsPerAnswer bounds the attestations of one answer.
 	maxAttestationsPerAnswer = 8
 	// maxProofDepth is how deep the proof of a window may nest. The format
 	// allows 256; the rest is room for the merkle path of a record in a
 	// window of up to 2^20 records.
 	maxProofDepth = 192
-	// maxProofSize bounds the stored proof of a window, so that the proof
-	// file of a record stays within what ots.ReadFile reads.
-	maxProofSize = 32 << 10
 )
 
 // Options configures an Anchorer.
@@ -108,9 +113,11 @@ func New(opts Options) *Anchorer {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	cals := make([]string, 0, len(opts.Calendars))
+	var cals []string
 	for _, c := range opts.Calendars {
-		cals = append(cals, strings.TrimRight(c, "/"))
+		if n := normalizeCalendar(c); !slices.Contains(cals, n) {
+			cals = append(cals, n)
+		}
 	}
 	return &Anchorer{
 		store:     opts.Store,
@@ -121,6 +128,24 @@ func New(opts Options) *Anchorer {
 		wake:      make(chan struct{}, 1),
 		now:       time.Now,
 	}
+}
+
+// normalizeCalendar writes a calendar URL as calendars name themselves:
+// scheme and host in lower case, no default port, no trailing slash.
+func normalizeCalendar(s string) string {
+	s = strings.TrimRight(strings.TrimSpace(s), "/")
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return s
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	host, port := strings.ToLower(u.Hostname()), u.Port()
+	if port == "" || u.Scheme == "https" && port == "443" || u.Scheme == "http" && port == "80" {
+		u.Host = host
+	} else {
+		u.Host = host + ":" + port
+	}
+	return strings.TrimRight(u.String(), "/")
 }
 
 // RecordApproval keeps a signed approval and wakes the loop to anchor it.
@@ -200,84 +225,147 @@ func (a *Anchorer) Round(ctx context.Context) {
 	}
 }
 
+// calendarState is one calendar's part of a window.
+type calendarState struct {
+	cal string
+	// configured is unset for a calendar no longer configured: its proof
+	// stays part of the window's, and it is not asked again.
+	configured bool
+	// t is the calendar's proof from the window's root; nil while it holds
+	// no promise.
+	t           *ots.Timestamp
+	submittedAt time.Time
+}
+
+func (s *calendarState) hasBitcoin() bool { return s.t != nil && s.t.HasBitcoin() }
+
+// states returns every configured calendar's part of a window, and the
+// parts of calendars no longer configured.
+func (a *Anchorer) states(ctx context.Context, w Window) ([]*calendarState, error) {
+	rows, err := a.store.CalendarProofs(ctx, w.ID)
+	if err != nil {
+		return nil, err
+	}
+	var out []*calendarState
+	byCal := map[string]*calendarState{}
+	for _, cal := range a.calendars {
+		s := &calendarState{cal: cal, configured: true}
+		byCal[cal] = s
+		out = append(out, s)
+	}
+	for _, r := range rows {
+		s, ok := byCal[r.Calendar]
+		if !ok {
+			s = &calendarState{cal: r.Calendar}
+			byCal[r.Calendar] = s
+			out = append(out, s)
+		}
+		s.submittedAt = r.SubmittedAt
+		if len(r.Proof) > 0 {
+			if s.t, err = ots.Parse(r.Proof, w.Root); err != nil {
+				return nil, fmt.Errorf("proof of calendar %s: %w", r.Calendar, err)
+			}
+		}
+	}
+	return out, nil
+}
+
 // submit sends the root of a window to every calendar and keeps what they
 // answer. A window no calendar took stays for the next round.
 func (a *Anchorer) submit(ctx context.Context, w Window, st *roundStats) {
-	t, err := a.loadProof(w)
+	states, err := a.states(ctx, w)
 	if err != nil {
 		a.logger.ErrorContext(ctx, "anchoring: stored proof unreadable", "window", w.ID, "error", err)
 		return
 	}
-	took := a.submitAll(ctx, t, w.Root, st)
+	now := a.now()
+	var targets []*calendarState
+	for _, s := range states {
+		if s.configured {
+			targets = append(targets, s)
+		}
+	}
+	took := a.submitTo(ctx, w.Root, targets, now, st)
 	if took == 0 {
 		st.untaken++
 		return
 	}
-	now := a.now()
-	if err := a.save(ctx, &w, t, func(w *Window) { w.SubmittedAt, w.CheckedAt = now, now }); err != nil {
+	if err := a.save(ctx, &w, states, func(w *Window) { w.SubmittedAt, w.CheckedAt = now, now }); err != nil {
 		a.logger.ErrorContext(ctx, "anchoring: cannot save the proof", "window", w.ID, "error", err)
 		return
 	}
 	a.logger.InfoContext(ctx, "approval submitted to OpenTimestamps calendars", "window", w.ID, "calendars", took, "root", fmt.Sprintf("%x", w.Root))
 }
 
-// submitAll submits root to every calendar at once and merges each answer
-// it accepts into t. It returns how many calendars took it.
-func (a *Anchorer) submitAll(ctx context.Context, t *ots.Timestamp, root []byte, st *roundStats) int {
+// submitTo submits root to the calendars at once. A calendar whose answer
+// is accepted holds that answer as its proof from now on, in place of any
+// promise it held before. It returns how many calendars took the root.
+func (a *Anchorer) submitTo(ctx context.Context, root []byte, targets []*calendarState, now time.Time, st *roundStats) int {
 	type answer struct {
-		cal string
+		s   *calendarState
 		ts  *ots.Timestamp
 		err error
 	}
-	answers := make(chan answer, len(a.calendars))
-	for _, cal := range a.calendars {
+	answers := make(chan answer, len(targets))
+	for _, s := range targets {
 		go func() {
-			ts, err := a.client.Submit(ctx, cal, root)
-			answers <- answer{cal, ts, err}
+			ts, err := a.client.Submit(ctx, s.cal, root)
+			answers <- answer{s, ts, err}
 		}()
 	}
 	took := 0
-	for range a.calendars {
+	for range targets {
 		ans := <-answers
+		ans.s.submittedAt = now
 		if ans.err == nil {
-			ans.err = a.accept(t, t, 0, ans.ts, ans.cal, true)
+			fresh := ots.New(root)
+			if ans.err = a.accept(fresh, fresh, 0, ans.ts, ans.s.cal, true); ans.err == nil {
+				ans.s.t = fresh
+				took++
+				continue
+			}
 		}
-		if ans.err != nil {
-			st.failed[ans.cal] = ans.err.Error()
-			continue
-		}
-		took++
+		st.failed[ans.s.cal] = ans.err.Error()
 	}
 	return took
 }
 
-// accept merges a calendar's answer into the node at of the window's proof
-// root, at the given depth below the root, if it holds only what a calendar
-// may say: its own promises, a few at most, no Bitcoin block in the answer
-// to a submission (no calendar can have put a fresh digest into Bitcoin),
-// and nothing that makes the proof nest too deep or grow too large.
-func (a *Anchorer) accept(root, at *ots.Timestamp, depth int, answer *ots.Timestamp, cal string, submission bool) error {
+// accept merges a calendar's answer into the node at of the calendar's
+// proof calRoot, at the given depth below it, if the answer holds only what
+// a calendar may say. The answer to a submission makes one or two promises
+// of that calendar and names no Bitcoin block: no calendar can have put a
+// fresh digest into Bitcoin. The answer to an upgrade names a Bitcoin block
+// and makes no new promise: a calendar answers 404 until it has the block.
+// Neither may make the proof nest too deep or the calendar's proof exceed
+// its budget.
+func (a *Anchorer) accept(calRoot, at *ots.Timestamp, depth int, answer *ots.Timestamp, cal string, submission bool) error {
 	atts := answer.AllAttestations()
 	if len(atts) > maxAttestationsPerAnswer {
 		return fmt.Errorf("the answer holds %d attestations, more than %d", len(atts), maxAttestationsPerAnswer)
 	}
-	pending := 0
+	pending, blocks := 0, 0
 	for _, att := range atts {
 		if uri, ok := att.PendingURI(); ok {
-			if strings.TrimRight(uri, "/") != cal {
-				return fmt.Errorf("the answer names another calendar, %q", uri)
+			if normalizeCalendar(uri) != cal {
+				return fmt.Errorf("the answer names %q; a calendar's configured URL must be the name it gives itself", uri)
 			}
 			pending++
 		}
-		if _, ok := att.BitcoinHeight(); ok && submission {
-			return errors.New("the answer to a submission names a Bitcoin block")
+		if _, ok := att.BitcoinHeight(); ok {
+			blocks++
 		}
 	}
-	if pending > maxPendingPerAnswer {
-		return fmt.Errorf("the answer makes %d promises, more than %d", pending, maxPendingPerAnswer)
-	}
-	if submission && pending == 0 {
+	switch {
+	case submission && blocks > 0:
+		return errors.New("the answer to a submission names a Bitcoin block")
+	case submission && pending == 0:
 		return errors.New("the answer to a submission makes no promise")
+	case submission && pending > maxPendingPerAnswer:
+		return fmt.Errorf("the answer makes %d promises, more than %d", pending, maxPendingPerAnswer)
+	case !submission && pending > 0:
+		return errors.New("the answer to an upgrade makes a new promise")
+	case !submission && blocks == 0:
+		return errors.New("the answer to an upgrade names no Bitcoin block")
 	}
 	if d := depth + answer.Depth(); d > maxProofDepth {
 		return fmt.Errorf("the answer makes the proof nest %d deep, more than %d", d, maxProofDepth)
@@ -286,47 +374,57 @@ func (a *Anchorer) accept(root, at *ots.Timestamp, depth int, answer *ots.Timest
 	if err != nil {
 		return err
 	}
+	if submission && len(ab) > maxSubmitAnswerSize {
+		return fmt.Errorf("the answer to a submission has %d bytes, more than %d", len(ab), maxSubmitAnswerSize)
+	}
 	size := 0
-	if len(root.Attestations) > 0 || len(root.Branches) > 0 {
-		cur, err := root.Bytes()
+	if len(calRoot.Attestations) > 0 || len(calRoot.Branches) > 0 {
+		cur, err := calRoot.Bytes()
 		if err != nil {
 			return err
 		}
 		size = len(cur)
 	}
-	if size+len(ab) > maxProofSize {
-		return fmt.Errorf("the answer makes the proof of the window larger than %d bytes", maxProofSize)
+	if size+len(ab) > calendarProofSize {
+		return fmt.Errorf("the answer makes the calendar's proof of the window larger than %d bytes", calendarProofSize)
 	}
 	return at.Merge(answer)
 }
 
-// advance asks the calendars whose promises have not reached Bitcoin for
-// the rest of their proofs, and decides when to stop asking.
+// advance asks each calendar whose promise has not reached Bitcoin for the
+// rest of its proof, submits the root again to a calendar that has not put
+// it into Bitcoin for two days, and decides when to stop asking.
 func (a *Anchorer) advance(ctx context.Context, w Window, st *roundStats) {
-	t, err := a.loadProof(w)
+	states, err := a.states(ctx, w)
 	if err != nil {
 		a.logger.ErrorContext(ctx, "anchoring: stored proof unreadable", "window", w.ID, "error", err)
 		return
 	}
-	hadBitcoin := t.HasBitcoin()
-	var asks []pendingNode
-	perCalendar := map[string]int{}
-	for _, p := range a.pending(t) {
-		if perCalendar[p.uri] < maxAsksPerCalendar {
-			perCalendar[p.uri]++
-			asks = append(asks, p)
+	hadBitcoin := slices.ContainsFunc(states, (*calendarState).hasBitcoin)
+	type ask struct {
+		s     *calendarState
+		node  *ots.Timestamp
+		depth int
+	}
+	var asks []ask
+	for _, s := range states {
+		if !s.configured || s.t == nil || s.t.HasBitcoin() {
+			continue
+		}
+		for _, p := range promises(s.t, s.cal) {
+			asks = append(asks, ask{s, p.node, p.depth})
 		}
 	}
 	type answer struct {
-		p   pendingNode
+		ask
 		ts  *ots.Timestamp
 		err error
 	}
 	answers := make(chan answer, len(asks))
-	for _, p := range asks {
+	for _, q := range asks {
 		go func() {
-			ts, err := a.client.Upgrade(ctx, p.uri, p.node.Msg)
-			answers <- answer{p, ts, err}
+			ts, err := a.client.Upgrade(ctx, q.s.cal, q.node.Msg)
+			answers <- answer{q, ts, err}
 		}()
 	}
 	for range asks {
@@ -334,29 +432,40 @@ func (a *Anchorer) advance(ctx context.Context, w Window, st *roundStats) {
 		switch {
 		case errors.Is(ans.err, ots.ErrNotYet):
 		case ans.err != nil:
-			st.failed[ans.p.uri] = ans.err.Error()
+			st.failed[ans.s.cal] = ans.err.Error()
 		default:
-			if err := a.accept(t, ans.p.node, ans.p.depth, ans.ts, ans.p.uri, false); err != nil {
-				st.failed[ans.p.uri] = err.Error()
+			if err := a.accept(ans.s.t, ans.node, ans.depth, ans.ts, ans.s.cal, false); err != nil {
+				st.failed[ans.s.cal] = err.Error()
 			}
 		}
 	}
+
 	now := a.now()
-	has := t.HasBitcoin()
-	waiting := len(a.pending(t))
 	age := now.Sub(w.OpenedAt)
-	resubmit := !has && age < giveUpAfter && now.Sub(w.SubmittedAt) >= resubmitAfter
-	if resubmit {
-		a.logger.WarnContext(ctx, "anchoring: window not in Bitcoin after two days; submitting its root again", "window", w.ID)
-		if a.submitAll(ctx, t, w.Root, st) == 0 {
-			resubmit = false
+	var again []*calendarState
+	if age < giveUpAfter {
+		for _, s := range states {
+			if s.configured && !s.hasBitcoin() && now.Sub(s.submittedAt) >= resubmitAfter {
+				again = append(again, s)
+			}
 		}
 	}
-	done := has && waiting == 0
+	resubmitted := 0
+	if len(again) > 0 {
+		names := make([]string, 0, len(again))
+		for _, s := range again {
+			names = append(names, s.cal)
+		}
+		a.logger.WarnContext(ctx, "anchoring: calendars have not put a window into Bitcoin in two days; submitting its root to them again", "window", w.ID, "calendars", names)
+		resubmitted = a.submitTo(ctx, w.Root, again, now, st)
+	}
+	has := slices.ContainsFunc(states, (*calendarState).hasBitcoin)
+	open := slices.ContainsFunc(states, func(s *calendarState) bool { return s.configured && s.t != nil && !s.t.HasBitcoin() })
+	done := has && !open
 	giveUp := !done && age >= giveUpAfter
-	err = a.save(ctx, &w, t, func(w *Window) {
+	err = a.save(ctx, &w, states, func(w *Window) {
 		w.CheckedAt = now
-		if resubmit {
+		if resubmitted > 0 {
 			w.SubmittedAt = now
 		}
 		if has && w.BitcoinAt.IsZero() {
@@ -372,37 +481,39 @@ func (a *Anchorer) advance(ctx context.Context, w Window, st *roundStats) {
 	}
 	if !hadBitcoin && has {
 		var heights []uint64
-		for _, b := range ots.Inspect(t).Bitcoin {
-			heights = append(heights, b.Height)
+		for _, s := range states {
+			if s.t != nil {
+				for _, b := range ots.Inspect(s.t).Bitcoin {
+					heights = append(heights, b.Height)
+				}
+			}
 		}
 		a.logger.InfoContext(ctx, "approval anchored in Bitcoin, as the calendars say", "window", w.ID, "blocks", heights)
 	}
 	switch {
 	case giveUp && !has:
-		a.logger.ErrorContext(ctx, "anchoring: window not in Bitcoin after 14 days; no longer asking the calendars, the approval stays kept",
-			"window", w.ID, "pending", ots.Inspect(t).Pending)
+		a.logger.ErrorContext(ctx, "anchoring: window not in Bitcoin after 14 days; no longer asking the calendars, the approval stays kept", "window", w.ID)
 	case giveUp:
-		a.logger.InfoContext(ctx, "anchoring: calendars that did not answer in 14 days are no longer asked; the window is in Bitcoin", "window", w.ID)
+		a.logger.InfoContext(ctx, "anchoring: calendars that did not answer in 14 days are no longer asked; the window is in Bitcoin, as the other calendars say", "window", w.ID)
 	}
 }
 
-// pendingNode is a promise of a configured calendar whose proof has not yet
-// reached Bitcoin, and how deep it is in the window's proof.
-type pendingNode struct {
-	uri   string
+// promise is an open promise of a calendar and how deep it is in the
+// calendar's proof.
+type promise struct {
 	node  *ots.Timestamp
 	depth int
 }
 
-func (a *Anchorer) pending(t *ots.Timestamp) []pendingNode {
-	var out []pendingNode
+// promises returns the promises of cal in t that have not reached Bitcoin.
+func promises(t *ots.Timestamp, cal string) []promise {
+	var out []promise
 	var walk func(n *ots.Timestamp, depth int)
 	walk = func(n *ots.Timestamp, depth int) {
 		for _, att := range n.Attestations {
-			uri, ok := att.PendingURI()
-			uri = strings.TrimRight(uri, "/")
-			if ok && slices.Contains(a.calendars, uri) && !n.HasBitcoin() {
-				out = append(out, pendingNode{uri: uri, node: n, depth: depth})
+			if uri, ok := att.PendingURI(); ok && normalizeCalendar(uri) == cal && !n.HasBitcoin() {
+				out = append(out, promise{node: n, depth: depth})
+				break
 			}
 		}
 		for _, br := range n.Branches {
@@ -432,22 +543,36 @@ func (a *Anchorer) report(ctx context.Context, st *roundStats) {
 	}
 }
 
-func (a *Anchorer) loadProof(w Window) (*ots.Timestamp, error) {
-	if len(w.Proof) == 0 {
-		return ots.New(w.Root), nil
+// save stores each calendar's proof, the window's proof (all of them
+// merged) and the times update sets. A proof that cannot be written leaves
+// the stored one in place; the times are stored either way, so that a
+// window is not asked about again at once.
+func (a *Anchorer) save(ctx context.Context, w *Window, states []*calendarState, update func(*Window)) error {
+	merged := ots.New(w.Root)
+	var rows []CalendarProof
+	for _, s := range states {
+		row := CalendarProof{Calendar: s.cal, SubmittedAt: s.submittedAt}
+		if s.t != nil {
+			b, err := s.t.Bytes()
+			if err != nil {
+				a.logger.ErrorContext(ctx, "anchoring: a calendar's proof cannot be written; keeping the stored one", "window", w.ID, "calendar", s.cal, "error", err)
+				continue
+			}
+			row.Proof = b
+			if err := merged.Merge(s.t); err != nil {
+				return err
+			}
+		}
+		rows = append(rows, row)
 	}
-	return ots.Parse(w.Proof, w.Root)
-}
-
-// save stores the proof and the times update sets. A proof that cannot be
-// written leaves the stored one in place; the times are stored either way,
-// so that a window is not asked about again at once.
-func (a *Anchorer) save(ctx context.Context, w *Window, t *ots.Timestamp, update func(*Window)) error {
-	if b, err := t.Bytes(); err != nil {
-		a.logger.ErrorContext(ctx, "anchoring: proof cannot be written; keeping the stored one", "window", w.ID, "error", err)
-	} else {
-		w.Proof = b
+	if len(merged.Attestations) > 0 || len(merged.Branches) > 0 {
+		b, err := merged.Bytes()
+		if err != nil {
+			a.logger.ErrorContext(ctx, "anchoring: the window's proof cannot be written; keeping the stored one", "window", w.ID, "error", err)
+		} else {
+			w.Proof = b
+		}
 	}
 	update(w)
-	return a.store.SaveProgress(ctx, *w)
+	return a.store.SaveProgress(ctx, *w, rows)
 }

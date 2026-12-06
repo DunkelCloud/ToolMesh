@@ -917,18 +917,23 @@ The default calendars are `https://alice.btc.calendar.opentimestamps.org`,
   promise and puts it into Bitcoin within hours. ToolMesh asks the calendars
   every 30 minutes for the rest of the proof, until each calendar that
   promised has delivered. A record no calendar took is submitted again
-  every 10 minutes, with one warning in the log per round. A root not in
-  Bitcoin after two days is submitted again. After 14 days ToolMesh stops
-  asking; if no calendar has delivered by then, it logs an error, and the
-  record stays kept.
+  every 10 minutes, with one warning in the log per round. A calendar that
+  has not put the root into Bitcoin two days after it was last submitted to
+  it gets the root again, and its new promise replaces the old one. After
+  14 days ToolMesh stops asking; if no calendar has delivered by then, it
+  logs an error, and the record stays kept.
 - **Calendars.** Give calendar URLs, not the aggregators the
   OpenTimestamps client uses (`a.pool.opentimestamps.org`): an answer may
-  name only the calendar that gives it. ToolMesh takes from an answer at
-  most 10,000 bytes, two promises of that calendar and eight attestations;
-  it takes no Bitcoin block in the answer to a submission, and nothing that
-  makes the proof of a window nest deeper than 192 operations or grow
-  beyond 32 KiB. Anything else is refused, with one warning per calendar
-  and round. The other calendars' answers are kept either way.
+  name only the calendar that gives it. Upper and lower case in the host
+  and the port 443 make no difference. ToolMesh keeps each calendar's proof
+  of a window apart, with a budget of 6 KiB, so that no calendar can crowd
+  out another. It reads at most 10,000 bytes of an answer and takes at most
+  eight attestations from it. The answer to a submission must be at most
+  2 KiB, make one or two promises of that calendar and name no Bitcoin
+  block. The answer to an upgrade must name a Bitcoin block and make no new
+  promise. No answer may make the proof nest deeper than 192 operations.
+  Anything else is refused, with one warning per calendar and round; the
+  other calendars' answers are kept either way.
 - **Approvals from before.** At every start ToolMesh takes the signed
   approvals from the audit trail that it does not keep yet, those within
   `AUDIT_RETENTION_DAYS` with `AUDIT_STORE=sqlite`, checks their signature

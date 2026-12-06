@@ -283,7 +283,7 @@ func TestHostile_NamesAnotherCalendar(t *testing.T) {
 	if p, _ := store.ProofFor(ctx, "n1"); p.OTS != nil {
 		t.Error("the answer was taken")
 	}
-	if !strings.Contains(logs.String(), "names another calendar") {
+	if !strings.Contains(logs.String(), "configured URL must be the name it gives itself") {
 		t.Error("the refusal is not logged")
 	}
 }
@@ -339,51 +339,88 @@ func TestHostile_Size(t *testing.T) {
 			t.Errorf("%d warnings for one round, want 2 (the calendar, the window)", n)
 		}
 	})
-	t.Run("stored proof bounded", func(t *testing.T) {
+	t.Run("answer to a submission too large", func(t *testing.T) {
 		evil := newHostileCalendar(t)
-		evil.submit = evil.promise
-		k := 0
-		evil.upgrade = func(commit []byte) []byte {
-			// Each answer adds about 9 KB and promises again.
-			k++
-			t := ots.New(commit)
-			n := t
-			for i := range 3 {
-				n, _ = n.Then(ots.Append(bytes.Repeat([]byte{byte(k), byte(i)}, 1500))) //nolint:gosec // G115: small test numbers
-				n, _ = n.Then(ots.SHA256())
-			}
+		evil.submit = func(root []byte) []byte {
+			// A valid answer with one promise, larger than any real one.
+			t := ots.New(root)
+			n, _ := t.Then(ots.Append(bytes.Repeat([]byte{7}, 3000)))
+			n, _ = n.Then(ots.SHA256())
 			n.Attest(ots.PendingAttestation(evil.URL()))
-			b, err := t.Bytes()
-			if err != nil || len(b) < 9000 || len(b) > 10000 {
-				panic(fmt.Sprintf("test answer of %d bytes: %v", len(b), err))
-			}
+			b, _ := t.Bytes()
 			return b
 		}
 		store, a, cl := hostileEnv(t, io.Discard, evil.URL())
 		_, _ = store.Add(ctx, rawRecord("s3"), cl.now())
 		a.Round(ctx)
-		rounds(ctx, a, cl, 48, askEvery)
-		w, err := store.Window(ctx, 1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		// Some answers were taken, then the limit held.
-		if len(w.Proof) > maxProofSize || len(w.Proof) < 2*9000 {
-			t.Errorf("stored proof of %d bytes", len(w.Proof))
-		}
-		p, err := store.ProofFor(ctx, "s3")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := ots.ReadFile(p.OTS); err != nil {
-			t.Errorf("export unreadable: %v", err)
+		if p, _ := store.ProofFor(ctx, "s3"); p.OTS != nil {
+			t.Error("an answer above the limit for submissions was taken")
 		}
 	})
 }
 
-// A calendar that promises again in every answer is asked about at most
-// maxAsksPerCalendar of its promises per window and round.
-func TestHostile_PromisesMultiply(t *testing.T) {
+// bigBlock returns an upgrade answer of about size bytes that reaches a
+// Bitcoin block.
+func bigBlock(commit []byte, size int) []byte {
+	t := ots.New(commit)
+	n := t
+	for i := 0; i*1500 < size; i++ {
+		n, _ = n.Then(ots.Append(bytes.Repeat([]byte{byte(i)}, 1500))) //nolint:gosec // G115: small test numbers
+		n, _ = n.Then(ots.SHA256())
+	}
+	n.Attest(ots.BitcoinAttestation(123456))
+	b, _ := t.Bytes()
+	return b
+}
+
+// Each calendar's proof of a window has a budget of its own: a calendar
+// that sends large answers cannot crowd out another calendar's proof.
+func TestHostile_BudgetPerCalendar(t *testing.T) {
+	ctx := context.Background()
+	honest := newCalendar(t)
+	evil := newHostileCalendar(t)
+	evil.submit = func(root []byte) []byte {
+		// Close to the limit for submissions, and valid.
+		t := ots.New(root)
+		n, _ := t.Then(ots.Append(bytes.Repeat([]byte{9}, 1900)))
+		n, _ = n.Then(ots.SHA256())
+		n.Attest(ots.PendingAttestation(evil.URL()))
+		b, _ := t.Bytes()
+		return b
+	}
+	evil.upgrade = func(commit []byte) []byte { return bigBlock(commit, 9000) }
+	var logs bytes.Buffer
+	store, a, cl := hostileEnv(t, &logs, honest.URL(), evil.URL())
+	_, _ = store.Add(ctx, rawRecord("b1"), cl.now())
+	a.Round(ctx)
+	honest.set(func(c *calendar) { c.confirmed = true })
+	rounds(ctx, a, cl, 6, askEvery)
+	p, err := store.ProofFor(ctx, "b1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Report.Bitcoin) != 1 || p.Report.Bitcoin[0].Height != 900001 {
+		t.Fatalf("the honest proof is not in the window's: %+v", p.Report.Bitcoin)
+	}
+	if _, err := ots.ReadFile(p.OTS); err != nil {
+		t.Errorf("export unreadable: %v", err)
+	}
+	if !strings.Contains(logs.String(), "larger than") {
+		t.Error("the refusal of the large answer is not logged")
+	}
+	// A calendar's answer that fits its own budget is taken.
+	evil.upgrade = func(commit []byte) []byte { return bigBlock(commit, 3000) }
+	rounds(ctx, a, cl, 1, askEvery)
+	p, _ = store.ProofFor(ctx, "b1")
+	if len(p.Report.Bitcoin) != 2 || p.Window.CompleteAt.IsZero() {
+		t.Errorf("after an answer within the budget: %+v, complete %v", p.Report.Bitcoin, p.Window.CompleteAt)
+	}
+}
+
+// An answer to an upgrade must reach a block and may not promise again: a
+// calendar cannot multiply its promises, and is asked only about the one
+// it made when the root was submitted.
+func TestHostile_UpgradeMayNotPromise(t *testing.T) {
 	ctx := context.Background()
 	evil := newHostileCalendar(t)
 	evil.submit = evil.promise
@@ -404,9 +441,105 @@ func TestHostile_PromisesMultiply(t *testing.T) {
 	for range 8 {
 		before := evil.upgrades()
 		rounds(ctx, a, cl, 1, askEvery)
-		if got := evil.upgrades() - before; got > maxAsksPerCalendar {
+		if got := evil.upgrades() - before; got > 1 {
 			t.Fatalf("%d questions in one round", got)
 		}
+	}
+	p, _ := store.ProofFor(ctx, "m1")
+	if len(p.Report.Pending) != 1 {
+		t.Errorf("promises in the proof: %v", p.Report.Pending)
+	}
+	// An answer to an upgrade that reaches no block is refused as well.
+	evil.upgrade = func(commit []byte) []byte {
+		t := ots.New(commit)
+		n, _ := t.Then(ots.SHA256())
+		n.Attest(ots.PendingAttestation(evil.URL()))
+		b, _ := t.Bytes()
+		return b
+	}
+	rounds(ctx, a, cl, 1, askEvery)
+	if p, _ := store.ProofFor(ctx, "m1"); len(p.Report.Pending) != 1 {
+		t.Errorf("promises in the proof: %v", p.Report.Pending)
+	}
+}
+
+// A calendar that lost the root gets it again after two days, and its new
+// promise replaces the old one, however often that happens.
+func TestAnchor_ResubmissionReplacesPromise(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t, 1)
+	// The calendar loses the first five submissions.
+	e.cals[0].set(func(c *calendar) { c.confirmed = true; c.lost = 5 })
+	if _, err := e.store.Add(ctx, rawRecord("r1"), e.clock.now()); err != nil {
+		t.Fatal(err)
+	}
+	e.a.Round(ctx)
+	for range 12 * 24 * 2 {
+		e.clock.advance(askEvery)
+		e.a.Round(ctx)
+		if p, _ := e.store.ProofFor(ctx, "r1"); !p.Window.CompleteAt.IsZero() {
+			break
+		}
+	}
+	p, _ := e.store.ProofFor(ctx, "r1")
+	if len(p.Report.Bitcoin) != 1 || p.Window.CompleteAt.IsZero() || p.Window.CompleteAt.Sub(t0) >= giveUpAfter {
+		t.Fatalf("bitcoin %v, complete %v", p.Report.Bitcoin, p.Window.CompleteAt)
+	}
+	if sub, _ := e.cals[0].counts(); sub != 6 {
+		t.Errorf("%d submissions, want 6", sub)
+	}
+	if len(p.Report.Pending) != 1 {
+		t.Errorf("old promises kept: %v", p.Report.Pending)
+	}
+}
+
+// One calendar's claim to have put the root into Bitcoin does not stop
+// the root from going again to a calendar that lost it.
+func TestHostile_ClaimDoesNotStopResubmission(t *testing.T) {
+	ctx := context.Background()
+	honest := newCalendar(t)
+	honest.set(func(c *calendar) { c.confirmed = true; c.lost = 1 })
+	evil := newHostileCalendar(t)
+	evil.submit = evil.promise
+	evil.upgrade = func(commit []byte) []byte { return chainTo(commit, 1, ots.BitcoinAttestation(123456)) }
+	store, a, cl := hostileEnv(t, io.Discard, honest.URL(), evil.URL())
+	_, _ = store.Add(ctx, rawRecord("c1"), cl.now())
+	a.Round(ctx)
+	rounds(ctx, a, cl, 2*48+2, askEvery)
+	p, _ := store.ProofFor(ctx, "c1")
+	heights := map[uint64]bool{}
+	for _, b := range p.Report.Bitcoin {
+		heights[b.Height] = true
+	}
+	if !heights[900001] || p.Window.CompleteAt.IsZero() {
+		t.Fatalf("the honest calendar's proof is missing: %+v, complete %v", p.Report.Bitcoin, p.Window.CompleteAt)
+	}
+}
+
+// aliceCalendar is one of the default calendars.
+const aliceCalendar = "https://alice.btc.calendar.opentimestamps.org"
+
+// A calendar configured with another spelling of its own name, in capitals
+// or with the default port, is still recognized in its answers.
+func TestNormalizeCalendar(t *testing.T) {
+	for in, want := range map[string]string{
+		aliceCalendar: aliceCalendar,
+		"HTTPS://Alice.BTC.calendar.opentimestamps.org/": aliceCalendar,
+		aliceCalendar + ":443/":                          aliceCalendar,
+		"https://ots.example.com:8443/cal/":              "https://ots.example.com:8443/cal",
+		"http://127.0.0.1:80":                            "http://127.0.0.1",
+	} {
+		if got := normalizeCalendar(in); got != want {
+			t.Errorf("normalizeCalendar(%q) = %q, want %q", in, got, want)
+		}
+	}
+	ctx := context.Background()
+	c := newCalendar(t)
+	store, a, cl := hostileEnv(t, io.Discard, "HTTP"+strings.TrimPrefix(c.URL(), "http")+"/")
+	_, _ = store.Add(ctx, rawRecord("n2"), cl.now())
+	a.Round(ctx)
+	if p, _ := store.ProofFor(ctx, "n2"); p.OTS == nil {
+		t.Error("the calendar's answer was refused under another spelling of its name")
 	}
 }
 

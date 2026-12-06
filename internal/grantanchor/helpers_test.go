@@ -118,14 +118,16 @@ type calendar struct {
 	confirmed bool
 	height    uint64
 	fail      bool
-	submits   int
-	upgrades  int
-	commits   map[string]bool
+	// lost is how many of the first submissions the calendar forgets.
+	lost     int
+	submits  int
+	upgrades int
+	commits  map[string]int
 }
 
 func newCalendar(t *testing.T) *calendar {
 	t.Helper()
-	c := &calendar{commits: map[string]bool{}, height: 900001}
+	c := &calendar{commits: map[string]int{}, height: 900001}
 	c.srv = httptest.NewServer(http.HandlerFunc(c.serve))
 	t.Cleanup(c.srv.Close)
 	return c
@@ -152,13 +154,13 @@ func (c *calendar) serve(w http.ResponseWriter, r *http.Request) {
 			uri = c.srv.URL
 		}
 		n.Attest(ots.PendingAttestation(uri))
-		c.commits[hex.EncodeToString(n.Msg)] = true
+		c.commits[hex.EncodeToString(n.Msg)] = c.submits
 		b, _ := t.Bytes()
 		_, _ = w.Write(b) //nolint:gosec // G705: a test calendar answering a proof
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/timestamp/"):
 		c.upgrades++
 		key := strings.TrimPrefix(r.URL.Path, "/timestamp/")
-		if !c.confirmed || !c.commits[key] {
+		if sub, ok := c.commits[key]; !c.confirmed || !ok || sub <= c.lost {
 			http.NotFound(w, r)
 			return
 		}

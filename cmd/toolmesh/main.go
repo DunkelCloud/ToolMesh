@@ -60,6 +60,12 @@ func main() {
 	// nothing else: no configuration, no logging, no listener.
 	scriptproc.RunWorkerIfAsked()
 
+	// "toolmesh proof" lists, exports and checks the evidence of signed
+	// approvals. It needs no configuration and starts no server.
+	if len(os.Args) > 1 && os.Args[1] == "proof" {
+		os.Exit(runProof(os.Args[2:], os.Stdout, os.Stderr))
+	}
+
 	// Load configuration
 	cfg, err := config.Load()
 	if err != nil {
@@ -566,6 +572,7 @@ func main() {
 			Logger:    logger,
 			PublicURL: publicURL,
 			Throttle:  approvalThrottle,
+			Recorder:  startGrantAnchoring(ctx, cfg, auditStore, logger),
 		})
 		exec.SetKitHolder(grantService)
 		mcpHandler.SetGrants(grantService)

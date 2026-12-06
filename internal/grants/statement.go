@@ -136,13 +136,25 @@ func (s *Service) ApproveSigned(ctx context.Context, id string, sa SignedApprova
 		return Grant{}, err
 	}
 	digest := sha256.Sum256([]byte(st.Text))
+	sig := strings.TrimSpace(sa.Signature)
 	md := map[string]string{
 		"address":          addr.String(),
-		"signature":        strings.TrimSpace(sa.Signature),
+		"signature":        sig,
 		"statement":        st.Text,
 		"statement_sha256": hex.EncodeToString(digest[:]),
 	}
-	return s.approveAudited(ctx, approver.Name, id, Approval{TTL: st.TTL, Grants: st.Entries.Grants, Tools: st.Entries.Tools}, ApprovedWithSignature, md)
+	g, err := s.approveAudited(ctx, approver.Name, id, Approval{TTL: st.TTL, Grants: st.Entries.Grants, Tools: st.Entries.Tools}, ApprovedWithSignature, md)
+	if err == nil && s.recorder != nil {
+		// The approval stands whether or not it is kept: the evidence must
+		// not decide about access. The audit entry holds the same, and the
+		// recorder can take it from there later. A caller that hangs up does
+		// not cancel the keeping.
+		rec := RecordedApproval{Statement: st.Text, Signature: sig, Address: addr.String(), ApprovedAt: g.ApprovedAt}
+		if rerr := s.recorder.RecordApproval(context.WithoutCancel(ctx), rec); rerr != nil {
+			s.logger.ErrorContext(ctx, "signed approval not kept as evidence; it is in the audit trail", "id", id, "error", rerr)
+		}
+	}
+	return g, err
 }
 
 // statementInput is what a statement is written from.

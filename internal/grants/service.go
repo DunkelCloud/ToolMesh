@@ -60,10 +60,14 @@ const (
 const (
 	// ToolRequestGrant is the meta-tool a caller asks for a kit with.
 	ToolRequestGrant = "request_grant"
-	auditApprove     = "grant_approve"
-	auditDeny        = "grant_deny"
-	auditRevoke      = "grant_revoke"
-	auditBackend     = "toolmesh"
+	// AuditApprove is the tool of the audit entry of an approval. A signed
+	// one carries the metadata approved_with "signature", address,
+	// signature and statement.
+	AuditApprove = "grant_approve"
+	auditApprove = AuditApprove
+	auditDeny    = "grant_deny"
+	auditRevoke  = "grant_revoke"
+	auditBackend = "toolmesh"
 	// keyKit names the kit in audit metadata and log lines.
 	keyKit = "kit"
 )
@@ -130,6 +134,24 @@ type Options struct {
 	// keeps the counters in process memory; give one made with
 	// ApprovalThrottleConfig and Redis to share them between instances.
 	Throttle *auth.LoginThrottle
+	// Recorder keeps every signed approval as evidence once it is granted;
+	// nil keeps none beyond the audit trail.
+	Recorder ApprovalRecorder
+}
+
+// RecordedApproval is a signed approval as evidence: the statement as the
+// approver signed it, the signature, the address it verifies with, and when
+// it was approved.
+type RecordedApproval struct {
+	Statement  string
+	Signature  string
+	Address    string
+	ApprovedAt time.Time
+}
+
+// ApprovalRecorder keeps signed approvals, such as for anchoring them.
+type ApprovalRecorder interface {
+	RecordApproval(ctx context.Context, a RecordedApproval) error
 }
 
 // Limits of refused signed approvals on the approval page, per request and
@@ -163,6 +185,7 @@ type Service struct {
 	logger    *slog.Logger
 	publicURL string
 	throttle  *auth.LoginThrottle
+	recorder  ApprovalRecorder
 	now       func() time.Time
 }
 
@@ -184,6 +207,7 @@ func New(opts Options) *Service {
 		logger:    logger,
 		publicURL: strings.TrimRight(opts.PublicURL, "/"),
 		throttle:  throttle,
+		recorder:  opts.Recorder,
 		now:       time.Now,
 	}
 }

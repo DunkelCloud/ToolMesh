@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -152,6 +153,12 @@ type Config struct {
 	// class: one of the AccessHints* values. nil keeps the defaults.
 	// TOOLMESH_ACCESS_ANNOTATIONS, comma-separated <class>=<hints>.
 	AccessAnnotations map[string]string
+
+	// GrantAnchorCalendars are the OpenTimestamps calendars signed approvals
+	// are anchored at, https URLs without a trailing slash; empty turns
+	// anchoring off. TOOLMESH_GRANT_ANCHOR_CALENDARS, comma-separated, or
+	// "none"; DefaultGrantAnchorCalendars when unset.
+	GrantAnchorCalendars []string
 
 	// Authorization. AuthzMode is "embedded" (default), "external" or
 	// "disabled" (TOOLMESH_AUTHZ_MODE; the deprecated OPENFGA_MODE maps onto
@@ -499,6 +506,9 @@ func Load() (*Config, error) {
 	if err := cfg.loadAccessAnnotations(); err != nil {
 		return nil, err
 	}
+	if err := cfg.loadGrantAnchor(); err != nil {
+		return nil, err
+	}
 
 	// Fail fast on a typo here: the value only ever surfaces as a Location
 	// header on the site root, where a silently-ignored setting would look
@@ -741,6 +751,62 @@ func (c *Config) loadDCRClientTTL() error {
 	}
 	c.DCRClientIdleTTL = idle
 	return nil
+}
+
+// DefaultGrantAnchorCalendars are the public OpenTimestamps calendars, run
+// by three independent operators. Approvals are submitted to each of them
+// directly, not through an aggregator, so that the promise a calendar
+// answers with names a calendar ToolMesh asks again.
+var DefaultGrantAnchorCalendars = []string{
+	"https://alice.btc.calendar.opentimestamps.org",
+	"https://bob.btc.calendar.opentimestamps.org",
+	"https://finney.calendar.eternitywall.com",
+	"https://btc.calendar.catallaxy.com",
+}
+
+// maxGrantAnchorCalendars bounds the requests one approval causes.
+const maxGrantAnchorCalendars = 8
+
+// loadGrantAnchor reads TOOLMESH_GRANT_ANCHOR_CALENDARS. A calendar must be
+// an https URL with no user, query or fragment, in the characters an
+// OpenTimestamps promise may name, so that it compares equal to the URI a
+// calendar answers with.
+func (c *Config) loadGrantAnchor() error {
+	raw := envStr("TOOLMESH_GRANT_ANCHOR_CALENDARS", "")
+	if strings.TrimSpace(raw) == "" {
+		c.GrantAnchorCalendars = slices.Clone(DefaultGrantAnchorCalendars)
+		return nil
+	}
+	if strings.EqualFold(strings.TrimSpace(raw), "none") {
+		return nil
+	}
+	for entry := range strings.SplitSeq(raw, ",") {
+		entry = strings.TrimRight(strings.TrimSpace(entry), "/")
+		if entry == "" {
+			continue
+		}
+		u, err := url.Parse(entry)
+		if err != nil || u.Scheme != schemeHTTPS || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+			u.Opaque != "" || strings.ContainsFunc(entry, func(r rune) bool { return !calendarURIChar(r) }) {
+			return fmt.Errorf("invalid TOOLMESH_GRANT_ANCHOR_CALENDARS entry %q (must be an https URL such as https://alice.btc.calendar.opentimestamps.org, without user, query or fragment; \"none\" turns anchoring off)", entry)
+		}
+		if !slices.Contains(c.GrantAnchorCalendars, entry) {
+			c.GrantAnchorCalendars = append(c.GrantAnchorCalendars, entry)
+		}
+	}
+	if len(c.GrantAnchorCalendars) == 0 {
+		return fmt.Errorf("TOOLMESH_GRANT_ANCHOR_CALENDARS names no calendar; set it to \"none\" to turn anchoring off")
+	}
+	if len(c.GrantAnchorCalendars) > maxGrantAnchorCalendars {
+		return fmt.Errorf("TOOLMESH_GRANT_ANCHOR_CALENDARS names %d calendars, at most %d are allowed", len(c.GrantAnchorCalendars), maxGrantAnchorCalendars)
+	}
+	return nil
+}
+
+// calendarURIChar reports whether r may appear in the URI of an
+// OpenTimestamps promise.
+func calendarURIChar(r rune) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("-._/:", r)
 }
 
 // loadCIMD reads the switch and the host allowlist of client ID metadata

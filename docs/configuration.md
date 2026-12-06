@@ -918,6 +918,8 @@ The default calendars are `https://alice.btc.calendar.opentimestamps.org`,
   every 30 minutes for the rest of the proof, until each calendar that
   promised has delivered. A record no calendar took is submitted again
   every 10 minutes, with one warning in the log per round. A calendar that
+  holds no promise, such as one that failed at the first submission, gets
+  the root at every ask, and the window waits a day for it. A calendar that
   has not put the root into Bitcoin two days after it was last submitted to
   it gets the root again, and its new promise replaces the old one. After
   14 days ToolMesh stops asking; if no calendar has delivered by then, it

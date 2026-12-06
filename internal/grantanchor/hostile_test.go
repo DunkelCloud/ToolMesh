@@ -153,8 +153,19 @@ func TestHostile_FakeBitcoin(t *testing.T) {
 		honest.set(func(c *calendar) { c.confirmed = true })
 		rounds(ctx, a, cl, 1, askEvery)
 		p, _ = store.ProofFor(ctx, "f1")
-		if len(p.Report.Bitcoin) != 1 || p.Report.Bitcoin[0].Height != 900001 || p.Window.CompleteAt.IsZero() {
-			t.Fatalf("after the honest calendar: %+v, complete %v", p.Report.Bitcoin, p.Window.CompleteAt)
+		if len(p.Report.Bitcoin) != 1 || p.Report.Bitcoin[0].Height != 900001 {
+			t.Fatalf("after the honest calendar: %+v", p.Report.Bitcoin)
+		}
+		// The calendar whose answer was refused holds no promise; the
+		// window waits a day for it, offering it the root at every ask,
+		// then completes on the honest proof.
+		if !p.Window.CompleteAt.IsZero() {
+			t.Fatal("complete while a calendar that holds no promise is still waited for")
+		}
+		rounds(ctx, a, cl, 2*24, askEvery)
+		p, _ = store.ProofFor(ctx, "f1")
+		if len(p.Report.Bitcoin) != 1 || p.Window.CompleteAt.IsZero() || p.Window.CompleteAt.Sub(t0) > waitForMissing+askEvery {
+			t.Fatalf("after a day: %+v, complete %v", p.Report.Bitcoin, p.Window.CompleteAt)
 		}
 	})
 	t.Run("in an upgrade, before a slow calendar", func(t *testing.T) {
@@ -513,6 +524,65 @@ func TestHostile_ClaimDoesNotStopResubmission(t *testing.T) {
 	}
 	if !heights[900001] || p.Window.CompleteAt.IsZero() {
 		t.Fatalf("the honest calendar's proof is missing: %+v, complete %v", p.Report.Bitcoin, p.Window.CompleteAt)
+	}
+}
+
+// A calendar that fails at the first submission gets the root at the next
+// ask, and the window does not complete on the other calendar's claim
+// before it has had the chance.
+func TestAnchor_MissedCalendarRetried(t *testing.T) {
+	ctx := context.Background()
+	honest := newCalendar(t)
+	honest.set(func(c *calendar) { c.fail = true; c.confirmed = true })
+	evil := newHostileCalendar(t)
+	evil.submit = evil.promise
+	evil.upgrade = func(commit []byte) []byte { return chainTo(commit, 1, ots.BitcoinAttestation(123456)) }
+	store, a, cl := hostileEnv(t, io.Discard, honest.URL(), evil.URL())
+	_, _ = store.Add(ctx, rawRecord("r31"), cl.now())
+	a.Round(ctx) // the honest calendar answers 503 this once
+	honest.set(func(c *calendar) { c.fail = false })
+	// At the first ask the other calendar claims its block, and the one
+	// that failed gets the root; at the second it delivers.
+	rounds(ctx, a, cl, 1, askEvery)
+	if sub, _ := honest.counts(); sub != 1 {
+		t.Fatalf("the calendar that failed got %d submissions after it was back, want 1", sub)
+	}
+	p, _ := store.ProofFor(ctx, "r31")
+	if !p.Window.CompleteAt.IsZero() {
+		t.Fatal("complete before the honest calendar delivered")
+	}
+	rounds(ctx, a, cl, 1, askEvery)
+	p, _ = store.ProofFor(ctx, "r31")
+	heights := map[uint64]bool{}
+	for _, b := range p.Report.Bitcoin {
+		heights[b.Height] = true
+	}
+	if !heights[900001] || p.Window.CompleteAt.IsZero() {
+		t.Fatalf("the honest calendar's proof: %+v, complete %v", p.Report.Bitcoin, p.Window.CompleteAt)
+	}
+}
+
+// A calendar's stored proof that cannot be read counts as no promise: the
+// calendar gets the root again, and the window goes on.
+func TestAnchor_UnreadableCalendarProof(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t, 1)
+	_, _ = e.store.Add(ctx, rawRecord("r32"), e.clock.now())
+	e.a.Round(ctx)
+	if _, err := e.store.db.ExecContext(ctx, `UPDATE calendar_proofs SET proof = x'ff'`); err != nil {
+		t.Fatal(err)
+	}
+	e.cals[0].set(func(c *calendar) { c.confirmed = true })
+	rounds(ctx, e.a, e.clock, 3, askEvery)
+	p, err := e.store.ProofFor(ctx, "r32")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Report.Bitcoin) != 1 || p.Window.CompleteAt.IsZero() {
+		t.Fatalf("after the damaged row: %+v, complete %v", p.Report.Bitcoin, p.Window.CompleteAt)
+	}
+	if sub, _ := e.cals[0].counts(); sub != 2 {
+		t.Errorf("%d submissions, want 2", sub)
 	}
 }
 

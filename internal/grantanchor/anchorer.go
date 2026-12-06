@@ -49,6 +49,10 @@ const (
 	// most. A window not in Bitcoin by then is logged as an error; the
 	// record stays kept.
 	giveUpAfter = 14 * 24 * time.Hour
+	// waitForMissing is how long a window waits for a calendar that holds
+	// no promise for it, such as one that failed at the first submission.
+	// Such a calendar gets the root at every ask while the window is open.
+	waitForMissing = 24 * time.Hour
 	// perWindow is how many records a window holds: one, so a window starts
 	// and ends with its approval and is anchored at once.
 	perWindow = 1
@@ -240,7 +244,8 @@ type calendarState struct {
 func (s *calendarState) hasBitcoin() bool { return s.t != nil && s.t.HasBitcoin() }
 
 // states returns every configured calendar's part of a window, and the
-// parts of calendars no longer configured.
+// parts of calendars no longer configured. A part that cannot be read
+// counts as no promise: the calendar gets the root again.
 func (a *Anchorer) states(ctx context.Context, w Window) ([]*calendarState, error) {
 	rows, err := a.store.CalendarProofs(ctx, w.ID)
 	if err != nil {
@@ -262,9 +267,13 @@ func (a *Anchorer) states(ctx context.Context, w Window) ([]*calendarState, erro
 		}
 		s.submittedAt = r.SubmittedAt
 		if len(r.Proof) > 0 {
-			if s.t, err = ots.Parse(r.Proof, w.Root); err != nil {
-				return nil, fmt.Errorf("proof of calendar %s: %w", r.Calendar, err)
+			t, err := ots.Parse(r.Proof, w.Root)
+			if err != nil {
+				a.logger.ErrorContext(ctx, "anchoring: a calendar's stored proof is unreadable; submitting the root to it again", "window", w.ID, "calendar", r.Calendar, "error", err)
+				s.submittedAt = time.Time{}
+				continue
 			}
+			s.t = t
 		}
 	}
 	return out, nil
@@ -316,11 +325,11 @@ func (a *Anchorer) submitTo(ctx context.Context, root []byte, targets []*calenda
 	took := 0
 	for range targets {
 		ans := <-answers
-		ans.s.submittedAt = now
 		if ans.err == nil {
 			fresh := ots.New(root)
 			if ans.err = a.accept(fresh, fresh, 0, ans.ts, ans.s.cal, true); ans.err == nil {
 				ans.s.t = fresh
+				ans.s.submittedAt = now
 				took++
 				continue
 			}
@@ -442,25 +451,39 @@ func (a *Anchorer) advance(ctx context.Context, w Window, st *roundStats) {
 
 	now := a.now()
 	age := now.Sub(w.OpenedAt)
-	var again []*calendarState
+	// The root goes again to a calendar that holds no promise for it, at
+	// every ask, and to one that has not put it into Bitcoin two days
+	// after it was last submitted to it.
+	var again, stale []*calendarState
 	if age < giveUpAfter {
 		for _, s := range states {
-			if s.configured && !s.hasBitcoin() && now.Sub(s.submittedAt) >= resubmitAfter {
+			switch {
+			case !s.configured || s.hasBitcoin():
+			case s.t == nil:
 				again = append(again, s)
+			case now.Sub(s.submittedAt) >= resubmitAfter:
+				again = append(again, s)
+				stale = append(stale, s)
 			}
 		}
 	}
 	resubmitted := 0
 	if len(again) > 0 {
-		names := make([]string, 0, len(again))
-		for _, s := range again {
-			names = append(names, s.cal)
+		if len(stale) > 0 {
+			names := make([]string, 0, len(stale))
+			for _, s := range stale {
+				names = append(names, s.cal)
+			}
+			a.logger.InfoContext(ctx, "anchoring: calendars have not put a window into Bitcoin two days after its root was submitted to them; submitting it again", "window", w.ID, "calendars", names)
 		}
-		a.logger.WarnContext(ctx, "anchoring: calendars have not put a window into Bitcoin in two days; submitting its root to them again", "window", w.ID, "calendars", names)
 		resubmitted = a.submitTo(ctx, w.Root, again, now, st)
 	}
 	has := slices.ContainsFunc(states, (*calendarState).hasBitcoin)
-	open := slices.ContainsFunc(states, func(s *calendarState) bool { return s.configured && s.t != nil && !s.t.HasBitcoin() })
+	// A window stays open while a calendar's promise has not reached
+	// Bitcoin, and for a day while a calendar holds no promise at all.
+	open := slices.ContainsFunc(states, func(s *calendarState) bool {
+		return s.configured && (s.t != nil && !s.t.HasBitcoin() || s.t == nil && age < waitForMissing)
+	})
 	done := has && !open
 	giveUp := !done && age >= giveUpAfter
 	err = a.save(ctx, &w, states, func(w *Window) {

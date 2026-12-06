@@ -49,9 +49,10 @@ const (
 	// most. A window not in Bitcoin by then is logged as an error; the
 	// record stays kept.
 	giveUpAfter = 14 * 24 * time.Hour
-	// waitForMissing is how long a window waits for a calendar that holds
-	// no promise for it, such as one that failed at the first submission.
-	// Such a calendar gets the root at every ask while the window is open.
+	// waitForMissing is how long a window waits, after calendars first took
+	// its root, for a calendar that holds no promise for it, such as one
+	// that failed at that submission. Such a calendar gets the root at
+	// every ask while the window is open.
 	waitForMissing = 24 * time.Hour
 	// perWindow is how many records a window holds: one, so a window starts
 	// and ends with its approval and is anchored at once.
@@ -239,6 +240,9 @@ type calendarState struct {
 	// no promise.
 	t           *ots.Timestamp
 	submittedAt time.Time
+	// unreadable is set when the stored proof could not be read. The row is
+	// left as it is until the calendar's next answer is accepted.
+	unreadable bool
 }
 
 func (s *calendarState) hasBitcoin() bool { return s.t != nil && s.t.HasBitcoin() }
@@ -271,6 +275,7 @@ func (a *Anchorer) states(ctx context.Context, w Window) ([]*calendarState, erro
 			if err != nil {
 				a.logger.ErrorContext(ctx, "anchoring: a calendar's stored proof is unreadable; submitting the root to it again", "window", w.ID, "calendar", r.Calendar, "error", err)
 				s.submittedAt = time.Time{}
+				s.unreadable = true
 				continue
 			}
 			s.t = t
@@ -467,30 +472,32 @@ func (a *Anchorer) advance(ctx context.Context, w Window, st *roundStats) {
 			}
 		}
 	}
-	resubmitted := 0
 	if len(again) > 0 {
-		if len(stale) > 0 {
-			names := make([]string, 0, len(stale))
-			for _, s := range stale {
+		a.submitTo(ctx, w.Root, again, now, st)
+		// Failures are in the round's warning; a resubmission that a
+		// calendar took is worth a line of its own.
+		var names []string
+		for _, s := range stale {
+			if s.submittedAt.Equal(now) {
 				names = append(names, s.cal)
 			}
-			a.logger.InfoContext(ctx, "anchoring: calendars have not put a window into Bitcoin two days after its root was submitted to them; submitting it again", "window", w.ID, "calendars", names)
 		}
-		resubmitted = a.submitTo(ctx, w.Root, again, now, st)
+		if len(names) > 0 {
+			a.logger.InfoContext(ctx, "anchoring: calendars had not put a window into Bitcoin two days after its root was submitted to them; they took it again", "window", w.ID, "calendars", names)
+		}
 	}
 	has := slices.ContainsFunc(states, (*calendarState).hasBitcoin)
 	// A window stays open while a calendar's promise has not reached
-	// Bitcoin, and for a day while a calendar holds no promise at all.
+	// Bitcoin, and for a day after calendars first took the root while a
+	// calendar holds no promise at all.
+	waited := now.Sub(w.SubmittedAt)
 	open := slices.ContainsFunc(states, func(s *calendarState) bool {
-		return s.configured && (s.t != nil && !s.t.HasBitcoin() || s.t == nil && age < waitForMissing)
+		return s.configured && (s.t != nil && !s.t.HasBitcoin() || s.t == nil && waited < waitForMissing)
 	})
 	done := has && !open
 	giveUp := !done && age >= giveUpAfter
 	err = a.save(ctx, &w, states, func(w *Window) {
 		w.CheckedAt = now
-		if resubmitted > 0 {
-			w.SubmittedAt = now
-		}
 		if has && w.BitcoinAt.IsZero() {
 			w.BitcoinAt = now
 		}
@@ -568,12 +575,20 @@ func (a *Anchorer) report(ctx context.Context, st *roundStats) {
 
 // save stores each calendar's proof, the window's proof (all of them
 // merged) and the times update sets. A proof that cannot be written leaves
-// the stored one in place; the times are stored either way, so that a
-// window is not asked about again at once.
+// the stored one in place, and so does a calendar's stored proof that could
+// not be read and has not been replaced by a new answer; while there is
+// such a one, the window's stored proof is the base of the new one, since
+// it still holds that calendar's part. The times are stored either way, so
+// that a window is not asked about again at once.
 func (a *Anchorer) save(ctx context.Context, w *Window, states []*calendarState, update func(*Window)) error {
 	merged := ots.New(w.Root)
+	unreadable := false
 	var rows []CalendarProof
 	for _, s := range states {
+		if s.unreadable && s.t == nil {
+			unreadable = true
+			continue
+		}
 		row := CalendarProof{Calendar: s.cal, SubmittedAt: s.submittedAt}
 		if s.t != nil {
 			b, err := s.t.Bytes()
@@ -587,6 +602,11 @@ func (a *Anchorer) save(ctx context.Context, w *Window, states []*calendarState,
 			}
 		}
 		rows = append(rows, row)
+	}
+	if unreadable && len(w.Proof) > 0 {
+		if base, err := ots.Parse(w.Proof, w.Root); err == nil && base.Merge(merged) == nil {
+			merged = base
+		}
 	}
 	if len(merged.Attestations) > 0 || len(merged.Branches) > 0 {
 		b, err := merged.Bytes()

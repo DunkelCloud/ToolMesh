@@ -586,6 +586,82 @@ func TestAnchor_UnreadableCalendarProof(t *testing.T) {
 	}
 }
 
+// A damaged calendar row whose calendar is down at the next ask stays as it
+// is, and the window's proof keeps that calendar's part.
+func TestAnchor_DamagedRowKeepsPart(t *testing.T) {
+	ctx := context.Background()
+	c1, c2 := newCalendar(t), newCalendar(t)
+	store, a, cl := hostileEnv(t, io.Discard, c1.URL(), c2.URL())
+	_, _ = store.Add(ctx, rawRecord("r41"), cl.now())
+	a.Round(ctx)
+	c1.set(func(c *calendar) { c.confirmed = true })
+	rounds(ctx, a, cl, 1, askEvery)
+	if p, _ := store.ProofFor(ctx, "r41"); len(p.Report.Bitcoin) != 1 {
+		t.Fatalf("before: %+v", p.Report.Bitcoin)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE calendar_proofs SET proof = x'ff' WHERE calendar = ?`, normalizeCalendar(c1.URL())); err != nil {
+		t.Fatal(err)
+	}
+	c1.set(func(c *calendar) { c.fail = true })
+	rounds(ctx, a, cl, 2, askEvery)
+	p, _ := store.ProofFor(ctx, "r41")
+	if len(p.Report.Bitcoin) != 1 {
+		t.Errorf("the calendar's part left the window's proof: %+v", p.Report.Bitcoin)
+	}
+	var stored []byte
+	_ = store.db.QueryRowContext(ctx, `SELECT proof FROM calendar_proofs WHERE calendar = ?`, normalizeCalendar(c1.URL())).Scan(&stored)
+	if !bytes.Equal(stored, []byte{0xff}) {
+		t.Errorf("the damaged row was overwritten with %x", stored)
+	}
+	// Once the calendar is back, its new answer replaces the row, and the
+	// second calendar's proof still reaches the window's.
+	c1.set(func(c *calendar) { c.fail = false })
+	c2.set(func(c *calendar) { c.confirmed = true })
+	rounds(ctx, a, cl, 2, askEvery)
+	p, _ = store.ProofFor(ctx, "r41")
+	if len(p.Report.Bitcoin) < 2 || p.Window.CompleteAt.IsZero() {
+		t.Errorf("after the calendar was back: %+v, complete %v", p.Report.Bitcoin, p.Window.CompleteAt)
+	}
+}
+
+// The day of waiting for a calendar that holds no promise counts from when
+// calendars first took the root, not from the approval: after an outage on
+// ToolMesh's side, a calendar that fails at that submission still gets its
+// day.
+func TestAnchor_WaitCountsFromFirstSubmission(t *testing.T) {
+	ctx := context.Background()
+	honest := newCalendar(t)
+	evil := newHostileCalendar(t)
+	evil.submit = evil.promise
+	evil.upgrade = func(commit []byte) []byte { return chainTo(commit, 1, ots.BitcoinAttestation(123456)) }
+	honest.set(func(c *calendar) { c.fail = true })
+	down := true
+	evilSubmit := evil.submit
+	evil.submit = func(root []byte) []byte {
+		if down {
+			return []byte("no")
+		}
+		return evilSubmit(root)
+	}
+	store, a, cl := hostileEnv(t, io.Discard, honest.URL(), evil.URL())
+	_, _ = store.Add(ctx, rawRecord("w1"), cl.now())
+	// Two days in which no calendar takes the root.
+	a.Round(ctx)
+	rounds(ctx, a, cl, 2*24*6, 10*time.Minute)
+	down = false
+	rounds(ctx, a, cl, 1, 10*time.Minute)
+	p, _ := store.ProofFor(ctx, "w1")
+	if p.OTS == nil {
+		t.Fatal("not taken once the calendar was back")
+	}
+	// The hostile calendar claims a block at once; the window still waits
+	// for the honest one.
+	rounds(ctx, a, cl, 4, askEvery)
+	if p, _ := store.ProofFor(ctx, "w1"); !p.Window.CompleteAt.IsZero() {
+		t.Fatal("complete on the claim without waiting for the calendar that failed")
+	}
+}
+
 // aliceCalendar is one of the default calendars.
 const aliceCalendar = "https://alice.btc.calendar.opentimestamps.org"
 

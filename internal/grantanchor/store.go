@@ -53,7 +53,7 @@ type Window struct {
 	// Proof is the serialized proof that starts at Root; nil until a
 	// calendar has taken the root.
 	Proof []byte
-	// SubmittedAt is when calendars last took the root, CheckedAt when they
+	// SubmittedAt is when calendars first took the root, CheckedAt when they
 	// were last asked for the rest of the proof, BitcoinAt when the proof
 	// first reached Bitcoin, CompleteAt when ToolMesh stopped asking.
 	SubmittedAt, CheckedAt, BitcoinAt, CompleteAt time.Time

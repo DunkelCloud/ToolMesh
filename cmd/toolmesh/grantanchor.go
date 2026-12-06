@@ -36,11 +36,14 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/ots"
 )
 
-// anchorTimeout bounds one request to a calendar or an Esplora server,
+// calendarTimeout bounds one request to a calendar: they answer within a
+// second or two, and a calendar that hangs must not hold up the anchoring
+// of every window. anchorTimeout bounds one request to an Esplora server,
 // verifyDeadline all the requests of one "toolmesh proof verify".
 const (
-	anchorTimeout  = 30 * time.Second
-	verifyDeadline = 2 * time.Minute
+	calendarTimeout = 10 * time.Second
+	anchorTimeout   = 30 * time.Second
+	verifyDeadline  = 2 * time.Minute
 )
 
 // anchorUserAgent names ToolMesh to calendars and Esplora servers, without
@@ -65,7 +68,7 @@ func startGrantAnchoring(ctx context.Context, cfg *config.Config, auditStore aud
 	a := grantanchor.New(grantanchor.Options{
 		Store:     store,
 		Calendars: cfg.GrantAnchorCalendars,
-		Client:    ots.NewClient(anchorTimeout, anchorUserAgent),
+		Client:    ots.NewClient(calendarTimeout, anchorUserAgent),
 		Logger:    logger,
 		Audit:     auditStore,
 	})

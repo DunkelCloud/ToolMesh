@@ -248,12 +248,17 @@ type calendarState struct {
 func (s *calendarState) hasBitcoin() bool { return s.t != nil && s.t.HasBitcoin() }
 
 // states returns every configured calendar's part of a window, and the
-// parts of calendars no longer configured. A part that cannot be read
-// counts as no promise: the calendar gets the root again.
+// parts of calendars no longer configured. A part that cannot be read is
+// taken from the window's proof, which holds all parts; if it is not there
+// either, it counts as no promise and the calendar gets the root again.
 func (a *Anchorer) states(ctx context.Context, w Window) ([]*calendarState, error) {
 	rows, err := a.store.CalendarProofs(ctx, w.ID)
 	if err != nil {
 		return nil, err
+	}
+	var windowProof *ots.Timestamp
+	if len(w.Proof) > 0 {
+		windowProof, _ = ots.Parse(w.Proof, w.Root)
 	}
 	var out []*calendarState
 	byCal := map[string]*calendarState{}
@@ -273,7 +278,16 @@ func (a *Anchorer) states(ctx context.Context, w Window) ([]*calendarState, erro
 		if len(r.Proof) > 0 {
 			t, err := ots.Parse(r.Proof, w.Root)
 			if err != nil {
-				a.logger.ErrorContext(ctx, "anchoring: a calendar's stored proof is unreadable; submitting the root to it again", "window", w.ID, "calendar", r.Calendar, "error", err)
+				if part := partOf(windowProof, r.Calendar); part != nil {
+					a.logger.ErrorContext(ctx, "anchoring: a calendar's stored proof is unreadable; taken from the window's proof", "window", w.ID, "calendar", r.Calendar, "error", err)
+					s.t = part
+					continue
+				}
+				msg := "anchoring: a calendar's stored proof is unreadable; submitting the root to it again"
+				if !s.configured {
+					msg = "anchoring: a calendar's stored proof is unreadable; the calendar is no longer configured"
+				}
+				a.logger.ErrorContext(ctx, msg, "window", w.ID, "calendar", r.Calendar, "error", err)
 				s.submittedAt = time.Time{}
 				s.unreadable = true
 				continue
@@ -455,7 +469,9 @@ func (a *Anchorer) advance(ctx context.Context, w Window, st *roundStats) {
 	}
 
 	now := a.now()
-	age := now.Sub(w.OpenedAt)
+	// The 14 days count from when calendars first took the root, so that
+	// approvals made during a long outage are still followed up.
+	age := now.Sub(w.SubmittedAt)
 	// The root goes again to a calendar that holds no promise for it, at
 	// every ask, and to one that has not put it into Bitcoin two days
 	// after it was last submitted to it.
@@ -573,20 +589,41 @@ func (a *Anchorer) report(ctx context.Context, st *roundStats) {
 	}
 }
 
+// partOf returns the part of a window's proof that belongs to cal: the
+// paths from the root to the calendar's promises, with everything below
+// them. It returns nil when there is none.
+func partOf(t *ots.Timestamp, cal string) *ots.Timestamp {
+	if t == nil {
+		return nil
+	}
+	for _, att := range t.Attestations {
+		if uri, ok := att.PendingURI(); ok && normalizeCalendar(uri) == cal {
+			return t
+		}
+	}
+	var out *ots.Timestamp
+	for _, br := range t.Branches {
+		if sub := partOf(br.Next, cal); sub != nil {
+			if out == nil {
+				out = &ots.Timestamp{Msg: t.Msg}
+			}
+			out.Branches = append(out.Branches, ots.Branch{Op: br.Op, Next: sub})
+		}
+	}
+	return out
+}
+
 // save stores each calendar's proof, the window's proof (all of them
 // merged) and the times update sets. A proof that cannot be written leaves
 // the stored one in place, and so does a calendar's stored proof that could
-// not be read and has not been replaced by a new answer; while there is
-// such a one, the window's stored proof is the base of the new one, since
-// it still holds that calendar's part. The times are stored either way, so
-// that a window is not asked about again at once.
+// not be read, was not in the window's proof either, and has not been
+// replaced by a new answer. The times are stored either way, so that a
+// window is not asked about again at once.
 func (a *Anchorer) save(ctx context.Context, w *Window, states []*calendarState, update func(*Window)) error {
 	merged := ots.New(w.Root)
-	unreadable := false
 	var rows []CalendarProof
 	for _, s := range states {
 		if s.unreadable && s.t == nil {
-			unreadable = true
 			continue
 		}
 		row := CalendarProof{Calendar: s.cal, SubmittedAt: s.submittedAt}
@@ -602,11 +639,6 @@ func (a *Anchorer) save(ctx context.Context, w *Window, states []*calendarState,
 			}
 		}
 		rows = append(rows, row)
-	}
-	if unreadable && len(w.Proof) > 0 {
-		if base, err := ots.Parse(w.Proof, w.Root); err == nil && base.Merge(merged) == nil {
-			merged = base
-		}
 	}
 	if len(merged.Attestations) > 0 || len(merged.Branches) > 0 {
 		b, err := merged.Bytes()

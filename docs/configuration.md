@@ -922,9 +922,11 @@ The default calendars are `https://alice.btc.calendar.opentimestamps.org`,
   the root at every ask, and the window waits for it until a day after the
   calendars first took the root. A calendar that
   has not put the root into Bitcoin two days after it was last submitted to
-  it gets the root again, and its new promise replaces the old one. After
-  14 days ToolMesh stops asking; if no calendar has delivered by then, it
-  logs an error, and the record stays kept.
+  it gets the root again, and its new promise replaces the old one. 14 days
+  after the calendars first took the root ToolMesh stops asking; if no
+  calendar has delivered by then, it logs an error, and the record stays
+  kept. Each calendar's proof is also part of the window's proof, from
+  which ToolMesh restores it should it become unreadable.
 - **Calendars.** Give calendar URLs, not the aggregators the
   OpenTimestamps client uses (`a.pool.opentimestamps.org`): an answer may
   name only the calendar that gives it. Upper and lower case in the host

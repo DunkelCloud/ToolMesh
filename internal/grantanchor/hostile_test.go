@@ -569,7 +569,12 @@ func TestAnchor_UnreadableCalendarProof(t *testing.T) {
 	e := newEnv(t, 1)
 	_, _ = e.store.Add(ctx, rawRecord("r32"), e.clock.now())
 	e.a.Round(ctx)
+	// The calendar's row and the window's proof are both damaged, so the
+	// part cannot be taken from the window's proof.
 	if _, err := e.store.db.ExecContext(ctx, `UPDATE calendar_proofs SET proof = x'ff'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.store.db.ExecContext(ctx, `UPDATE windows SET proof = x'ff'`); err != nil {
 		t.Fatal(err)
 	}
 	e.cals[0].set(func(c *calendar) { c.confirmed = true })
@@ -586,8 +591,9 @@ func TestAnchor_UnreadableCalendarProof(t *testing.T) {
 	}
 }
 
-// A damaged calendar row whose calendar is down at the next ask stays as it
-// is, and the window's proof keeps that calendar's part.
+// A damaged calendar row is taken from the window's proof, which holds all
+// parts: the block it held stays, whether the calendar is up or down, and
+// the root does not go to the calendar again.
 func TestAnchor_DamagedRowKeepsPart(t *testing.T) {
 	ctx := context.Background()
 	c1, c2 := newCalendar(t), newCalendar(t)
@@ -602,7 +608,6 @@ func TestAnchor_DamagedRowKeepsPart(t *testing.T) {
 	if _, err := store.db.ExecContext(ctx, `UPDATE calendar_proofs SET proof = x'ff' WHERE calendar = ?`, normalizeCalendar(c1.URL())); err != nil {
 		t.Fatal(err)
 	}
-	c1.set(func(c *calendar) { c.fail = true })
 	rounds(ctx, a, cl, 2, askEvery)
 	p, _ := store.ProofFor(ctx, "r41")
 	if len(p.Report.Bitcoin) != 1 {
@@ -610,12 +615,13 @@ func TestAnchor_DamagedRowKeepsPart(t *testing.T) {
 	}
 	var stored []byte
 	_ = store.db.QueryRowContext(ctx, `SELECT proof FROM calendar_proofs WHERE calendar = ?`, normalizeCalendar(c1.URL())).Scan(&stored)
-	if !bytes.Equal(stored, []byte{0xff}) {
-		t.Errorf("the damaged row was overwritten with %x", stored)
+	if part, err := ots.Parse(stored, p.Window.Root); err != nil || !part.HasBitcoin() {
+		t.Errorf("the row was not restored with its block: %v", err)
 	}
-	// Once the calendar is back, its new answer replaces the row, and the
-	// second calendar's proof still reaches the window's.
-	c1.set(func(c *calendar) { c.fail = false })
+	if sub, _ := c1.counts(); sub != 1 {
+		t.Errorf("the calendar got the root %d times, want once", sub)
+	}
+	// The second calendar's proof still reaches the window's.
 	c2.set(func(c *calendar) { c.confirmed = true })
 	rounds(ctx, a, cl, 2, askEvery)
 	p, _ = store.ProofFor(ctx, "r41")
@@ -659,6 +665,27 @@ func TestAnchor_WaitCountsFromFirstSubmission(t *testing.T) {
 	rounds(ctx, a, cl, 4, askEvery)
 	if p, _ := store.ProofFor(ctx, "w1"); !p.Window.CompleteAt.IsZero() {
 		t.Fatal("complete on the claim without waiting for the calendar that failed")
+	}
+}
+
+// A window that calendars first take after a long outage is followed up
+// for 14 days from then, not given up at its first ask.
+func TestAnchor_LateTakenWindow(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t, 1)
+	e.cals[0].set(func(c *calendar) { c.fail = true })
+	_, _ = e.store.Add(ctx, rawRecord("l1"), e.clock.now())
+	e.a.Round(ctx)
+	rounds(ctx, e.a, e.clock, 15*24, time.Hour)
+	e.cals[0].set(func(c *calendar) { c.fail = false })
+	rounds(ctx, e.a, e.clock, 1, 10*time.Minute)
+	// The calendar takes hours, as real ones do: not yet at the first ask.
+	rounds(ctx, e.a, e.clock, 1, askEvery)
+	e.cals[0].set(func(c *calendar) { c.confirmed = true })
+	rounds(ctx, e.a, e.clock, 1, askEvery)
+	p, _ := e.store.ProofFor(ctx, "l1")
+	if len(p.Report.Bitcoin) != 1 {
+		t.Fatalf("not followed up: %+v, complete %v", p.Report.Bitcoin, p.Window.CompleteAt)
 	}
 }
 

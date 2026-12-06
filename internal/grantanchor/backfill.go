@@ -65,8 +65,8 @@ func (a *Anchorer) Backfill(ctx context.Context) int {
 			if md[mdApprovedWith] != grants.ApprovedWithSignature {
 				continue
 			}
-			rec := Record{ApprovedAt: e.Timestamp, From: FromAuditTrail, Address: md[mdAddress], Signature: md[mdSignature], Statement: md[mdStatement]}
-			if err := rec.Verify(); err != nil {
+			rec, err := NewRecord(e.Timestamp, FromAuditTrail, md[mdAddress], md[mdSignature], md[mdStatement])
+			if err != nil {
 				refused++
 				a.logger.WarnContext(ctx, "anchoring: a signed approval in the audit trail does not verify; not anchored", "trace_id", e.TraceID, "error", err)
 				continue

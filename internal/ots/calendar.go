@@ -26,9 +26,9 @@ import (
 	"time"
 )
 
-// maxResponseSize is the largest calendar answer read. Answers are a few
-// kilobytes; the reference client reads at most 10,000 bytes.
-const maxResponseSize = 64 << 10
+// maxResponseSize is the largest calendar answer read, as in the reference
+// client. Answers are a few hundred bytes to a few kilobytes.
+const maxResponseSize = 10000
 
 // acceptHeader is the media type calendars answer with.
 const acceptHeader = "application/vnd.opentimestamps.v1"

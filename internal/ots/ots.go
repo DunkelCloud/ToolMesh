@@ -310,6 +310,23 @@ func (t *Timestamp) Find(msg []byte) *Timestamp {
 	return nil
 }
 
+// Depth returns the number of operations on the longest path from the node.
+func (t *Timestamp) Depth() int {
+	d := 0
+	for _, br := range t.Branches {
+		d = max(d, 1+br.Next.Depth())
+	}
+	return d
+}
+
+// AllAttestations returns every attestation below the node, the node's own
+// included.
+func (t *Timestamp) AllAttestations() []Attestation {
+	var out []Attestation
+	t.Walk(func(n *Timestamp) { out = append(out, n.Attestations...) })
+	return out
+}
+
 // HasBitcoin reports whether any path from the node ends in a Bitcoin
 // attestation.
 func (t *Timestamp) HasBitcoin() bool {

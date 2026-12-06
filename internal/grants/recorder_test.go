@@ -24,19 +24,26 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/bip322"
 )
 
-// fakeRecorder keeps what it is given and fails when told to.
+// fakeRecorder keeps what it is given, and the state of the context at the
+// call, and fails when told to.
 type fakeRecorder struct {
-	mu   sync.Mutex
-	got  []RecordedApproval
-	ctxs []context.Context
-	err  error
+	mu        sync.Mutex
+	got       []RecordedApproval
+	ctxErrs   []error
+	deadlines []time.Duration
+	err       error
 }
 
 func (r *fakeRecorder) RecordApproval(ctx context.Context, a RecordedApproval) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.got = append(r.got, a)
-	r.ctxs = append(r.ctxs, ctx)
+	r.ctxErrs = append(r.ctxErrs, ctx.Err())
+	var left time.Duration
+	if d, ok := ctx.Deadline(); ok {
+		left = time.Until(d)
+	}
+	r.deadlines = append(r.deadlines, left)
 	return r.err
 }
 
@@ -81,8 +88,12 @@ func TestApproveSigned_Recorder(t *testing.T) {
 	if err := bip322.Verify(addr, []byte(got.Statement), got.Signature); err != nil {
 		t.Errorf("the kept approval does not verify: %v", err)
 	}
-	if rec.ctxs[0].Err() != nil {
-		t.Error("the recorder got the caller's context, which ended")
+	if rec.ctxErrs[0] != nil {
+		t.Errorf("the recorder got an ended context: %v", rec.ctxErrs[0])
+	}
+	// Keeping the approval cannot hold up the answer for long.
+	if d := rec.deadlines[0]; d <= 0 || d > recordTimeout {
+		t.Errorf("the recorder's deadline is %v away, want at most %v", d, recordTimeout)
 	}
 
 	// A recorder that fails does not undo the approval.

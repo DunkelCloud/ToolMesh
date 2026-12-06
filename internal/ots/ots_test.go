@@ -169,6 +169,46 @@ func TestCheck_Anchored(t *testing.T) {
 	}
 }
 
+// countingHeaders counts the lookups and has no block.
+type countingHeaders struct{ n int }
+
+func (c *countingHeaders) HeaderAt(context.Context, uint64) (BlockHeader, error) {
+	c.n++
+	return BlockHeader{}, errors.New("no block")
+}
+
+// A crafted proof with many Bitcoin attestations costs at most MaxChecks
+// lookups, and one per height.
+func TestCheck_Limits(t *testing.T) {
+	root := New(make([]byte, 32))
+	n, _ := root.Then(SHA256())
+	for i := range 40 {
+		n.Attest(BitcoinAttestation(uint64(1000 + i%3))) //nolint:gosec // G115: small test numbers
+	}
+	for i := range 40 {
+		m, _ := n.Then(Append([]byte{byte(i)}))
+		m.Attest(BitcoinAttestation(2000))
+	}
+	r := Inspect(root)
+	src := &countingHeaders{}
+	r.Check(context.Background(), src)
+	if src.n > 4 {
+		t.Errorf("%d lookups for 4 heights", src.n)
+	}
+	unchecked := 0
+	for _, b := range r.Bitcoin {
+		if b.Checked {
+			t.Error("a block without header checked")
+		}
+		if b.Err != nil && strings.Contains(b.Err.Error(), "at most") {
+			unchecked++
+		}
+	}
+	if unchecked != len(r.Bitcoin)-MaxChecks {
+		t.Errorf("%d of %d past the limit, want %d", unchecked, len(r.Bitcoin), len(r.Bitcoin)-MaxChecks)
+	}
+}
+
 func TestReadFile_Refuses(t *testing.T) {
 	good := mustHex(t, vecIncompleteOTS)
 	magic := len(fileMagic)

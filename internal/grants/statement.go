@@ -31,6 +31,10 @@ import (
 // statement says or how it is laid out gets a new version.
 const StatementVersion = "ToolMesh grant approval, version 1"
 
+// recordTimeout bounds how long keeping a signed approval may hold up the
+// answer to the approver.
+const recordTimeout = 5 * time.Second
+
 // Statement is the text an approver signs on the approval page to approve a
 // request, and what it approves.
 //
@@ -136,7 +140,10 @@ func (s *Service) ApproveSigned(ctx context.Context, id string, sa SignedApprova
 		return Grant{}, err
 	}
 	digest := sha256.Sum256([]byte(st.Text))
-	sig := strings.TrimSpace(sa.Signature)
+	// The signature is kept without white space: base64 decoding skips line
+	// breaks, so one that a wallet wrapped verifies, and it is recorded on
+	// one line.
+	sig := strings.Join(strings.Fields(sa.Signature), "")
 	md := map[string]string{
 		"address":          addr.String(),
 		"signature":        sig,
@@ -148,11 +155,14 @@ func (s *Service) ApproveSigned(ctx context.Context, id string, sa SignedApprova
 		// The approval stands whether or not it is kept: the evidence must
 		// not decide about access. The audit entry holds the same, and the
 		// recorder can take it from there later. A caller that hangs up does
-		// not cancel the keeping.
+		// not cancel the keeping, and a store that hangs does not hold up the
+		// answer for long.
 		rec := RecordedApproval{Statement: st.Text, Signature: sig, Address: addr.String(), ApprovedAt: g.ApprovedAt}
-		if rerr := s.recorder.RecordApproval(context.WithoutCancel(ctx), rec); rerr != nil {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+		if rerr := s.recorder.RecordApproval(rctx, rec); rerr != nil {
 			s.logger.ErrorContext(ctx, "signed approval not kept as evidence; it is in the audit trail", "id", id, "error", rerr)
 		}
+		cancel()
 	}
 	return g, err
 }

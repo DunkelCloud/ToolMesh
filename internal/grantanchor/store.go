@@ -20,6 +20,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"time"
 
 	"github.com/DunkelCloud/ToolMesh/internal/ots"
@@ -68,8 +70,16 @@ type Entry struct {
 	Position int
 }
 
-// OpenStore opens the store at path and creates it if it does not exist.
+// OpenStore opens the store at path and creates it if it does not exist,
+// readable by its owner only: it holds who approved what for whom.
 func OpenStore(path string) (*Store, error) {
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // the path is the data directory of the configuration
+	switch {
+	case err == nil:
+		_ = f.Close()
+	case !errors.Is(err, fs.ErrExist):
+		return nil, fmt.Errorf("grantanchor: create %s: %w", path, err)
+	}
 	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_txlock=immediate")
 	if err != nil {
 		return nil, fmt.Errorf("grantanchor: open %s: %w", path, err)
@@ -214,10 +224,13 @@ func (s *Store) Unanchored(ctx context.Context, limit int) ([]Window, error) {
 	return s.windows(ctx, `SELECT `+windowColumns+` FROM windows WHERE proof IS NULL ORDER BY id LIMIT ?`, limit)
 }
 
-// Unfinished returns the windows calendars have taken whose proof ToolMesh
-// still completes, oldest first, at most limit.
-func (s *Store) Unfinished(ctx context.Context, limit int) ([]Window, error) {
-	return s.windows(ctx, `SELECT `+windowColumns+` FROM windows WHERE proof IS NOT NULL AND complete_at = '' ORDER BY id LIMIT ?`, limit)
+// Due returns the windows calendars have taken whose proof ToolMesh still
+// completes and that were last asked about at or before askedBy, the
+// longest unasked first, at most limit. Windows that are not due take no
+// place in the limit.
+func (s *Store) Due(ctx context.Context, askedBy time.Time, limit int) ([]Window, error) {
+	return s.windows(ctx, `SELECT `+windowColumns+` FROM windows WHERE proof IS NOT NULL AND complete_at = '' AND checked_at <= ? ORDER BY checked_at, id LIMIT ?`,
+		formatTime(askedBy), limit)
 }
 
 // Window returns the window with the id.
@@ -319,11 +332,15 @@ func (s *Store) entries(ctx context.Context, query string, args ...any) ([]Entry
 	return out, rows.Err()
 }
 
+// timeLayout writes times in UTC with a fixed width, so that they sort as
+// text in SQL.
+const timeLayout = "2006-01-02T15:04:05.000000000Z"
+
 func formatTime(t time.Time) string {
 	if t.IsZero() {
 		return ""
 	}
-	return t.UTC().Format(time.RFC3339Nano)
+	return t.UTC().Format(timeLayout)
 }
 
 func parseTime(s string) time.Time {

@@ -34,11 +34,13 @@
 package grantanchor
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/DunkelCloud/ToolMesh/internal/bip322"
@@ -60,7 +62,7 @@ const (
 )
 
 // MaxRecordSize is the largest record ParseRecord reads.
-const MaxRecordSize = 64 << 10
+const MaxRecordSize = 1 << 20
 
 // statementMarker ends the last fact of a record and separates the facts
 // from the statement by an empty line.
@@ -85,6 +87,30 @@ type Record struct {
 	Signature string
 	// Statement is the text the approver signed, byte for byte.
 	Statement string
+}
+
+// NewRecord returns the record of a signed approval with its signature
+// written without white space, and checks that it reads back as written and
+// that its signature holds. A record that would not is refused: it could
+// not be proven later.
+func NewRecord(approvedAt time.Time, from, address, signature, statement string) (Record, error) {
+	r := Record{
+		ApprovedAt: approvedAt, From: from,
+		Address:   strings.TrimSpace(address),
+		Signature: strings.Join(strings.Fields(signature), ""),
+		Statement: statement,
+	}
+	back, err := ParseRecord(r.Bytes())
+	if err != nil {
+		return Record{}, err
+	}
+	if !bytes.Equal(back.Bytes(), r.Bytes()) {
+		return Record{}, recordf("the record does not read back as written")
+	}
+	if err := back.Verify(); err != nil {
+		return Record{}, err
+	}
+	return back, nil
 }
 
 // Bytes returns the record as it is anchored: a header, one fact per line,
@@ -122,6 +148,14 @@ func ParseRecord(data []byte) (Record, error) {
 	}
 	if !utf8.Valid(data) {
 		return Record{}, recordf("not UTF-8")
+	}
+	// ToolMesh reduces every value of a statement to plain text, so a record
+	// has no control or format character but the line feed. Refusing them
+	// keeps a crafted record from writing terminal escapes.
+	if i := strings.IndexFunc(string(data), func(r rune) bool {
+		return r != '\n' && (unicode.IsControl(r) || unicode.Is(unicode.Cf, r))
+	}); i >= 0 {
+		return Record{}, recordf("a control or format character at byte %d", i)
 	}
 	head, statement, ok := strings.Cut(string(data), statementMarker)
 	if !ok {

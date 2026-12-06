@@ -149,17 +149,35 @@ func Inspect(t *Timestamp) Report {
 	return r
 }
 
-// Check compares every Bitcoin attestation with the header of its block.
+// MaxChecks is how many Bitcoin attestations of one proof Check compares
+// with a block header; a proof from calendars has one per calendar.
+const MaxChecks = 16
+
+// Check compares the Bitcoin attestations with the header of their block,
+// at most MaxChecks of them, and asks src once per height.
 func (r *Report) Check(ctx context.Context, src HeaderSource) {
+	type fetched struct {
+		h   BlockHeader
+		err error
+	}
+	cache := map[uint64]fetched{}
 	for i := range r.Bitcoin {
 		b := &r.Bitcoin[i]
-		h, err := src.HeaderAt(ctx, b.Height)
-		if err != nil {
-			b.Err = err
+		if i >= MaxChecks {
+			b.Err = fmt.Errorf("ots: not checked; a proof is checked against at most %d blocks", MaxChecks)
+			continue
+		}
+		f, ok := cache[b.Height]
+		if !ok {
+			f.h, f.err = src.HeaderAt(ctx, b.Height)
+			cache[b.Height] = f
+		}
+		if f.err != nil {
+			b.Err = f.err
 			continue
 		}
 		b.Checked = true
-		b.Time, b.Err = VerifyBitcoin(b.MerkleRoot, h)
+		b.Time, b.Err = VerifyBitcoin(b.MerkleRoot, f.h)
 	}
 }
 

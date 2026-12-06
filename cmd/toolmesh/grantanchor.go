@@ -34,11 +34,18 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/grantanchor"
 	"github.com/DunkelCloud/ToolMesh/internal/grants"
 	"github.com/DunkelCloud/ToolMesh/internal/ots"
-	"github.com/DunkelCloud/ToolMesh/internal/version"
 )
 
-// anchorTimeout bounds one request to a calendar or an Esplora server.
-const anchorTimeout = 30 * time.Second
+// anchorTimeout bounds one request to a calendar or an Esplora server,
+// verifyDeadline all the requests of one "toolmesh proof verify".
+const (
+	anchorTimeout  = 30 * time.Second
+	verifyDeadline = 2 * time.Minute
+)
+
+// anchorUserAgent names ToolMesh to calendars and Esplora servers, without
+// its version.
+const anchorUserAgent = "ToolMesh"
 
 // startGrantAnchoring opens the store of signed approvals in the data
 // directory and starts anchoring them. It returns nil, and nothing is
@@ -58,7 +65,7 @@ func startGrantAnchoring(ctx context.Context, cfg *config.Config, auditStore aud
 	a := grantanchor.New(grantanchor.Options{
 		Store:     store,
 		Calendars: cfg.GrantAnchorCalendars,
-		Client:    ots.NewClient(anchorTimeout, "ToolMesh/"+version.Version),
+		Client:    ots.NewClient(anchorTimeout, anchorUserAgent),
 		Logger:    logger,
 		Audit:     auditStore,
 	})
@@ -183,7 +190,7 @@ func anchorState(p grantanchor.Proof) string {
 			heights = append(heights, b.Height)
 		}
 		slices.Sort(heights)
-		return fmt.Sprintf("in Bitcoin block %d", heights[0])
+		return fmt.Sprintf("in Bitcoin block %d as the calendars say; check with proof verify -esplora", heights[0])
 	case !p.Window.CompleteAt.IsZero():
 		return "not in Bitcoin; ToolMesh stopped asking the calendars"
 	}
@@ -265,14 +272,16 @@ func proofVerify(args []string, stdout, stderr io.Writer) int {
 	}
 	var src ots.HeaderSource
 	if *esplora != "" {
-		src = ots.Esplora{Base: *esplora, Client: ots.NewClient(anchorTimeout, "ToolMesh/"+version.Version)}
+		src = ots.Esplora{Base: *esplora, Client: ots.NewClient(anchorTimeout, anchorUserAgent)}
 	}
-	v, err := grantanchor.Verify(context.Background(), record, proof, src)
+	ctx, cancel := context.WithTimeout(context.Background(), verifyDeadline)
+	defer cancel()
+	v, err := grantanchor.Verify(ctx, record, proof, src)
 	_, _ = fmt.Fprintf(stdout, "Record %s\n", recordPath)
 	if v.Record.Statement != "" {
 		r := v.Record
 		_, _ = fmt.Fprintf(stdout, "  request      %s, kit %s\n", r.GrantID(), r.Field("Kit"))
-		_, _ = fmt.Fprintf(stdout, "  approver     %s, address %s\n", r.Field("Approver"), r.Address)
+		_, _ = fmt.Fprintf(stdout, "  approver     %s as the statement names it, address %s\n", r.Field("Approver"), r.Address)
 		_, _ = fmt.Fprintf(stdout, "  approved at  %s, as ToolMesh recorded it from %s\n", r.ApprovedAt.UTC().Format(time.RFC3339), r.From)
 	}
 	if err != nil {

@@ -50,6 +50,32 @@ func TestRecord_RoundTripAndVerify(t *testing.T) {
 	}
 }
 
+// A signature that a wallet wrapped verifies, since base64 decoding skips
+// line breaks; its record is written on one line and reads back.
+func TestNewRecord_SignatureWithLineBreaks(t *testing.T) {
+	s := newSigner(t)
+	ga := s.approval("abcdefghij")
+	wrapped := " " + ga.Signature[:20] + "\r\n" + ga.Signature[20:40] + "\n" + ga.Signature[40:] + "\n"
+	rec, err := NewRecord(t0, FromApproval, ga.Address, wrapped, ga.Statement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Signature != ga.Signature {
+		t.Errorf("signature %q, want %q", rec.Signature, ga.Signature)
+	}
+	if _, err := ParseRecord(rec.Bytes()); err != nil {
+		t.Errorf("the record does not read back: %v", err)
+	}
+	// A record whose signature does not hold is refused, and so is one that
+	// could not be read back.
+	if _, err := NewRecord(t0, FromApproval, ga.Address, s.sign(otherKey, ga.Statement), ga.Statement); !errors.Is(err, ErrRecord) {
+		t.Errorf("wrong key: %v", err)
+	}
+	if _, err := NewRecord(t0, FromApproval, ga.Address, ga.Signature, ga.Statement+"\x1b[2J"); !errors.Is(err, ErrRecord) {
+		t.Errorf("escape in the statement: %v", err)
+	}
+}
+
 func TestRecord_VerifyRefuses(t *testing.T) {
 	s := newSigner(t)
 	ga := s.approval("abcdefghij")
@@ -99,6 +125,12 @@ func TestParseRecord_Refuses(t *testing.T) {
 		"crlf":           strings.Replace(good, "Address: "+vecAddress+"\n", "Address: "+vecAddress+"\r\n", 1),
 		"not utf-8":      good + "\xff",
 		"too large":      good + strings.Repeat("x", MaxRecordSize),
+		// Terminal escapes, a carriage return or a direction override in
+		// the statement could make a crafted record print what it is not.
+		"escape":   strings.Replace(good, "Kit: ops-admin", "Kit: ops-admin\x1b[8m", 1),
+		"cr":       strings.Replace(good, "Kit: ops-admin", "Kit: ops-admin\rPROVEN", 1),
+		"override": strings.Replace(good, "Kit: ops-admin", "Kit: "+string(rune(0x202e))+"ops-admin", 1),
+		"c1":       strings.Replace(good, "Kit: ops-admin", "Kit: \u009bops-admin", 1),
 	}
 	for name, data := range cases {
 		t.Run(name, func(t *testing.T) {

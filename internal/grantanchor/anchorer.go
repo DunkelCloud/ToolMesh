@@ -384,6 +384,11 @@ func (a *Anchorer) accept(calRoot, at *ots.Timestamp, depth int, answer *ots.Tim
 		}
 	}
 	switch {
+	case submission && len(answer.Attestations) > 0:
+		// A calendar commits to the root through a nonce and a hash; a
+		// promise at the root itself would be the root of every other
+		// calendar's part as well.
+		return errors.New("the answer to a submission makes its promise at the root itself")
 	case submission && blocks > 0:
 		return errors.New("the answer to a submission names a Bitcoin block")
 	case submission && pending == 0:

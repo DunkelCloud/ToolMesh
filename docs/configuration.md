@@ -934,9 +934,10 @@ The default calendars are `https://alice.btc.calendar.opentimestamps.org`,
   of a window apart, with a budget of 6 KiB, so that no calendar can crowd
   out another. It reads at most 10,000 bytes of an answer and takes at most
   eight attestations from it. The answer to a submission must be at most
-  2 KiB, make one or two promises of that calendar and name no Bitcoin
-  block. The answer to an upgrade must name a Bitcoin block and make no new
-  promise. No answer may make the proof nest deeper than 192 operations.
+  2 KiB, make one or two promises of that calendar, none at the submitted
+  digest itself, and name no Bitcoin block. The answer to an upgrade must
+  name a Bitcoin block and make no new promise. No answer may make the
+  proof nest deeper than 192 operations.
   Anything else is refused, with one warning per calendar and round; the
   other calendars' answers are kept either way.
 - **Approvals from before.** At every start ToolMesh takes the signed

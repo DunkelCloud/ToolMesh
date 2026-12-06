@@ -689,6 +689,40 @@ func TestAnchor_LateTakenWindow(t *testing.T) {
 	}
 }
 
+// A calendar's promise must come after at least one operation: a promise at
+// the root itself would make the root of every other calendar's part its
+// own, so restoring its row from the window's proof would take all of them.
+func TestHostile_PromiseAtRoot(t *testing.T) {
+	ctx := context.Background()
+	honest := newCalendar(t)
+	evil := newHostileCalendar(t)
+	evil.submit = func(root []byte) []byte {
+		t := ots.New(root)
+		t.Attest(ots.PendingAttestation(evil.URL()))
+		b, _ := t.Bytes()
+		return b
+	}
+	store, a, cl := hostileEnv(t, io.Discard, honest.URL(), evil.URL())
+	_, _ = store.Add(ctx, rawRecord("pr1"), cl.now())
+	a.Round(ctx)
+	p, _ := store.ProofFor(ctx, "pr1")
+	if len(p.Report.Pending) != 1 || p.Report.Pending[0] != normalizeCalendar(honest.URL()) {
+		t.Fatalf("pending %v, want the honest calendar's promise only", p.Report.Pending)
+	}
+	// Restoring the honest calendar's damaged row takes its part only.
+	var before []byte
+	_ = store.db.QueryRowContext(ctx, `SELECT proof FROM calendar_proofs WHERE calendar = ?`, normalizeCalendar(honest.URL())).Scan(&before)
+	if _, err := store.db.ExecContext(ctx, `UPDATE calendar_proofs SET proof = x'ff' WHERE calendar = ?`, normalizeCalendar(honest.URL())); err != nil {
+		t.Fatal(err)
+	}
+	rounds(ctx, a, cl, 1, askEvery)
+	var after []byte
+	_ = store.db.QueryRowContext(ctx, `SELECT proof FROM calendar_proofs WHERE calendar = ?`, normalizeCalendar(honest.URL())).Scan(&after)
+	if !bytes.Equal(before, after) {
+		t.Errorf("restored row %x, was %x", after, before)
+	}
+}
+
 // aliceCalendar is one of the default calendars.
 const aliceCalendar = "https://alice.btc.calendar.opentimestamps.org"
 

@@ -20,10 +20,18 @@ import (
 )
 
 func init() {
-	Register("log", func(_ map[string]string) (AuditStore, error) {
+	Register(StoreLog, func(_ map[string]string) (AuditStore, error) {
 		return NewLogStore(), nil
 	})
 }
+
+// Names of the stores this package registers, and the configuration key
+// of the data directory.
+const (
+	StoreLog      = "log"
+	StoreSQLite   = "sqlite"
+	ConfigDataDir = "data_dir"
+)
 
 // LogStore implements AuditStore by writing structured log entries via slog.
 // It is the default store — zero dependencies, write-only.

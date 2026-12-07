@@ -34,8 +34,8 @@ const (
 )
 
 func init() {
-	Register("sqlite", func(config map[string]string) (AuditStore, error) {
-		dataDir := config["data_dir"]
+	Register(StoreSQLite, func(config map[string]string) (AuditStore, error) {
+		dataDir := config[ConfigDataDir]
 		if dataDir == "" {
 			dataDir = "/app/data"
 		}

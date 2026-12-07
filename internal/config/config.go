@@ -119,7 +119,7 @@ type Config struct {
 	RootRedirect string
 
 	// Audit
-	AuditStore         string // "log" (default) | "sqlite"
+	AuditStore         string // "log" (default) | "sqlite" | both, comma-separated: "log,sqlite"
 	AuditRetentionDays int    // AUDIT_RETENTION_DAYS, default 90, sqlite only
 
 	// Execution timeout (seconds)
@@ -379,7 +379,7 @@ func Load() (*Config, error) {
 		APIKey:                  envStr(envAPIKey, ""),
 		Issuer:                  envStr("TOOLMESH_ISSUER", placeholderIssuer+"/"),
 		RootRedirect:            envStr("TOOLMESH_ROOT_REDIRECT", ""),
-		AuditStore:              envStr("AUDIT_STORE", "log"),
+		AuditStore:              envStr("AUDIT_STORE", auditStoreLog),
 		AuditRetentionDays:      envInt("AUDIT_RETENTION_DAYS", 90),
 		ExecTimeout:             envInt("TOOLMESH_EXEC_TIMEOUT", envInt("TOOLMESH_ACTIVITY_TIMEOUT", 120)),
 		CodeTimeout:             envInt("TOOLMESH_CODE_TIMEOUT", 120),
@@ -446,8 +446,8 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
-	if cfg.AuditStore != "log" && cfg.AuditStore != "sqlite" {
-		return nil, fmt.Errorf("invalid AUDIT_STORE: %q (must be \"log\" or \"sqlite\")", cfg.AuditStore)
+	if err := cfg.loadAuditStore(); err != nil {
+		return nil, err
 	}
 
 	if err := cfg.loadLoginThrottle(); err != nil {
@@ -750,6 +750,28 @@ func (c *Config) loadDCRClientTTL() error {
 		return fmt.Errorf("invalid TOOLMESH_DCR_CLIENT_IDLE_TTL: %d (must be 0 to keep used clients, or at least %d seconds, the lifetime of a refresh token)", idle, MinDCRClientIdleTTL)
 	}
 	c.DCRClientIdleTTL = idle
+	return nil
+}
+
+// The audit stores AUDIT_STORE may name.
+const (
+	auditStoreLog    = "log"
+	auditStoreSQLite = "sqlite"
+)
+
+// loadAuditStore checks AUDIT_STORE: "log", "sqlite", or both as a
+// comma-separated list, each once. It writes the list back without white
+// space, so the start log names exactly what is in force.
+func (c *Config) loadAuditStore() error {
+	var names []string
+	for part := range strings.SplitSeq(c.AuditStore, ",") {
+		n := strings.TrimSpace(part)
+		if n != auditStoreLog && n != auditStoreSQLite || slices.Contains(names, n) {
+			return fmt.Errorf("invalid AUDIT_STORE: %q (must be \"log\", \"sqlite\" or both, comma-separated: \"log,sqlite\")", c.AuditStore)
+		}
+		names = append(names, n)
+	}
+	c.AuditStore = strings.Join(names, ",")
 	return nil
 }
 

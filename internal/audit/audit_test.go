@@ -418,7 +418,7 @@ func TestRegistry(t *testing.T) {
 	names := Names()
 	found := false
 	for _, n := range names {
-		if n == "log" {
+		if n == StoreLog {
 			found = true
 			break
 		}

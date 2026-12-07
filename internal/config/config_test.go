@@ -159,11 +159,25 @@ func TestLoad_InvalidTransport(t *testing.T) {
 }
 
 func TestLoad_InvalidAuditStore(t *testing.T) {
-	t.Setenv("AUDIT_STORE", "postgres")
+	for _, v := range []string{"postgres", "log,postgres", "log,log", "log,", ",sqlite"} {
+		t.Setenv("AUDIT_STORE", v)
+		if _, err := Load(); err == nil {
+			t.Errorf("AUDIT_STORE=%q accepted", v)
+		}
+	}
+}
 
-	_, err := Load()
-	if err == nil {
-		t.Fatal("expected error for invalid audit store, got nil")
+// Both stores at once, written without white space whatever the input.
+func TestLoad_AuditStoreList(t *testing.T) {
+	for in, want := range map[string]string{"log,sqlite": "log,sqlite", " sqlite , log ": "sqlite,log", auditStoreSQLite: auditStoreSQLite} {
+		t.Setenv("AUDIT_STORE", in)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("AUDIT_STORE=%q: %v", in, err)
+		}
+		if cfg.AuditStore != want {
+			t.Errorf("AUDIT_STORE=%q gives %q, want %q", in, cfg.AuditStore, want)
+		}
 	}
 }
 

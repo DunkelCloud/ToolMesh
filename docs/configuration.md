@@ -876,6 +876,122 @@ base of the links in `request_grant` and the ToolMesh a statement names.
 Without it, `request_grant` gives no link, and statements name the address
 the page was loaded from.
 
+#### Anchoring signed approvals
+
+A signed approval proves what an approver approved only as long as nobody
+can forge the signature. Should secp256k1, the curve of BIP-322 signatures,
+ever be broken, an approval made before would look the same as one forged
+after. So ToolMesh keeps every approval signed on the approval page and
+anchors it with [OpenTimestamps](https://opentimestamps.org): the anchor
+proves that the approval existed before a certain Bitcoin block was mined,
+and it rests on SHA-256 and Bitcoin's proof of work, not on any signature.
+A forgery made after a break cannot have an anchor from before it.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `TOOLMESH_GRANT_ANCHOR_CALENDARS` | the four public calendars below | Comma-separated `https` URLs of OpenTimestamps calendars, or `none` to keep and anchor nothing |
+
+The default calendars are `https://alice.btc.calendar.opentimestamps.org`,
+`https://bob.btc.calendar.opentimestamps.org`,
+`https://finney.calendar.eternitywall.com` and
+`https://btc.calendar.catallaxy.com`, run by three operators.
+
+- **What leaves ToolMesh.** A SHA-256 digest of each approval, sent to
+  each calendar with the user agent `ToolMesh`. The calendars also see the
+  address ToolMesh connects from and when, so they learn when this
+  installation approves something. Nothing at all is sent without signed
+  approvals.
+- **What is kept.** Right after an approval, ToolMesh writes a record of it
+  to `grant-anchors.db` in the data directory, created readable by its
+  owner only: the statement as it was signed, the signature, the address
+  and the time of the approval. The approval does not wait for the
+  calendars, and it stands when the record cannot be written within five
+  seconds; the log then has an error, and the audit trail has the same
+  data, which the next start takes over (below). Records are never
+  deleted: they are the evidence. A statement names the user and the
+  requester's reason, so the file holds personal data for as long as you
+  keep it.
+- **How it is anchored.** The record is anchored at once, as a window that
+  starts and ends with it: the root of a merkle tree after RFC 6962 over the
+  records of a span of time, today one record. Each calendar answers with a
+  promise and puts it into Bitcoin within hours. ToolMesh asks the calendars
+  every 30 minutes for the rest of the proof, until each calendar that
+  promised has delivered. A record no calendar took is submitted again
+  every 10 minutes, with one warning in the log per round. A calendar that
+  holds no promise, such as one that failed at the first submission, gets
+  the root at every ask, and the window waits for it until a day after the
+  calendars first took the root. A calendar that
+  has not put the root into Bitcoin two days after it was last submitted to
+  it gets the root again, and its new promise replaces the old one. 14 days
+  after the calendars first took the root ToolMesh stops asking; if no
+  calendar has delivered by then, it logs an error, and the record stays
+  kept. Each calendar's proof is also part of the window's proof, from
+  which ToolMesh restores it should it become unreadable.
+- **Calendars.** Give calendar URLs, not the aggregators the
+  OpenTimestamps client uses (`a.pool.opentimestamps.org`): an answer may
+  name only the calendar that gives it. Upper and lower case in the host
+  and the port 443 make no difference. ToolMesh keeps each calendar's proof
+  of a window apart, with a budget of 6 KiB, so that no calendar can crowd
+  out another. It reads at most 10,000 bytes of an answer and takes at most
+  eight attestations from it. The answer to a submission must be at most
+  2 KiB, make one or two promises of that calendar, none at the submitted
+  digest itself, and name no Bitcoin block. The answer to an upgrade must
+  name a Bitcoin block and make no new promise. No answer may make the
+  proof nest deeper than 192 operations.
+  Anything else is refused, with one warning per calendar and round; the
+  other calendars' answers are kept either way.
+- **Approvals from before.** At every start ToolMesh takes the signed
+  approvals from the audit trail that it does not keep yet, those within
+  `AUDIT_RETENTION_DAYS` with `AUDIT_STORE=sqlite`, checks their signature
+  and anchors them, up to 256 in one window. Their anchor proves when they
+  existed from the time they are anchored on, not from their approval.
+- **What it does not do.** It keeps the evidence of approvals made before a
+  break; approvals made after one need another signature scheme. The time
+  of the approval in the record is ToolMesh's statement; the anchor proves
+  only that the record existed before the block. Approvals with an approver
+  key on the [approver API](#approver-api) carry no signature and are not
+  anchored, and neither is the rest of the audit trail.
+
+`toolmesh proof` lists, exports and checks the evidence. It needs neither
+the configuration nor a running ToolMesh:
+
+```bash
+# The approvals ToolMesh keeps, and how far their anchors are
+docker compose exec toolmesh /toolmesh proof list
+
+# Write <id>.approval.txt and <id>.approval.txt.ots to ./data
+docker compose exec toolmesh /toolmesh proof export -out /app/data <id>
+
+# Check the signature and the Bitcoin blocks, anywhere
+toolmesh proof verify -esplora https://blockstream.info/api <id>.approval.txt
+```
+
+`verify` checks that the record is a ToolMesh approval, that the statement
+names the address, and that the signature is the BIP-322 signature of the
+statement by that address's key. Then it follows the proof from the
+record's digest to each Bitcoin block it reaches and compares the block's
+merkle root, fetched from the Esplora API given; without `-esplora` it
+names the merkle root each block must have, to compare with your own node.
+It trusts the Esplora server for the header of a block at a height: ask a
+second one, or your own node, for evidence that matters. It checks at most
+16 blocks of a proof and gives up after two minutes. It exits with 0 when
+the approval is proven, 1 when something does not hold, and 3 while the
+proof has not reached Bitcoin or no block was checked; export again later
+to get the finished proof. `list` and `export` show the block a calendar
+names without checking it. The approver's name is what the statement
+says; compare the address with the approver's in the
+[grants file](#grants-file) of the time.
+
+The files stand on their own. The record is text: a header, the time of
+the approval, where it was recorded from, the address and the signature,
+an empty line, `Statement:` and the statement exactly as it was signed. The
+proof is a regular OpenTimestamps file: the
+[OpenTimestamps client](https://github.com/opentimestamps/opentimestamps-client)
+checks it with `ots verify -f <id>.approval.txt <id>.approval.txt.ots`
+against a Bitcoin node, and any BIP-322 verifier checks the signature of the
+statement. ToolMesh accepts only proofs whose operations are SHA-256,
+append and prepend.
+
 #### Upgrading an installation that ran without authorization
 
 Up to version 0.4, authorization was off unless `OPENFGA_MODE=restrict` was

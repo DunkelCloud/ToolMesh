@@ -261,6 +261,20 @@ for the full narrative and details.
 
 ### Added
 
+- Signed approvals of kits are anchored with OpenTimestamps, so that they
+  stay provable should the signature scheme behind them, BIP-322 on
+  secp256k1, ever be broken. Right after an approval on the approval page,
+  ToolMesh keeps a record of it (statement, signature, address, time) in
+  `grant-anchors.db` in the data directory and sends a SHA-256 digest of it
+  to OpenTimestamps calendars, which put it into Bitcoin within hours. The
+  record and its proof show that the approval existed before a certain
+  block, on SHA-256 and proof of work alone. `toolmesh proof list`,
+  `toolmesh proof export` and `toolmesh proof verify` show, export and
+  check the evidence without a running ToolMesh; the proof is a regular
+  `.ots` file. Signed approvals already in a SQLite audit trail are
+  anchored at the next start. `TOOLMESH_GRANT_ANCHOR_CALENDARS` names the
+  calendars (default: four public ones), `none` turns anchoring off. See
+  [Anchoring signed approvals](docs/configuration.md#anchoring-signed-approvals).
 - Tool annotations. `tools/list` gives the tools the MCP behavior hints
   (`readOnlyHint`, `destructiveHint`, `openWorldHint`) by which a client
   decides whether to ask its user before a call. `discover_tools` and

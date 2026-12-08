@@ -144,7 +144,9 @@ naming:
 envelope_property: result
 
 # The cursor rule comes first: some operations take page and cursor, and
-# only the whole answer shows the caller the next cursor.
+# only the whole answer shows the caller the next cursor. Page lists keep the
+# envelope too: ToolMesh hands out one page per call, and only result_info
+# tells the caller how many pages there are (total_count, total_pages).
 pagination:
   - when_query: [cursor]
     config:
@@ -158,6 +160,7 @@ pagination:
     keep_envelope: true
   - when_query: [page]
     inherit: true
+    keep_envelope: true
   - when_query: [offset]
     config:
       strategy: offset

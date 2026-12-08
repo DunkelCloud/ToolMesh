@@ -257,6 +257,37 @@ func TestFiltersOnly(t *testing.T) {
 	}
 }
 
+// TestInheritedPagesKeepTheEnvelope: keep_envelope applies to a rule with
+// inherit as well. A page list then answers with the whole envelope, so the
+// caller sees the page count; the tool still writes no pagination object,
+// and an envelope answer outside the rule keeps the default result_path.
+func TestInheritedPagesKeepTheEnvelope(t *testing.T) {
+	const envelope = `"responses": {"200": {"description": "ok", "content": {"application/json": {"schema": {"type": "object", "properties": {"result": {"type": "array", "items": {"type": "object"}}, "result_info": {"type": "object"}}}}}}}`
+	doc := docWith(`{
+		"/things": {"get": {"x-g": "things", "x-m": "list", "parameters": [{"name": "page", "in": "query", "schema": {"type": "number"}}], ` + envelope + `}},
+		"/others": {"get": {"x-g": "others", "x-m": "list", ` + envelope + `}}
+	}`)
+	profile := baseProfile + "envelope_property: result\npagination:\n  - when_query: [page]\n    inherit: true\n    keep_envelope: true\n"
+	res, err := convertString(t, doc, profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := dadl.ParseBytes(res.DADL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	things := spec.Backend.Tools["list_things"]
+	if things.Response == nil || things.Response.ResultPath != "$" {
+		t.Errorf("list_things pages and keeps the envelope, got response %+v", things.Response)
+	}
+	if things.Pagination != nil {
+		t.Errorf("list_things inherits the default pagination, got %v", things.Pagination)
+	}
+	if others := spec.Backend.Tools["list_others"]; others.Response != nil {
+		t.Errorf("list_others does not page and keeps the default response, got %+v", others.Response)
+	}
+}
+
 // TestKeptOperationWinsNameOverFiltered pins the documented consequence:
 // names do not depend on the scope, but they do on the filters, because a
 // kept operation wins a name over a filtered one.

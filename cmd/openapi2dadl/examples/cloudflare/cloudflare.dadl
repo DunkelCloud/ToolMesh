@@ -1382,6 +1382,7 @@ backend:
         offset: {type: integer, in: query, description: "Number of results to skip."}
         page: {type: integer, in: query, description: "Page number, starting at 1."}
         per_page: {type: integer, in: query, description: "Number of results per page."}
+      response: {result_path: "$"}
     get_zones_hostnames_settings_tls_single:
       method: GET
       path: "/zones/{zone_id}/hostnames/settings/{setting_id}/{hostname}"
@@ -1510,6 +1511,7 @@ backend:
         enabled: {type: boolean, in: query, description: "One of: true, false"}
         page: {type: number, in: query}
         per_page: {type: number, in: query}
+      response: {result_path: "$"}
     list_accounts:
       method: GET
       path: "/accounts"
@@ -1520,6 +1522,7 @@ backend:
         name: {type: string, in: query}
         page: {type: number, in: query}
         per_page: {type: number, in: query}
+      response: {result_path: "$"}
     list_dns_dnssec_zsks:
       method: GET
       path: "/zones/{zone_id}/dnssec/zsk"
@@ -1601,6 +1604,7 @@ backend:
         per_page: {type: integer, in: query}
         zone_id: {type: string, in: query}
         zone_name: {type: string, in: query}
+      response: {result_path: "$"}
     list_dns_zone_transfers_acls:
       method: GET
       path: "/accounts/{account_id}/secondary_dns/acls"
@@ -1636,6 +1640,7 @@ backend:
         page: {type: number, in: query}
         per_page: {type: number, in: query}
         verified: {type: boolean, in: query, description: "One of: true, false"}
+      response: {result_path: "$"}
     list_email_sending_subdomains:
       method: GET
       path: "/zones/{zone_id}/email/sending/subdomains"
@@ -1678,6 +1683,7 @@ backend:
         order_by: {type: string, in: query, description: "Property to sort results by. One of: deployed_on, updated_on, created_on, name"}
         page: {type: integer, in: query, description: "Current page."}
         per_page: {type: integer, in: query, description: "Items per-page."}
+      response: {result_path: "$"}
     list_workers_deployments:
       method: GET
       path: "/accounts/{account_id}/workers/scripts/{script_name}/deployments"
@@ -1690,6 +1696,7 @@ backend:
         per_page: {type: integer, in: query, description: "Items per page."}
         since: {type: string, in: query, description: "Start of the deployment creation time range, inclusive."}
         until: {type: string, in: query, description: "End of the deployment creation time range, inclusive."}
+      response: {result_path: "$"}
     list_workers_domains:
       method: GET
       path: "/accounts/{account_id}/workers/domains"
@@ -1749,6 +1756,7 @@ backend:
         worker_id: {type: string, in: path, required: true}
         page: {type: integer, in: query, description: "Current page."}
         per_page: {type: integer, in: query, description: "Items per-page."}
+      response: {result_path: "$"}
     list_zone_email_routing_rules:
       method: GET
       path: "/zones/{zone_id}/email/routing/rules"
@@ -1759,6 +1767,7 @@ backend:
         enabled: {type: boolean, in: query, description: "One of: true, false"}
         page: {type: number, in: query}
         per_page: {type: number, in: query}
+      response: {result_path: "$"}
     list_zones:
       method: GET
       path: "/zones"
@@ -1775,6 +1784,7 @@ backend:
         per_page: {type: number, in: query}
         status: {type: string, in: query, description: "One of: initializing, pending, active, moved"}
         type: {type: string, in: query}
+      response: {result_path: "$"}
     list_zones_environments:
       method: GET
       path: "/zones/{zone_id}/environments"
@@ -1878,6 +1888,7 @@ backend:
         order_by: {type: string, in: query, description: "One of: created_on, modified_on, name"}
         page: {type: integer, in: query, description: "Current page."}
         per_page: {type: integer, in: query, description: "Items per page."}
+      response: {result_path: "$"}
     send_email_sending:
       method: POST
       path: "/accounts/{account_id}/email/sending/send"

@@ -114,8 +114,9 @@ type PaginationRule struct {
 	// Config is written as the tool's pagination object.
 	Config yaml.Node `yaml:"config"`
 	// KeepEnvelope gives matching tools `response: {result_path: "$"}`, so
-	// the caller sees the page metadata (a next cursor) that the default
-	// result_path would cut off.
+	// the caller sees the page metadata (a next cursor, the page count)
+	// that the default result_path would cut off. It applies with Inherit
+	// as well as with Config.
 	KeepEnvelope bool `yaml:"keep_envelope"`
 }
 

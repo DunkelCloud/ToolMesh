@@ -111,9 +111,11 @@ The rules of the conversion:
   one: string before object before array; the report lists each one, since
   its other forms cannot be sent.
 - **Responses.** A JSON answer with the envelope keeps the backend's
-  default `result_path`. JSON without it, and cursor pages, whose next
-  cursor sits next to the result, get `result_path: "$"`; text answers get
-  an empty response block. Binary answers, streams and non-JSON request
+  default `result_path`. JSON without it gets `result_path: "$"`, and so
+  does a list whose pagination rule says `keep_envelope`: ToolMesh hands
+  out one page per call, so the caller needs the page metadata next to the
+  result (Cloudflare's `result_info`: the next cursor, the page count).
+  Text answers get an empty response block. Binary answers, streams and non-JSON request
   bodies (multipart, octet-stream) are not converted.
 - **Pagination.** The first rule whose query parameters an operation has
   decides; an operation that pages like the backend default inherits it,

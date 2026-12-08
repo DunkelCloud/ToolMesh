@@ -34,8 +34,8 @@ var paramLocations = []string{inPath, inQuery, inHeader, inBody}
 // block: the backend's defaults (result_path into the envelope) apply.
 const (
 	// responseWhole writes `response: {result_path: "$"}`: the whole JSON
-	// body, for answers without the envelope and for cursor pages, whose
-	// next cursor sits next to the result.
+	// body, for answers without the envelope and for pages whose metadata
+	// (a next cursor, the page count) sits next to the result.
 	responseWhole = "whole"
 	// responseRaw writes `response: {}`: a text body as it comes.
 	responseRaw = "raw"
@@ -534,12 +534,12 @@ func (c *converter) pagination(t *tool) {
 		}
 		if r.Inherit {
 			t.notes.Pagination = paginationInherit
-			return
-		}
-		cfg := r.Config
-		t.Pagination = &cfg
-		if s := mappingValue(&cfg, "strategy"); s != nil {
-			t.notes.Pagination = s.Value
+		} else {
+			cfg := r.Config
+			t.Pagination = &cfg
+			if s := mappingValue(&cfg, "strategy"); s != nil {
+				t.notes.Pagination = s.Value
+			}
 		}
 		if r.KeepEnvelope && t.notes.Response == respEnvelope {
 			t.Response = responseWhole

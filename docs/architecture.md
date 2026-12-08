@@ -25,6 +25,10 @@ Every tool execution is recorded as an audit entry. The audit store is pluggable
 
 - **`log` (default)** — structured slog output, zero dependencies, write-only
 - **`sqlite`** — append-only SQLite database with indexed columns, queryable via SQL
+- **Both at once** (`AUDIT_STORE=log,sqlite`) — every entry goes to each store in
+  the list (`audit.MultiStore`): the log line keeps reaching a log pipeline, the
+  database answers queries. A store that fails to write an entry does not keep
+  it from the other; queries go to the first store that answers them.
 - **Timeout enforcement** via `context.WithTimeout` on backend calls (`TOOLMESH_EXEC_TIMEOUT`)
 - **Retries** handled by DADL `errors.retry_strategy` for REST backends
 
@@ -82,7 +86,14 @@ the key of its BIP-322 address, possibly for fewer entries of the kit and less
 time. The grant lives in Redis, or in process memory without one, until it
 expires or is revoked, and every check passes the caller's granted kits as
 contextual tuples: a whole kit as its role, a part of one as the entries
-granted. `TOOLMESH_AUTHZ_MODE=disabled`
+granted. A signed approval is also kept as a record (statement, signature,
+address, time) in `data/grant-anchors.db` and anchored with OpenTimestamps
+(`internal/grantanchor`, `internal/ots`): the record's SHA-256 digest goes to
+public calendars, which put it into Bitcoin, so that the approval stays
+provable on SHA-256 and proof of work alone should the signature scheme ever
+be broken. The anchoring runs beside the approval and never decides about
+access; `toolmesh proof list|export|verify` checks the evidence without a
+running ToolMesh. `TOOLMESH_AUTHZ_MODE=disabled`
 is the only way to skip the check; it is reported at startup and recorded in
 the audit trail.
 
@@ -172,15 +183,17 @@ authorization and pre-execution checks (`CheckChild`), kit included.
 ```
 toolmesh/
 ├── cmd/
-│   ├── toolmesh/       # Main entrypoint (MCP Server)
+│   ├── toolmesh/       # Main entrypoint (MCP Server) and `toolmesh proof`
 │   └── lint-dadl/      # CLI: Validate DADL composite files
 ├── internal/
 │   ├── mcp/            # MCP Server (Streamable HTTP + STDIO)
 │   ├── backend/        # ToolBackend interface + MCPAdapter
 │   ├── executor/       # ExecuteTool pipeline (AuthZ → Creds → Gate → Exec → Audit)
-│   ├── audit/          # Audit store interface + log/sqlite implementations
+│   ├── audit/          # Audit store interface + log/sqlite implementations, several at once
 │   ├── authz/          # Authorization: embedded OpenFGA, external client, presets, grants
 │   ├── grants/         # Kit requests, approvals and grants (request_grant, /grants)
+│   ├── grantanchor/    # Signed approvals kept and anchored (toolmesh proof)
+│   ├── ots/            # OpenTimestamps proofs, calendar client, merkle paths
 │   ├── credentials/    # Credential store interface, EmbeddedStore, CommandStore
 │   ├── gate/           # Output Gate (goja policy engine)
 │   ├── userctx/        # UserContext propagation

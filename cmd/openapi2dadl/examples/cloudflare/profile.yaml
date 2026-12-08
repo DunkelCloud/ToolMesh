@@ -1,0 +1,175 @@
+# openapi2dadl profile for the Cloudflare API (pilot scope).
+#
+# Source document: openapi.json of https://github.com/cloudflare/api-schemas
+# Regenerate from the repository root:
+#
+#   go run ./cmd/openapi2dadl \
+#     -profile cmd/openapi2dadl/examples/cloudflare/profile.yaml \
+#     -spec /path/to/api-schemas/openapi.json \
+#     -out cmd/openapi2dadl/examples/cloudflare/cloudflare.dadl \
+#     -report cmd/openapi2dadl/examples/cloudflare/coverage.md
+
+# The document this example was converted from. Update it with every
+# regeneration; the output also records the document's SHA-256.
+source_label: "openapi.json of github.com/cloudflare/api-schemas at commit 431b573bf5794196b6f6fa56bcb9f87453f47544"
+
+notice: |
+  Tool names, paths, parameters and descriptions are derived from the
+  Cloudflare API schemas (https://github.com/cloudflare/api-schemas),
+  Copyright (c) 2022, Cloudflare. All rights reserved. Used under the
+  BSD 3-Clause License, whose conditions and disclaimer apply to the
+  derived parts:
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+  AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+  IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+  ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+  LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+  CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+  SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+  INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+  CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+  ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+  POSSIBILITY OF SUCH DAMAGE.
+
+header:
+  spec: "https://dadl.ai/spec/dadl-spec-v0.2.md"
+  credits:
+    - "Dunkel Cloud GmbH -- maintainer of the profile"
+    - "Generated with openapi2dadl from the Cloudflare API schemas"
+  source_name: "Cloudflare REST API v4"
+  source_url: "https://developers.cloudflare.com/api/"
+  # Set to the day of the last regeneration.
+  date: "2026-12-08"
+
+  backend:
+    name: cloudflare
+    type: rest
+    version: "0.1.0"
+    base_url: https://api.cloudflare.com/client/v4
+    description: "Cloudflare API (generated pilot) -- zones and zone settings, DNS records and settings, Email Routing, Email Sending, email authentication, Workers, and account lookup"
+
+    auth:
+      type: bearer
+      credential: cloudflare_api_token
+
+    defaults:
+      pagination:
+        strategy: page
+        request:
+          page_param: page
+          limit_param: per_page
+        behavior: expose
+        max_pages: 20
+      errors:
+        format: json
+        message_path: "$.errors[0].message"
+        code_path: "$.errors[0].code"
+        retry_on: [429, 502, 503, 504]
+        retry_strategy:
+          max_retries: 3
+          backoff: exponential
+          initial_delay: 1s
+        terminal: [400, 401, 403, 404, 405, 409]
+        rate_limit:
+          header: X-RateLimit-Remaining
+          retry_after_header: Retry-After
+      response:
+        result_path: "$.result"
+
+    setup:
+      credential_steps:
+        - "Log in to the Cloudflare dashboard at https://dash.cloudflare.com"
+        - "Go to My Profile → API Tokens and click 'Create Token'"
+        - "Grant the permissions of the areas you want to use (Zone, DNS, Email Routing, Email Sending, Workers) at Read or Edit level"
+        - "Copy the token immediately -- it is shown only once"
+      env_var: CREDENTIAL_CLOUDFLARE_API_TOKEN
+      backends_yaml: |
+        - name: cloudflare
+          transport: rest
+          dadl: cloudflare.dadl
+      docs_url: "https://developers.cloudflare.com/fundamentals/api/get-started/create-token/"
+
+filters:
+  deprecated: true
+  extensions:
+    x-fern-availability: [beta, alpha, deprecated]
+    x-stability: [beta]
+    x-forge-hidden: [true]
+  # Every operation under /{account_or_zone}/{account_or_zone_id}/… also
+  # exists as /accounts/{account_id}/… and, where it applies, as
+  # /zones/{zone_id}/…. Tools for the explicit paths are easier to call
+  # right: the caller does not have to know that the first segment takes
+  # "accounts" or "zones".
+  paths:
+    - "/{account_or_zone}/*"
+
+# Pilot: generally available operations of the areas the hand-written
+# cloudflare.dadl covers best, so that both can be compared tool by tool.
+scope:
+  # Accounts only to look up an account_id; creating, moving or deleting
+  # accounts is not part of the pilot.
+  - group: "accounts"
+    methods: [GET]
+  - group: "zones"
+  - group: "zones.*"
+  - group: "dns"
+  - group: "dns.*"
+  - group: "email-routing"
+  - group: "email-routing.*"
+  - group: "email-sending"
+  - group: "email-sending.*"
+  - group: "email-auth"
+  - group: "email-auth.*"
+  - group: "workers"
+  - group: "workers.*"
+  # Operations of the same areas that carry no SDK names.
+  - path: "/zones/{zone_id}/dns_settings*"
+  - path: "/accounts/{account_id}/dns_settings*"
+  - path: "/zones/{zone_id}/dns_records/usage"
+  - path: "/accounts/{account_id}/dns_records/usage"
+  - path: "/zones/{zone_id}/email/routing/rules"
+  - path: "/accounts/{account_id}/email/routing/rules"
+
+scope_exclude:
+  # Domain Connect is a public protocol endpoint outside /zones and
+  # /accounts, and zone subscriptions are billing.
+  - group: "dns.domainconnect*"
+  - group: "zones.subscriptions*"
+
+naming:
+  group_extension: x-fern-sdk-group-name
+  method_extension: x-fern-sdk-method-name
+
+envelope_property: result
+
+# The cursor rule comes first: some operations take page and cursor, and
+# only the whole answer shows the caller the next cursor. Page lists keep the
+# envelope too: ToolMesh hands out one page per call, and only result_info
+# tells the caller how many pages there are (total_count, total_pages).
+pagination:
+  - when_query: [cursor]
+    config:
+      strategy: cursor
+      request:
+        cursor_param: cursor
+        limit_param: per_page
+      response:
+        next_cursor: "$.result_info.cursor"
+      behavior: expose
+    keep_envelope: true
+  - when_query: [page]
+    inherit: true
+    keep_envelope: true
+  - when_query: [offset]
+    config:
+      strategy: offset
+      request:
+        offset_param: offset
+        limit_param: limit
+      behavior: expose
+
+# Counted in the coverage report as signals for a later access rule.
+report_extensions:
+  - x-forge-require-confirmation
+  - x-stainless-skip

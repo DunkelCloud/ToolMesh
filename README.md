@@ -161,6 +161,8 @@ The following steps end with a first tool call. They use the Hacker News DADL th
 
 4. Apply the change with `docker compose up -d` (a plain `restart` does not read a changed `.env`).
 
+An API too large to describe by hand can be converted from its OpenAPI 3 document with `openapi2dadl` (`go run ./cmd/openapi2dadl`). The result is an ordinary DADL that you review and load like any other; a profile per API sets auth, filters and scope. See [ADR-0009](docs/adr/0009-dadl-from-openapi-at-build-time.md) and the [Cloudflare example](cmd/openapi2dadl/examples/cloudflare).
+
 For internal services on private addresses or with self-signed certificates, a backend entry takes `allow_private_url` (default: true) and `tls_skip_verify` (default: false).
 
 ### An existing MCP server

@@ -11,3 +11,8 @@ Makefile text eol=lf
 # on-disk copy must be LF everywhere or a Windows checkout would carry CRLF and
 # confuse any tool that hashes the raw bytes.
 *.dadl text eol=lf
+
+# openapi2dadl fixtures, golden files and examples are compared byte for
+# byte and hashed; they must not change with the checkout's line endings.
+internal/openapi2dadl/testdata/** text eol=lf
+cmd/openapi2dadl/examples/** text eol=lf

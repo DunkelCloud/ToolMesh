@@ -1,0 +1,241 @@
+{
+  "openapi": "3.0.3",
+  "info": {"title": "Mini API", "version": "1.2.3"},
+  "paths": {
+    "/accounts/{account_id}/widgets": {
+      "parameters": [
+        {"name": "account_id", "in": "path", "required": true, "schema": {"type": "string"}}
+      ],
+      "get": {
+        "summary": "List widgets",
+        "description": "List widgets.\n\nSecond paragraph is not used.",
+        "x-sdk-group": "widgets",
+        "x-sdk-method": "list",
+        "parameters": [
+          {"name": "page", "in": "query", "schema": {"type": "integer"}},
+          {"name": "per_page", "in": "query", "schema": {"type": "integer"}},
+          {"name": "color", "in": "query", "description": "Filter by color. More text.", "schema": {"$ref": "#/components/schemas/color"}},
+          {"name": "session", "in": "cookie", "schema": {"type": "string"}}
+        ],
+        "responses": {"200": {"$ref": "#/components/responses/widgetList"}}
+      },
+      "post": {
+        "summary": "Create a widget",
+        "description": "Create a widget. See [the docs](https://example.com/docs) for **details**.",
+        "x-sdk-group": "widgets",
+        "x-sdk-method": "create",
+        "parameters": [
+          {"name": "notes", "in": "query", "schema": {"type": "string"}},
+          {"name": "Authorization", "in": "header", "schema": {"type": "string"}},
+          {"name": "X-Trace", "in": "header", "schema": {"type": "string"}},
+          {"name": "ids", "in": "query", "explode": false, "schema": {"type": "array", "items": {"type": "string"}}},
+          {"name": "kind", "in": "query", "required": true, "schema": {"type": "string", "enum": ["<b>big</b>", "small"]}}
+        ],
+        "requestBody": {"$ref": "#/components/requestBodies/widget"},
+        "responses": {"201": {"$ref": "#/components/responses/widgetOne"}}
+      }
+    },
+    "/accounts/{account_id}/widgets/{widget_id}": {
+      "get": {
+        "summary": "Get a widget",
+        "x-sdk-group": "widgets",
+        "x-sdk-method": "get",
+        "parameters": [
+          {"name": "account_id", "in": "path", "required": true, "schema": {"type": "string"}},
+          {"name": "widget_id", "in": "path", "required": true, "schema": {"type": "integer"}},
+          {"name": "stale", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {"200": {"$ref": "#/components/responses/widgetOne"}}
+      },
+      "patch": {
+        "summary": "Edit a widget",
+        "x-sdk-group": "widgets",
+        "x-sdk-method": "edit",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"oneOf": [
+            {"type": "object", "required": ["kind"], "properties": {"kind": {"type": "string", "enum": ["round"]}, "radius": {"type": "number"}, "label": {"type": "string", "description": "Round label."}}},
+            {"type": "object", "required": ["kind"], "properties": {"kind": {"type": "string", "enum": ["square"]}, "side": {"type": "integer"}, "label": {"type": "string", "description": "Square label."}, "value": {"type": "boolean"}}},
+            {"type": "object", "properties": {"value": {"type": "string"}}}
+          ]}}}
+        },
+        "responses": {"200": {"$ref": "#/components/responses/widgetOne"}}
+      },
+      "delete": {
+        "summary": "Delete a widget",
+        "x-sdk-group": "widgets",
+        "x-sdk-method": "delete",
+        "responses": {"204": {"description": "Deleted"}}
+      }
+    },
+    "/accounts/{account_id}/widgets/{widget_id}/export": {
+      "get": {
+        "summary": "Export a widget",
+        "x-sdk-group": "widgets",
+        "x-sdk-method": "export",
+        "responses": {"200": {"description": "Archive", "content": {"application/zip": {"schema": {"type": "string", "format": "binary"}}}}}
+      }
+    },
+    "/accounts/{account_id}/widgets/{widget_id}/script": {
+      "get": {
+        "summary": "Get the widget script",
+        "responses": {"200": {"description": "Script", "content": {"application/javascript": {"schema": {"type": "string"}}}}}
+      },
+      "put": {
+        "summary": "Upload the widget script",
+        "requestBody": {"content": {"multipart/form-data": {"schema": {"type": "object"}}}},
+        "responses": {"200": {"$ref": "#/components/responses/widgetOne"}}
+      }
+    },
+    "/accounts/{account_id}/gadgets": {
+      "get": {
+        "summary": "List gadgets",
+        "x-sdk-group": "gadgets",
+        "x-sdk-method": "list",
+        "parameters": [
+          {"name": "cursor", "in": "query", "schema": {"type": "string"}},
+          {"name": "per_page", "in": "query", "schema": {"type": "integer"}}
+        ],
+        "responses": {"200": {"$ref": "#/components/responses/widgetList"}}
+      },
+      "put": {
+        "summary": "Replace all gadgets",
+        "x-sdk-group": "gadgets",
+        "x-sdk-method": "replace",
+        "requestBody": {"content": {"application/json": {"schema": {"type": "array", "items": {"type": "string"}}}}},
+        "responses": {"200": {"$ref": "#/components/responses/widgetList"}}
+      }
+    },
+    "/accounts/{account_id}/clash": {
+      "post": {
+        "summary": "Clash",
+        "x-sdk-group": "widgets",
+        "x-sdk-method": "clash",
+        "parameters": [{"name": "label", "in": "query", "schema": {"type": "string"}}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["label"], "properties": {"label": {"type": "string"}}}}}},
+        "responses": {"200": {"$ref": "#/components/responses/widgetOne"}}
+      }
+    },
+    "/accounts/{account_id}/elsewhere": {
+      "servers": [{"url": "https://upload.example.com"}],
+      "get": {
+        "summary": "Somewhere else",
+        "x-sdk-group": "widgets",
+        "x-sdk-method": "elsewhere",
+        "responses": {"200": {"$ref": "#/components/responses/widgetOne"}}
+      }
+    },
+    "/accounts/{account_id}/events": {
+      "get": {
+        "summary": "Event stream",
+        "x-sdk-group": "widgets",
+        "x-sdk-method": "events",
+        "responses": {"200": {"description": "Stream", "content": {"text/event-stream": {"schema": {"type": "string"}}}}}
+      }
+    },
+    "/accounts/{account_id}/odd/{odd-id}": {
+      "get": {
+        "summary": "Odd placeholder",
+        "x-sdk-group": "widgets",
+        "x-sdk-method": "odd",
+        "responses": {"200": {"$ref": "#/components/responses/widgetOne"}}
+      }
+    },
+    "/accounts/{account_id}/gadgets/beta": {
+      "get": {
+        "summary": "Beta gadgets",
+        "x-sdk-group": "gadgets.beta",
+        "x-sdk-method": "list",
+        "x-availability": "beta",
+        "responses": {"200": {"$ref": "#/components/responses/widgetList"}}
+      }
+    },
+    "/accounts/{account_id}/gadgets/old": {
+      "get": {
+        "summary": "Old gadgets",
+        "deprecated": true,
+        "responses": {"200": {"$ref": "#/components/responses/widgetList"}}
+      }
+    },
+    "/accounts/{account_id}/gadgets/hidden": {
+      "get": {
+        "summary": "Hidden gadgets",
+        "x-hidden": true,
+        "responses": {"200": {"$ref": "#/components/responses/widgetList"}}
+      }
+    },
+    "/zones/{zone_id}/settings/a": {
+      "get": {
+        "summary": "Get setting A",
+        "x-sdk-group": "zones.settings",
+        "x-sdk-method": "get",
+        "parameters": [{"name": "zone_id", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "responses": {"200": {"description": "Plain", "content": {"application/json": {"schema": {"type": "object", "properties": {"value": {"type": "string"}}}}}}}
+      }
+    },
+    "/zones/{zone_id}/settings/b": {
+      "get": {
+        "summary": "Get setting B",
+        "x-sdk-group": "zones.settings",
+        "x-sdk-method": "get",
+        "parameters": [{"name": "zone_id", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "responses": {"200": {"$ref": "#/components/responses/widgetOne"}}
+      }
+    },
+    "/zones/{zone_id}/out-of-scope": {
+      "get": {
+        "summary": "Not in scope",
+        "x-sdk-group": "other",
+        "x-sdk-method": "get",
+        "responses": {"200": {"$ref": "#/components/responses/widgetOne"}}
+      }
+    },
+    "/{scope}/{scope_id}/widgets": {
+      "get": {
+        "summary": "Combined path",
+        "x-sdk-group": "widgets",
+        "x-sdk-method": "list-any",
+        "responses": {"200": {"$ref": "#/components/responses/widgetList"}}
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "color": {"type": "string", "enum": ["red", "green", "blue"]},
+      "envelope": {
+        "type": "object",
+        "properties": {
+          "success": {"type": "boolean"},
+          "errors": {"type": "array", "items": {"type": "object"}}
+        }
+      },
+      "widget": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "id": {"type": "string", "readOnly": true},
+          "name": {"type": "string", "description": "Widget name. Must be unique."},
+          "size": {"oneOf": [{"type": "integer"}, {"type": "number"}]},
+          "meta": {"oneOf": [{"type": "string"}, {"type": "object"}]},
+          "tags": {"type": "array", "items": {"type": "string"}},
+          "parent": {"$ref": "#/components/schemas/widget"},
+          "mode": {"enum": ["a", "b"]},
+          "anything": {}
+        }
+      },
+      "widgetResult": {
+        "allOf": [
+          {"$ref": "#/components/schemas/envelope"},
+          {"type": "object", "properties": {"result": {"$ref": "#/components/schemas/widget"}}}
+        ]
+      }
+    },
+    "requestBodies": {
+      "widget": {"required": true, "content": {"application/json": {"schema": {"allOf": [{"$ref": "#/components/schemas/widget"}, {"type": "object", "properties": {"name": {"type": "string"}, "notes": {"type": "string"}}}]}}}}
+    },
+    "responses": {
+      "widgetOne": {"description": "One widget", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/widgetResult"}}}},
+      "widgetList": {"description": "Widgets", "content": {"application/json; charset=utf-8": {"schema": {"$ref": "#/components/schemas/widgetResult"}}}}
+    }
+  }
+}

@@ -1,0 +1,60 @@
+notice: |
+  Derived from the Mini API description (example).
+
+header:
+  spec: "https://dadl.ai/spec/dadl-spec-v0.2.md"
+  # A comment in the header stays in the output.
+  source_name: "Mini API"
+  backend:
+    name: mini
+    type: rest
+    base_url: https://api.example.com/v1
+    description: "Mini API for converter tests"
+    auth:
+      type: bearer
+      credential: mini_token
+    defaults:
+      headers:
+        X-Client: openapi2dadl-test
+      pagination:
+        strategy: page
+        request:
+          page_param: page
+          limit_param: per_page
+        behavior: expose
+      response:
+        result_path: "$.result"
+
+filters:
+  deprecated: true
+  extensions:
+    x-availability: [beta]
+    x-hidden: [true]
+  paths:
+    - "/{scope}/*"
+
+scope:
+  - group: "widgets"
+  - group: "gadgets*"
+  - group: "zones.*"
+  - path: "/accounts/{account_id}/widgets/{widget_id}/script"
+
+naming:
+  group_extension: x-sdk-group
+  method_extension: x-sdk-method
+
+envelope_property: result
+
+pagination:
+  - when_query: [page]
+    inherit: true
+  - when_query: [cursor]
+    config:
+      strategy: cursor
+      request:
+        cursor_param: cursor
+        limit_param: per_page
+      response:
+        next_cursor: "$.result_info.cursor"
+      behavior: expose
+    keep_envelope: true

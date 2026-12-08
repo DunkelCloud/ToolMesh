@@ -184,7 +184,8 @@ authorization and pre-execution checks (`CheckChild`), kit included.
 toolmesh/
 ├── cmd/
 │   ├── toolmesh/       # Main entrypoint (MCP Server) and `toolmesh proof`
-│   └── lint-dadl/      # CLI: Validate DADL composite files
+│   ├── lint-dadl/      # CLI: Validate DADL composite files
+│   └── openapi2dadl/   # CLI: Convert an OpenAPI document into a DADL
 ├── internal/
 │   ├── mcp/            # MCP Server (Streamable HTTP + STDIO)
 │   ├── backend/        # ToolBackend interface + MCPAdapter

@@ -261,6 +261,18 @@ for the full narrative and details.
 
 ### Added
 
+- `openapi2dadl` converts an OpenAPI 3.x document into a DADL file, for
+  APIs too large to describe by hand. A profile per API sets the head of
+  the file (auth, defaults, setup), filters (deprecated, beta, paths), the
+  scope, where SDK names are, and how pagination and the response envelope
+  look. Names come from SDK extensions or the path, do not depend on the
+  scope, and resolve collisions by a fixed priority. No
+  parameter defaults are copied, read-only body properties are left out,
+  and every file is loaded with ToolMesh's own parser before it is written.
+  A coverage report lists what was generated, filtered and left out, and
+  why. `-check` fails when a checked-in output is not up to date. The
+  Cloudflare example in `cmd/openapi2dadl/examples/cloudflare` converts 198
+  of about 4,000 operations; see ADR-0009 for the rules and their limits.
 - `AUDIT_STORE` takes both stores at once, comma-separated: with
   `log,sqlite` every audit entry is a log line for a log pipeline and a row
   in `data/audit.db` that queries find. A store that fails to write an

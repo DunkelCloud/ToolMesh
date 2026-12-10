@@ -11,6 +11,75 @@ for the full narrative and details.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-11
+
+**Behavior change:** a failed tool call in `execute_code` throws a
+`ToolError` where it returned a value, and an uncaught one ends the script.
+A script or stored prompt that tests the result of a failed call
+(`if (r.error)`, `r === undefined`, a text starting with `Error:`) needs
+`try`/`catch` around the call. `TOOLMESH_CODE_ON_ERROR=return` keeps the
+old behavior for an instance, the argument `on_error` of `execute_code`
+for one run. See the first entry under Changed (BREAKING).
+
+**Behavior change:** this release refuses configuration that 0.6.0 loaded.
+A `backends.yaml` in which two entries share a `name` stops ToolMesh at
+startup; remove or rename all but one of them before you upgrade (see
+Changed). A DADL is refused when a parameter has no `type` of the DADL
+schema or a `default` that does not fit its type, when a tool path has a
+`{placeholder}` after `?` or `#`, when `defaults.response` declares
+`redact` while a tool's own response is `binary` or `type: file_url`, or
+when the array default of a query parameter cannot be sent as one pair per
+element. No DADL in the registry has such a parameter or path. See
+Security, Changed and Fixed.
+
+**Behavior change:** the endpoints refuse requests that 0.6.0 answered.
+With `TOOLMESH_CORS_ORIGINS` set, `/mcp` answers `403` to a request whose
+`Origin` is outside the list, and it answers `400` to an
+`MCP-Protocol-Version` header that names a revision ToolMesh does not know.
+A bearer credential that is the key of an approver is refused at `/mcp`.
+Tokens without a credential fingerprint, as versions before v0.6.0 issued
+them, are refused; clients that still hold one sign in once more. A
+registration at `/register` beyond the new size limits gets `400`, and
+`/revoke` answers one client address at most 60 times a minute, then `429`.
+See Security and Changed.
+
+**Behavior change:** tool calls that 0.6.0 sent or passed on now fail. A
+path parameter value is refused before a request is sent when it contains
+`;`, a backslash or a control character, holds `.` or `..` between two
+`/`, has a `/` with an empty part beside it, or breaks one of these rules
+once percent-decoded (`%2e%2e`, `..%3B`); so is a call whose path values
+turn a relative tool path into an absolute URL. A non-binary REST response
+body over `options.max_response_size` (10 MB unless set) fails the call
+with `response_too_large` instead of being cut off and returned as a
+result. A `3xx` that ToolMesh does not follow fails a tool without an
+`errors` block with `unexpected_status`, and a `response.transform` or
+`result_path` that cannot be compiled fails its tool with
+`invalid_transform`; both were passed on as results. In `execute_code`,
+arguments that JSON cannot carry, such as `NaN` or a `BigInt`, are refused
+before the gate, and the limit of 50 tool calls ends a script that catches
+errors too. See Security and Fixed.
+
+**Behavior change:** scripts run in a process of their own. Every run of
+`execute_code` and every call of a composite or unit tool starts a process
+from ToolMesh's own binary, with a memory limit of 512 MB unless
+`TOOLMESH_CODE_MEMORY_LIMIT` sets another. Starting it takes about 30 ms on
+Linux, and in a container with a memory limit these processes count
+against it. ToolMesh must be able to start its own binary and says so in
+the log at startup when it cannot. See the first entry under Changed.
+
+**Behavior change:** what clients and APIs see changes in four more places.
+`tools/list` carries MCP behavior hints, so a client that asks its user
+before every tool not marked read-only no longer asks before
+`discover_tools`, `tell_me_my_rights` and the `read` tools under
+`expose_tools`; `TOOLMESH_ACCESS_ANNOTATIONS` sets the hints per access
+class (see Tool annotations under Added). An `array` query parameter goes
+out as one pair per element (`ids=7&ids=9`), no longer as one value in Go
+notation. The first retry of a REST call waits `initial_delay`, and
+`max_retries` is the number of retries, so a call that keeps failing sends
+one request fewer. The example for `TOOLMESH_TRUSTED_PROXIES` no longer
+lists the Compose network; if your setting follows the old example, change
+it (see Security).
+
 ### Changed (BREAKING)
 
 - **A failed tool call in `execute_code` throws.** Until now it resolved to a

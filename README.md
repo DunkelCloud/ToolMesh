@@ -64,7 +64,7 @@ tools:
       state: { type: string, in: query }
 ```
 
-The file also declares how the API authenticates (bearer token, API key, OAuth2, session login, [AWS Signature Version 4](docs/configuration.md#aws-signature-version-4) for S3 and the stores that speak its API), how it pages, when to retry, whether it answers in XML ([converted to JSON](docs/configuration.md#xml-responses), as for S3, IAM and STS) and whether it takes large files in chunks ([resumable uploads](docs/configuration.md#resumable-uploads), as YouTube and Drive do). ToolMesh does the HTTP work. The [DADL registry](https://dadl.ai/browse) has descriptions for 36 APIs; for others, ask an LLM that knows the [DADL spec](https://dadl.ai/spec/dadl-spec-v0.2) and test the result against the real API.
+The file also declares how the API authenticates (bearer token, API key, OAuth2, session login, [AWS Signature Version 4](docs/configuration.md#aws-signature-version-4) for S3 and the stores that speak its API), how it pages, when to retry, whether it answers in XML ([converted to JSON](docs/configuration.md#xml-responses), as for S3, IAM and STS) and whether it takes large files in chunks ([resumable uploads](docs/configuration.md#resumable-uploads), as YouTube and Drive do). ToolMesh does the HTTP work. The [DADL registry](https://dadl.ai/browse) holds descriptions that are ready to use; for an API it does not have, ask an LLM that knows the [DADL spec](https://dadl.ai/spec/dadl-spec-v0.2) and test the result against the real API.
 
 In Code Mode the model calls these tools from JavaScript:
 
@@ -83,7 +83,7 @@ The script runs in a sandbox (goja), in a process of its own with a memory and a
 
 ToolMesh is at version 0.x. A minor release can still change the configuration; the [changelog](CHANGELOG.md) lists under *Changed* and *Deprecated* what an operator has to adjust.
 
-`docker compose up` pulls the latest release (`ghcr.io/dunkelcloud/toolmesh:latest`, at present v0.6.0). This README describes `main`; when `main` is ahead of the latest release, this section names what the release does not have yet. At present that is the credentials of users (`user_credentials` in `backends.yaml` and the page `/credentials`), built-in TLS (`TOOLMESH_TLS_ACME`, `TOOLMESH_TLS_CERT`), MCP revision 2026-07-28 (the release speaks the revisions up to 2025-11-25), commands over SSH (`transport: ssh`), OAuth clients that name themselves by a client ID metadata document (with the release, every client registers at `/register`), upload URLs of the file broker (`create_upload_url`) and the anchoring of signed approvals (`toolmesh proof`).
+`docker compose up` pulls the latest release (`ghcr.io/dunkelcloud/toolmesh:latest`, at present v0.7.0). This README describes `main`; when `main` is ahead of the latest release, this section names what the release does not have yet.
 
 ## Getting started
 
@@ -396,7 +396,7 @@ To run your own build with Compose, see `docker-compose.override.yml.example`.
 
 ToolMesh is built and maintained by [Axel Dunkel](https://github.com/axeldunkel) at [Dunkel Cloud GmbH](https://dunkel.cloud), a German company that has run cloud and edge infrastructure for businesses for years. ToolMesh and DADL grew out of that work and run in our own stack, and the people who answer `security@dunkel.cloud` write the code.
 
-The [DADL registry](https://dadl.ai/browse) holds 36 API descriptions with about 4,500 tools, from 3 tools for YouTube video metadata to 608 tools for NetBox DCIM/IPAM. Each shows how much of its API it covers, in percent.
+The [DADL registry](https://dadl.ai/browse) holds 40 API descriptions with 4,889 tools, composites included (as of 2026-12-10; [registry.json](https://www.dadl.ai/registry.json) has the current numbers), from 3 tools and a composite for YouTube video metadata to 608 tools for NetBox DCIM/IPAM. Each shows how much of its API it covers, in percent.
 
 - Website: [toolmesh.io](https://www.toolmesh.io/)
 - DADL spec and registry: [dadl.ai](https://dadl.ai)

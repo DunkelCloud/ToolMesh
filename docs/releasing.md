@@ -19,15 +19,37 @@ tag on `main` plus the artifacts that hang off it.
 4. The tag push triggers two workflows:
    - `.github/workflows/docker.yml` publishes `ghcr.io/dunkelcloud/toolmesh`
      with the tags `X.Y.Z`, `X.Y`, and `latest` (no `v` prefix —
-     `docker/metadata-action` strips it).
+     `docker/metadata-action` strips it), signs it and attests its build
+     provenance (see [Image signatures](#image-signatures)).
    - `.github/workflows/mcp-registry.yml` waits for that image and then
      publishes version `X.Y.Z` to the MCP registry (below).
 
    Check both runs under *Actions*, and verify the image with
-   `docker pull ghcr.io/dunkelcloud/toolmesh:X.Y.Z` before announcing it.
+   `docker pull ghcr.io/dunkelcloud/toolmesh:X.Y.Z` and the two commands in
+   the README section
+   [Verifying the image](../README.md#verifying-the-image) before announcing
+   it.
 5. Create the GitHub release for the tag: title `vX.Y.Z — <user-visible
    focus>`, body from the CHANGELOG section, behavior and breaking changes
    first, and the image tags that actually exist.
+
+## Image signatures
+
+For every push to `main` (image `dev`) and every `v*` tag, the Docker
+workflow signs the pushed image index keyless with cosign and creates a SLSA
+build provenance attestation with `actions/attest`. Both use the workflow's
+OIDC token, so there is no signing key to keep. The certificate names the
+workflow file and the ref, `refs/tags/vX.Y.Z` or `refs/heads/main`, which is
+what the commands in the README check. PR images are not signed.
+
+The attestation is stored on GitHub and, like the signature, as an OCI
+referrer of the image digest. ghcr.io has no referrers API, so each referrer
+is an untagged package version, listed in an index tagged
+`sha256-<digest>`. The platform manifests of the multi-arch image are
+untagged package versions as well. Never delete untagged versions or
+`sha256-*` tags of the package, by hand or in a cleanup job: that breaks
+pulls and verification of released images. The cleanup job in the Docker
+workflow deletes only the version tagged `pr-<number>` of a closed PR.
 
 ## MCP registry
 

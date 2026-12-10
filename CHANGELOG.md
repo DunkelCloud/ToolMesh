@@ -261,6 +261,10 @@ for the full narrative and details.
 
 ### Added
 
+- The container images on ghcr.io are signed keyless with Sigstore cosign
+  and carry a SLSA build provenance attestation. The README section
+  "Verifying the image" shows how to check both. Images of 0.6.0 and
+  earlier are not signed.
 - `openapi2dadl` converts an OpenAPI 3.x document into a DADL file, for
   APIs too large to describe by hand. A profile per API sets the head of
   the file (auth, defaults, setup), filters (deprecated, beta, paths), the

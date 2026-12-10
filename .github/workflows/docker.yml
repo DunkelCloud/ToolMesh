@@ -21,6 +21,12 @@ jobs:
     # Skip build when a PR is closed without merging (cleanup job handles deletion)
     if: github.event.action != 'closed'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # OIDC token for keyless signing (Sigstore Fulcio)
+      attestations: write # store the provenance attestation on GitHub
+      artifact-metadata: write # storage record linking the attestation to ghcr.io
     steps:
       - uses: actions/checkout@v6
 
@@ -51,6 +57,7 @@ jobs:
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
 
       - uses: docker/build-push-action@v6
+        id: build
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -63,7 +70,46 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  # Delete PR image when PR is merged or closed
+      # Release and dev images are signed and attested; PR images are not.
+      # A PR image is deleted when its PR closes, its signature and attestation
+      # would stay behind, and PRs from forks get no OIDC token. Both land as
+      # OCI referrers of the pushed index digest: ghcr.io has no referrers API,
+      # so each is an untagged manifest listed in the index tagged
+      # sha256-<digest>. Verification: README, "Verifying the image".
+      - name: Image name
+        if: github.event_name == 'push'
+        id: image
+        # OCI references are lowercase; github.repository is not.
+        run: echo "name=${REGISTRY}/${IMAGE_NAME,,}" >> "${GITHUB_OUTPUT}"
+
+      - uses: sigstore/cosign-installer@v4.1.4
+        if: github.event_name == 'push'
+        with:
+          # 3.1.6 fixes checks of `cosign verify`; sign with the release the
+          # README asks for to verify.
+          cosign-release: 'v3.1.6'
+
+      - name: Sign image
+        if: github.event_name == 'push'
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      - name: Attest build provenance
+        if: github.event_name == 'push'
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  # Delete PR image when PR is merged or closed. It deletes the one package
+  # version tagged pr-<number> and nothing else. Never widen it to untagged
+  # versions: the platform manifests of every multi-arch image, and the
+  # signatures and attestations of release and dev images, are untagged
+  # package versions on ghcr.io, and deleting them breaks pulls and
+  # verification of released images.
   cleanup:
     if: github.event_name == 'pull_request' && github.event.action == 'closed'
     runs-on: ubuntu-latest

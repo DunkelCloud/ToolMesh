@@ -367,7 +367,7 @@ With [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 3.1.
 
 ```bash
 cosign verify ghcr.io/dunkelcloud/toolmesh:<version> \
-  --certificate-identity-regexp '^https://github\.com/DunkelCloud/ToolMesh/\.github/workflows/docker\.yml@refs/tags/v' \
+  --certificate-identity-regexp '^https://github[.]com/DunkelCloud/ToolMesh/[.]github/workflows/docker[.]yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 

@@ -63,6 +63,20 @@ func mustSetup(t *testing.T, cfg *config.Config, priorState bool) *authzSetup {
 	return s
 }
 
+// mustSetupLogged is mustSetup with the log kept, for tests that wait for
+// what the watcher of the authz config file logs and print the log when they
+// fail.
+func mustSetupLogged(t *testing.T, cfg *config.Config, priorState bool) (*authzSetup, *syncBuffer) {
+	t.Helper()
+	logs := &syncBuffer{}
+	s, err := setupAuthz(context.Background(), cfg, priorState, slog.New(slog.NewTextHandler(logs, nil)))
+	if err != nil {
+		t.Fatalf("setupAuthz: %v", err)
+	}
+	t.Cleanup(s.close)
+	return s, logs
+}
+
 func allowed(t *testing.T, s *authzSetup, req authz.Request) bool {
 	t.Helper()
 	ok, err := s.authorizer.Check(context.Background(), req)
@@ -72,9 +86,32 @@ func allowed(t *testing.T, s *authzSetup, req authz.Request) bool {
 	return ok
 }
 
+// writeFile writes content to path the way os.WriteFile does: it truncates
+// the file and then writes. A watcher that polls path in between reads an
+// empty file and applies it. A test that waits for a valid content to apply
+// is not affected, since the next poll applies the content. A content the
+// watcher is to refuse is added with appendFile instead.
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// appendFile adds content to the end of the file at path in one write, so
+// that a watcher that polls path reads the file as it was or with all of
+// content, and never an empty one.
+func appendFile(t *testing.T, path, content string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600) //nolint:gosec // G304: a path in the test's temporary directory
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString(content)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 }
@@ -200,7 +237,7 @@ func TestSetupAuthz_DisabledAndExternal(t *testing.T) {
 
 func TestWatchAuthzConfig_AppliesCreateChangeDelete(t *testing.T) {
 	cfg := authzTestConfig(t)
-	s := mustSetup(t, cfg, false)
+	s, logs := mustSetupLogged(t, cfg, false)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -212,7 +249,7 @@ func TestWatchAuthzConfig_AppliesCreateChangeDelete(t *testing.T) {
 		deadline := time.Now().Add(5 * time.Second)
 		for allowed(t, s, bob) != want {
 			if time.Now().After(deadline) {
-				t.Fatalf("%s: allowed stayed %v", what, !want)
+				t.Fatalf("%s: allowed stayed %v; the log:\n%s", what, !want, logs.String())
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
@@ -222,10 +259,16 @@ func TestWatchAuthzConfig_AppliesCreateChangeDelete(t *testing.T) {
 	writeFile(t, cfg.AuthzConfigPath, "grants:\n  - plan: pro\n    backends: [github]\n")
 	eventually(true, "after the file was created")
 
-	// A file that does not parse keeps the grants in place.
-	writeFile(t, cfg.AuthzConfigPath, "grants:\n  - plan: pro\n")
-	time.Sleep(100 * time.Millisecond)
-	eventually(true, "after the file became invalid")
+	// A file with an invalid grant keeps the grants in place. The grant is
+	// appended rather than written with writeFile: a poll that read the file
+	// empty would apply it as a file without grants, and refusing the invalid
+	// file after it would keep that. The log tells when the watcher has
+	// refused the file.
+	appendFile(t, cfg.AuthzConfigPath, "  - plan: pro\n")
+	logs.waitFor(t, "authz config: grant 2")
+	if !allowed(t, s, bob) {
+		t.Fatalf("after the file became invalid: the grant is gone; the log:\n%s", logs.String())
+	}
 
 	writeFile(t, cfg.AuthzConfigPath, "grants:\n  - plan: pro\n    backends: [deepl]\n")
 	eventually(false, "after the grant was changed")
@@ -269,7 +312,7 @@ func (c *capturingAudit) Healthy(context.Context) error { return nil }
 func TestWatchAuthzConfig_Denies(t *testing.T) {
 	cfg := authzTestConfig(t)
 	writeFile(t, cfg.AuthzConfigPath, "preset: team\ndenies:\n  - user: owner\n    tools: [github_x]\n")
-	s := mustSetup(t, cfg, false)
+	s, logs := mustSetupLogged(t, cfg, false)
 	if len(s.policy.Denies) != 1 {
 		t.Fatalf("policy denies = %v, want 1", s.policy.Denies)
 	}
@@ -288,7 +331,7 @@ func TestWatchAuthzConfig_Denies(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for !allowed(t, s, owner) {
 		if time.Now().After(deadline) {
-			t.Fatal("deny still in effect after it was removed from the file")
+			t.Fatalf("deny still in effect after it was removed from the file; the log:\n%s", logs.String())
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

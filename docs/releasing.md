@@ -19,8 +19,9 @@ tag on `main` plus the artifacts that hang off it.
 4. The tag push triggers two workflows:
    - `.github/workflows/docker.yml` publishes `ghcr.io/dunkelcloud/toolmesh`
      with the tags `X.Y.Z`, `X.Y`, and `latest` (no `v` prefix —
-     `docker/metadata-action` strips it), signs it and attests its build
-     provenance (see [Image signatures](#image-signatures)).
+     `docker/metadata-action` strips it) in its job `build`. Its job `sign`
+     then signs the image and attests its build provenance (see
+     [Image signatures](#image-signatures)).
    - `.github/workflows/mcp-registry.yml` waits for that image and then
      publishes version `X.Y.Z` to the MCP registry (below).
 
@@ -28,7 +29,10 @@ tag on `main` plus the artifacts that hang off it.
    `docker pull ghcr.io/dunkelcloud/toolmesh:X.Y.Z` and the two commands in
    the README section
    [Verifying the image](../README.md#verifying-the-image) before announcing
-   it.
+   it. If `build` succeeded and `sign` failed, the image is published but
+   its signature, its attestation or both are missing: re-run the failed
+   job, not the whole run (see
+   [When the signing job failed](#when-the-signing-job-failed)).
 5. Create the GitHub release for the tag: title `vX.Y.Z — <user-visible
    focus>`, body from the CHANGELOG section, behavior and breaking changes
    first, and the image tags that actually exist.
@@ -41,6 +45,30 @@ build provenance attestation with `actions/attest`. Both use the workflow's
 OIDC token, so there is no signing key to keep. The certificate names the
 workflow file and the ref, `refs/tags/vX.Y.Z` or `refs/heads/main`, which is
 what the commands in the README check. PR images are not signed.
+
+Signing and attesting run in a job of their own, `sign`, after the job
+`build` has pushed the image; `build` passes it the image name and the
+digest of the pushed index. Both steps write an entry to Sigstore's public
+transparency log and fail when the log refuses it. The job therefore tries
+`cosign sign` up to five times, with pauses of 30 to 120 seconds, and the
+attestation a second time after two minutes.
+
+### When the signing job failed
+
+The image and its tags are published and stay as they are; the signature,
+the attestation or both are missing. Look at
+[status.sigstore.dev](https://status.sigstore.dev) first: while an incident
+lasts there, another attempt fails the same way. Then open the run under
+*Actions* and choose *Re-run jobs* → *Re-run failed jobs*, or run
+`gh run rerun <run-id> --failed`. That runs `sign` alone, with the image
+name and the digest of the earlier `build`, and for the same ref, so the
+certificate is the one the commands in the README expect. An image that
+already carries the signature is not signed again; the job then only adds
+the attestation.
+
+Do not choose *Re-run all jobs*: that builds again, and the tags `X.Y.Z`,
+`X.Y` and `latest` move to a new digest. GitHub offers a re-run for 30 days
+after the run started.
 
 The attestation is stored on GitHub and, like the signature, as an OCI
 referrer of the image digest. ghcr.io has no referrers API, so each referrer

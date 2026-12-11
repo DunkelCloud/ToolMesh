@@ -24,9 +24,9 @@ jobs:
     permissions:
       contents: read
       packages: write
-      id-token: write # OIDC token for keyless signing (Sigstore Fulcio)
-      attestations: write # store the provenance attestation on GitHub
-      artifact-metadata: write # storage record linking the attestation to ghcr.io
+    outputs:
+      image: ${{ steps.image.outputs.name }}
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v6
 
@@ -70,38 +70,106 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # Release and dev images are signed and attested; PR images are not.
-      # A PR image is deleted when its PR closes, its signature and attestation
-      # would stay behind, and PRs from forks get no OIDC token. Both land as
-      # OCI referrers of the pushed index digest: ghcr.io has no referrers API,
-      # so each is an untagged manifest listed in the index tagged
-      # sha256-<digest>. Verification: README, "Verifying the image".
       - name: Image name
-        if: github.event_name == 'push'
         id: image
         # OCI references are lowercase; github.repository is not.
         run: echo "name=${REGISTRY}/${IMAGE_NAME,,}" >> "${GITHUB_OUTPUT}"
 
+  # Release and dev images are signed and attested; PR images are not.
+  # A PR image is deleted when its PR closes, its signature and attestation
+  # would stay behind, and PRs from forks get no OIDC token. Both land as
+  # OCI referrers of the pushed index digest: ghcr.io has no referrers API,
+  # so each is an untagged manifest listed in the index tagged
+  # sha256-<digest>. Verification: README, "Verifying the image".
+  #
+  # Signing is a job of its own so that it can be repeated without building
+  # again: "Re-run failed jobs" runs it alone, with the image name and the
+  # digest of the earlier build, and the tags keep their digest. The signing
+  # certificate names the workflow file and the ref, not the job.
+  sign:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write # push the signature and the attestation to ghcr.io
+      id-token: write # OIDC token for keyless signing (Sigstore Fulcio)
+      attestations: write # store the provenance attestation on GitHub
+      artifact-metadata: write # storage record linking the attestation to ghcr.io
+    env:
+      IMAGE: ${{ needs.build.outputs.image }}
+      DIGEST: ${{ needs.build.outputs.digest }}
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - uses: sigstore/cosign-installer@v4.1.4
-        if: github.event_name == 'push'
         with:
           # 3.1.6 fixes checks of `cosign verify`; sign with the release the
           # README asks for to verify.
           cosign-release: 'v3.1.6'
 
+      # cosign gives up within seconds when Sigstore's transparency log
+      # refuses an upload, so the step tries again after a pause and stops at
+      # the first success. An image that already carries a signature of this
+      # workflow and ref is left alone: a re-run of this job after a failed
+      # attestation does not sign a second time.
       - name: Sign image
-        if: github.event_name == 'push'
-        env:
-          IMAGE: ${{ steps.image.outputs.name }}
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+        run: |
+          if [ -z "${IMAGE}" ] || [ -z "${DIGEST}" ]; then
+            echo "::error::The build job passed on no image name or no digest."
+            exit 1
+          fi
+          image="${IMAGE}@${DIGEST}"
+          identity="https://github.com/${GITHUB_WORKFLOW_REF}"
 
+          if cosign verify "${image}" \
+            --certificate-identity "${identity}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            > /dev/null 2>&1; then
+            echo "${image} is already signed by ${identity}."
+            exit 0
+          fi
+
+          attempts=5
+          for attempt in $(seq 1 "${attempts}"); do
+            if cosign sign --yes "${image}"; then
+              exit 0
+            fi
+            if [ "${attempt}" -lt "${attempts}" ]; then
+              pause=$((attempt * 30))
+              echo "::warning::cosign sign failed, attempt ${attempt} of ${attempts}. Next attempt in ${pause} s."
+              sleep "${pause}"
+            fi
+          done
+          echo "::error::cosign sign failed ${attempts} times."
+          exit 1
+
+      # actions/attest retries each request to Sigstore three times, all
+      # within about ten seconds, and has no input to change that. A second
+      # run of the action after a pause covers a longer failure of the
+      # transparency log.
       - name: Attest build provenance
-        if: github.event_name == 'push'
+        id: attest
+        continue-on-error: true
         uses: actions/attest@v4
         with:
-          subject-name: ${{ steps.image.outputs.name }}
-          subject-digest: ${{ steps.build.outputs.digest }}
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ env.DIGEST }}
+          push-to-registry: true
+
+      - name: Pause before the second attestation attempt
+        if: steps.attest.outcome == 'failure'
+        run: sleep 120
+
+      - name: Attest build provenance (second attempt)
+        if: steps.attest.outcome == 'failure'
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ env.DIGEST }}
           push-to-registry: true
 
   # Delete PR image when PR is merged or closed. It deletes the one package

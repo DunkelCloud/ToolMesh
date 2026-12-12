@@ -11,6 +11,18 @@ for the full narrative and details.
 
 ## [Unreleased]
 
+### Changed
+
+- The MCP registry entry (`server.json`) lists ToolMesh as a container image
+  that its operator runs: a package of type `oci`,
+  `ghcr.io/dunkelcloud/toolmesh:<version>`, with the `docker run` arguments
+  of a first start. It no longer lists a remote endpoint with a placeholder
+  host, which directories built from the registry showed as a service hosted
+  by the publisher whose endpoint does not answer. The entry also carries the
+  title `ToolMesh` and a link to the website. The image has the label
+  `io.modelcontextprotocol.server.name`, by which the registry checks that
+  the image belongs to the entry.
+
 ## [0.7.0] - 2026-12-11
 
 **Behavior change:** a failed tool call in `execute_code` throws a

@@ -89,6 +89,28 @@ equal the release version without the `v` prefix, and the entry with
 registry publishes it verbatim. The committed `version` is only the last
 published one; the workflow overwrites it from the tag.
 
+The listing describes ToolMesh as software its operator runs. It has one
+package of type `oci`, the image `ghcr.io/dunkelcloud/toolmesh:X.Y.Z`, with
+the `docker run` arguments of a first start (the MCP port published on
+`127.0.0.1:8123`, an API key the operator chooses in `TOOLMESH_API_KEY`, and
+`TOOLMESH_ISSUER` set to that address) and the endpoint that start answers
+on, `http://localhost:8123/mcp`. Such an instance has no backends yet; the
+website the listing links to describes the setup with Docker Compose.
+
+The listing has no `remotes` entry. The registry reserves `remotes` for
+endpoints that are publicly reachable at the listed URL, and directories
+built from the registry present such an entry as a service hosted by the
+publisher and probe its URL. Up to v0.7.0 the listing had a remote with a
+placeholder host, and such directories showed ToolMesh as hosted, with an
+endpoint that does not answer.
+
+An OCI package has no version field: the tag in `identifier` is the version,
+and the workflow writes it together with `version`. The registry accepts the
+image only as a package of the server whose name it carries in the label
+`io.modelcontextprotocol.server.name`. It pulls the image anonymously on
+publish and compares the label with `name` in `server.json`. The `Dockerfile`
+sets the label; change the two together.
+
 ### Automated publish on tag push
 
 `.github/workflows/mcp-registry.yml` runs on every `v*` tag push and
@@ -100,8 +122,9 @@ published one; the workflow overwrites it from the tag.
    runs in parallel on the same push, and the registry must never advertise a
    version whose image does not exist;
 3. installs a pinned `mcp-publisher` (version and SHA-256 sit together at the
-   top of the job), writes the version into `server.json`, validates it,
-   authenticates with `mcp-publisher login github-oidc`, and publishes;
+   top of the job), writes the version into `server.json` (the field `version`
+   and the tag of the image in `packages`), validates it, authenticates with
+   `mcp-publisher login github-oidc`, and publishes;
 4. reads the entry back from the registry API and fails if the version is not
    listed (listed but not `isLatest` only warns).
 
@@ -117,7 +140,9 @@ a local publish under `io.github.DunkelCloud/*` was refused with 403.
 If the tag-triggered run failed, or a version has to be published later, run
 the same workflow by hand: *Actions* → *MCP Registry* → *Run workflow* on
 `main`, with the version (without `v`) as input. The image for that version
-must already exist on ghcr.io.
+must already exist on ghcr.io and carry the label
+`io.modelcontextprotocol.server.name`; the images of v0.7.0 and older do not,
+so those versions cannot be published again with the present `server.json`.
 
 ### Manual publish (fallback)
 
@@ -126,7 +151,7 @@ namespace (see above). From the repository root:
 
 ```bash
 mcp-publisher login github                # device flow; registry tokens are short-lived
-jq --arg v X.Y.Z '.version = $v' server.json > server.json.tmp && mv server.json.tmp server.json
+jq --arg v X.Y.Z '.version = $v | .packages[0].identifier = "ghcr.io/dunkelcloud/toolmesh:\($v)"' server.json > server.json.tmp && mv server.json.tmp server.json
 mcp-publisher validate
 mcp-publisher publish
 curl -s "https://registry.modelcontextprotocol.io/v0/servers/io.github.DunkelCloud%2Ftoolmesh/versions" \

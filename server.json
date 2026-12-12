@@ -1,32 +1,52 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.DunkelCloud/toolmesh",
+  "title": "ToolMesh",
   "description": "Self-hosted MCP gateway. Turn any REST API into MCP tools via YAML (DADL). Authz, audit, policies.",
   "repository": {
     "url": "https://github.com/DunkelCloud/ToolMesh",
     "source": "github"
   },
+  "websiteUrl": "https://www.toolmesh.io/",
   "version": "0.7.0",
-  "remotes": [
+  "packages": [
     {
-      "type": "streamable-http",
-      "url": "https://{host}:8123/mcp",
-      "variables": {
-        "host": {
-          "description": "Hostname or IP of your ToolMesh instance",
-          "isRequired": true,
-          "format": "string",
-          "placeholder": "toolmesh.example.com"
-        }
-      },
-      "headers": [
+      "registryType": "oci",
+      "identifier": "ghcr.io/dunkelcloud/toolmesh:0.7.0",
+      "runtimeHint": "docker",
+      "runtimeArguments": [
         {
-          "name": "Authorization",
-          "description": "Bearer token: ToolMesh API key or OAuth access token. ToolMesh rejects every request without credentials.",
-          "isRequired": false,
-          "isSecret": true
+          "type": "named",
+          "name": "-p",
+          "description": "Publish the MCP endpoint of the container on port 8123 of this host, on the loopback interface only.",
+          "value": "127.0.0.1:8123:8080"
         }
-      ]
+      ],
+      "environmentVariables": [
+        {
+          "name": "TOOLMESH_API_KEY",
+          "description": "API key that MCP clients present as a bearer token. Choose a long random value. ToolMesh rejects every request without credentials.",
+          "isRequired": true,
+          "isSecret": true
+        },
+        {
+          "name": "TOOLMESH_ISSUER",
+          "description": "Address under which clients reach this instance. ToolMesh puts it into its OAuth metadata, the 401 challenge of the endpoint and upload URLs.",
+          "value": "http://localhost:8123/"
+        }
+      ],
+      "transport": {
+        "type": "streamable-http",
+        "url": "http://localhost:8123/mcp",
+        "headers": [
+          {
+            "name": "Authorization",
+            "description": "Bearer token: the value of TOOLMESH_API_KEY, as in \"Bearer <key>\".",
+            "isRequired": true,
+            "isSecret": true
+          }
+        ]
+      }
     }
   ]
 }

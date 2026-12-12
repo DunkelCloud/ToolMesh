@@ -11,6 +11,13 @@ name: MCP Registry
 # The job waits until the Docker workflow — which runs in parallel on the same
 # tag push — has pushed the image with the same version: the registry must
 # never advertise a version whose image does not exist.
+#
+# server.json lists ToolMesh as that image (a package of type oci), not as a
+# remote endpoint: every instance is run by its operator. On publish the
+# registry pulls the image anonymously and accepts it only if it carries the
+# label io.modelcontextprotocol.server.name with the server name; the
+# Dockerfile sets it. An image built before that label existed (0.7.0 and
+# older) cannot be published with this file.
 
 on:
   push:
@@ -93,8 +100,19 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          jq --arg v "${VERSION}" '.version = $v' server.json > server.json.tmp
+          # The listing names the release twice: as the version of the server
+          # and as the tag of the image that is its package. An OCI package
+          # has no version field of its own; the registry reads the tag.
+          jq --arg v "${VERSION}" --arg image "ghcr.io/${IMAGE_PATH}" '
+            .version = $v
+            | (.packages[] | select(.registryType == "oci") | .identifier) = "\($image):\($v)"
+          ' server.json > server.json.tmp
           mv server.json.tmp server.json
+          if ! jq -e --arg id "ghcr.io/${IMAGE_PATH}:${VERSION}" \
+            '[.packages[]? | select(.registryType == "oci") | .identifier] == [$id]' server.json > /dev/null; then
+            echo "::error::server.json does not list exactly one OCI package ghcr.io/${IMAGE_PATH}:${VERSION}"
+            exit 1
+          fi
           ./mcp-publisher validate
 
       - name: Publish

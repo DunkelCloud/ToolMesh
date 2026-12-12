@@ -23,6 +23,11 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build \
 
 FROM scratch
 
+# Ownership proof for the official MCP registry: it accepts this image as a
+# package of the server named in server.json only when the image carries that
+# name in this label. Keep the value equal to "name" in server.json.
+LABEL io.modelcontextprotocol.server.name="io.github.DunkelCloud/toolmesh"
+
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=builder /toolmesh /toolmesh
 

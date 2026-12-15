@@ -109,6 +109,11 @@ func (s *FileUserStore) swap(to map[UserSlot]*userFileEntry) (map[UserSlot]*user
 		s.put(before)
 		return nil, err
 	}
+	for slot, e := range to {
+		if e == nil {
+			s.forget(slot)
+		}
+	}
 	return before, nil
 }
 

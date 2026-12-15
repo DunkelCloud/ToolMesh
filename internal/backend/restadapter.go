@@ -287,6 +287,20 @@ func NewRESTAdapter(spec *dadl.Spec, creds credentials.CredentialStore, logger *
 			return nil, &UserCredentialConfigError{Backend: spec.Backend.Name, Err: err}
 		}
 	}
+	// A refresh token that the API replaces with every token request needs
+	// a store that takes the new one (DADL spec §5.3). The credential store
+	// of the instance is read-only; the store for credentials of users is
+	// written at run time. A backend whose refresh token is not in a store
+	// that can be written is refused: it would work until its first token
+	// request and never again. That the store can be written is known from
+	// its kind; a data directory that turns out to be read-only shows with
+	// the first token request, which fails the call.
+	if name := spec.Backend.Auth.RotatingRefreshToken(); name != "" {
+		if userAccounts == nil || !userAccounts.CanRotate(name) {
+			return nil, &RefreshTokenStoreError{Backend: spec.Backend.Name, Credential: name, PerUser: userAccounts != nil && userAccounts.PerUser(name)}
+		}
+		auth.SetRefreshTokenStore(userAccounts)
+	}
 
 	// Each adapter gets its own transport with SSRF-safe dial hooks (H-4, M-19)
 	// and redirect validation (H-3). When AllowPrivateURL is set, IP checks are

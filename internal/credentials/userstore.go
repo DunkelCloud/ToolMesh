@@ -198,6 +198,10 @@ type FileUserStore struct {
 
 	mu      sync.RWMutex
 	entries map[UserSlot]userFileEntry
+
+	// rotation is what the store keeps for values an API replaces while
+	// ToolMesh runs (UserRotator).
+	rotation rotation
 }
 
 // NewFileUserStore opens the store in dataDir, creating the directory when
@@ -472,7 +476,22 @@ func (s *FileUserStore) save() error {
 		cleanup()
 		return fmt.Errorf("write user credentials: %w", err)
 	}
+	syncDir(filepath.Dir(s.path))
 	return nil
+}
+
+// syncDir asks the operating system to write the directory itself to disk,
+// so that a rename in it holds through a power loss. Without it the file
+// can be the earlier one after a crash, which for a value an API has
+// replaced is one that no longer works. Not every system can do this for a
+// directory; the file is in place either way, so a failure changes nothing.
+func syncDir(dir string) {
+	d, err := os.Open(dir) //nolint:gosec // the data directory of the store
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
 }
 
 // checkSlot refuses a slot with an empty or oversized part or an account
@@ -558,22 +577,21 @@ func unpadValue(padded []byte) (value string, ok bool) {
 	return string(padded[4 : 4+n]), true
 }
 
-// GetUser implements UserStore.
+// GetUser implements UserStore. A value an API has replaced is not
+// returned: the slot is brought to the value that replaces it first, and
+// the read fails with ErrUserCredentialSuperseded while that cannot be
+// written (see UserRotator).
 func (s *FileUserStore) GetUser(_ context.Context, slot UserSlot) (string, error) {
 	slot = slot.canonical()
 	// The lock is held while the value is opened: ChangeKey replaces the
 	// key the store runs on.
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	e, ok := s.entries[slot]
-	if !ok {
-		return "", fmt.Errorf("user credential %q of account %q at backend %q: %w", slot.Name, slot.Account, slot.Backend, ErrCredentialNotFound)
+	value, superseded, err := s.current(slot)
+	s.mu.RUnlock()
+	if err != nil || !superseded {
+		return value, err
 	}
-	value, ok := s.open(e, slot)
-	if !ok {
-		return "", fmt.Errorf("user credential %q of account %q at backend %q was stored under another key, is damaged or is not in the form this ToolMesh stores: %w", slot.Name, slot.Account, slot.Backend, ErrUserCredentialUnreadable)
-	}
-	return value, nil
+	return s.renewed(slot)
 }
 
 // PutUser implements UserStore.
@@ -621,6 +639,7 @@ func (s *FileUserStore) DeleteUser(_ context.Context, slot UserSlot) (bool, erro
 		s.entries[slot] = prev
 		return false, err
 	}
+	s.forget(slot)
 	return true, nil
 }
 

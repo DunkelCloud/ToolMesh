@@ -36,9 +36,11 @@ var implementedFeatures = map[string]bool{
 	"jwt_bearer":      true, // §5.3: RFC 7523 service-account flow
 	// §5.3: runtime renewal for setup-driven three-legged OAuth
 	"authorization_code": true,
-	"returns":            true, // §6.5: typed results in TS generation + descriptors
-	"deprecation":        true, // §6.7: deprecated/replaced_by markers
-	"health":             true, // §4.6: health check + synthetic health tool
+	// §5.3: a refresh token the API replaces with every token request
+	FeatureRefreshTokenRotation: true,
+	"returns":                   true, // §6.5: typed results in TS generation + descriptors
+	"deprecation":               true, // §6.7: deprecated/replaced_by markers
+	"health":                    true, // §4.6: health check + synthetic health tool
 	// ToolMesh extension: tool-level upload (resumable file uploads)
 	FeatureResumableUpload: true,
 	// ToolMesh extension: greedy path labels ({name+})
@@ -58,6 +60,52 @@ var implementedFeatures = map[string]bool{
 // either way; a file lists it to make such a version refuse it. A ToolMesh
 // extension: DADL spec v0.2 does not say how an array goes into a query.
 const FeatureArrayQuery = "array_query"
+
+// FeatureRefreshTokenRotation is the requires.features identifier a file
+// must list when its auth block declares rotates_refresh_token (spec §5.3,
+// §15.3). A runtime that did not know the declaration would go on sending
+// the stored refresh token after the API has replaced it, and lose the
+// credential with the first token request.
+const FeatureRefreshTokenRotation = "refresh_token_rotation"
+
+// listsRefreshTokenRotation reports whether the file lists
+// FeatureRefreshTokenRotation in requires.features.
+func listsRefreshTokenRotation(spec *Spec) bool {
+	return spec.Requires != nil && slices.Contains(spec.Requires.Features, FeatureRefreshTokenRotation)
+}
+
+// validateRefreshTokenRotation checks a declared rotates_refresh_token: it
+// belongs to the oauth2 flows that send a refresh token, and the file lists
+// FeatureRefreshTokenRotation in requires.features (spec §15.3: a feature
+// that is used is listed).
+func validateRefreshTokenRotation(spec *Spec) error {
+	auth := spec.Backend.Auth
+	if !auth.RotatesRefreshToken {
+		return nil
+	}
+	if !auth.sendsRefreshToken() {
+		return fmt.Errorf("auth.rotates_refresh_token needs auth.type oauth2 with flow %q or %q: no other auth sends a refresh token",
+			oauth2FlowRefreshToken, oauth2FlowAuthorizationCode)
+	}
+	if !listsRefreshTokenRotation(spec) {
+		return fmt.Errorf("auth declares rotates_refresh_token, so requires.features must list %q", FeatureRefreshTokenRotation)
+	}
+	return nil
+}
+
+// refreshTokenRotationWarnings reports a file that lists
+// FeatureRefreshTokenRotation without declaring rotates_refresh_token: true.
+// The spec allows that, so the file loads. But its author most likely meant
+// an API that replaces the refresh token, and a key that is misspelled or
+// has no value leaves the token treated as one that stays: the backend
+// then works until its first token request.
+func refreshTokenRotationWarnings(spec *Spec) []string {
+	if spec.Backend.Auth.RotatesRefreshToken || !listsRefreshTokenRotation(spec) {
+		return nil
+	}
+	return []string{fmt.Sprintf("requires.features lists %q, but auth does not declare rotates_refresh_token: true: "+
+		"the refresh token is treated as one the API does not replace", FeatureRefreshTokenRotation)}
+}
 
 // checkRequires enforces the file's requires block (DADL spec §15.3,
 // ADR-0003): a runtime that cannot satisfy every entry refuses to load the

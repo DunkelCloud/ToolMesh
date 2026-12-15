@@ -1643,11 +1643,138 @@ names the page (its full address when `TOOLMESH_ISSUER` is set or the page has
 [an address of its own](#where-the-page-is-served)). Nothing is
 sent to the API. The result carries the code `user_credential_missing`,
 `user_credential_unknown_account`, `user_credential_ambiguous_account`,
-`user_credential_incomplete` or `user_credential_unreadable`.
+`user_credential_incomplete` or `user_credential_unreadable`, and for a
+[refresh token that the API replaces](#refresh-tokens-that-the-api-replaces)
+also `user_credential_superseded`.
 
 OAuth2 access tokens, session tokens and the cookies of a session login are
 kept per user and account, never shared. Only the cookies of the login are
 kept for such sessions; a cookie that a tool response sets is not.
+
+### Refresh tokens that the API replaces
+
+Some OAuth2 APIs issue a new refresh token with every token request and no
+longer accept the one that was sent. A DADL says so with
+`rotates_refresh_token: true` in its auth block, for the flows `refresh_token`
+and `authorization_code`, and lists `refresh_token_rotation` under
+`requires.features`:
+
+```yaml
+requires:
+  features: [refresh_token_rotation]
+backend:
+  auth:
+    type: oauth2
+    flow: refresh_token
+    token_url: https://auth.example.com/oauth2/token
+    client_id_credential: books_client_id
+    client_secret_credential: books_client_secret
+    refresh_token_credential: books_refresh_token
+    rotates_refresh_token: true
+```
+
+ToolMesh then stores each new refresh token in place of the one it sent,
+before it uses anything else of the answer. That takes a store that is written
+at run time. The credential store of the instance is read-only, so the refresh
+token of such a backend has to be a credential of users:
+
+```yaml
+  - name: books
+    transport: rest
+    dadl: books.dadl
+    user_credentials:
+      - name: books_refresh_token
+        label: Refresh token
+```
+
+Client id and client secret may stay with the instance, as `CREDENTIAL_<NAME>`.
+Each user stores the refresh token of their own consent on the page, once.
+
+**Loading.**
+
+- A backend whose DADL declares `rotates_refresh_token` while its refresh
+  token is not listed under `user_credentials` is not loaded. The `ERROR` line
+  `backend refused` names the credential to list; the other backends keep
+  running. A backend of a unit (`TOOLMESH_UNITS_DIR`) has no
+  `user_credentials` and cannot use such an API.
+- A DADL that declares `rotates_refresh_token` has to list
+  `refresh_token_rotation` in `requires.features`; one that does not is not
+  loaded, and `lint-dadl` reports it. The entry makes a ToolMesh version
+  without this feature refuse the file instead of losing the refresh token
+  with its first token request. A DADL that lists the feature without the
+  declaration loads with a warning, at load and from `lint-dadl`: that is
+  what a misspelled key leaves behind, and the refresh token is then treated
+  as one that stays.
+
+**Token requests.**
+
+- The token requests of one account run one at a time, also while
+  `backends.yaml` is being loaded again. Calls that arrive together wait for
+  one request, so a refresh token is not sent twice.
+- A token request is not cut short when the call that started it is aborted or
+  runs out of time: the API replaces the refresh token as soon as it takes the
+  request. The call waits for the answer, 30 seconds at most, and the refresh
+  token of the answer is stored. Calls that only wait for it leave with their
+  own deadline. A stop of ToolMesh does not wait for a token request that is
+  running: an answer that comes after it is lost, as one that never arrives
+  is (see below).
+- The refresh token of an answer with a status in the 2xx range is stored
+  first, also when the rest of the answer cannot be used, such as an answer
+  that is a form (`application/x-www-form-urlencoded`, with an access token)
+  and not the JSON object that token requests ask for. An
+  answer without a refresh token, or with the one that was sent, leaves the
+  stored one in place. A refusal (any other status) changes nothing.
+- If the answer never arrives, because the connection breaks after the API
+  took the request, the new refresh token is lost with it. The next token
+  request sends the stored one, which the API may refuse; the user then stores
+  a new one.
+
+**When the new refresh token cannot be stored,** for example because the data
+directory is full, the call ends as an error result with the code
+`user_credential_superseded`. ToolMesh remembers the token, sends no further
+request with the stored one, which the API no longer accepts, and tries to
+store the new one with every call of the account. Each such call writes an
+`ERROR` line with the cause: `oauth2 refresh token issued by the API could not
+be stored; calls fail until it is` for the call that got the token, and the
+same with `could still not be stored` for the calls after it. Once the store
+takes the token, calls work again. This holds through a reload of
+`backends.yaml`. A restart in that state loses the token: the user then stores
+a new refresh token on the page. A refresh token of more than 16 KiB cannot be
+stored at all; the calls of such an account fail until its user stores another
+one.
+
+**On the page.**
+
+- The check after a save requests a token, so the store then holds the next
+  refresh token already. The one that was typed in is used up, also when the
+  check then ends with a refusal and the save is taken back: for another try,
+  get a new refresh token from the API.
+- A save that the API refuses puts back what the account held before. If the
+  API has replaced that refresh token in the meantime, because a call renewed
+  it while the save was under way, the account goes on with the one that
+  replaced it. For this ToolMesh keeps the last four replacements of an
+  account in memory, until it stops or the account is removed.
+- A refresh token stored while a token request of the account runs is kept.
+  The call that was renewing fails with a message to repeat it.
+- The time the page shows for an account stays the time the user stored it.
+
+**What to mind.**
+
+- Each account needs a refresh token of its own. One refresh token stored for
+  two accounts, or also used by another program, keeps working only for
+  whoever renews first.
+- A copy of `user-credentials.json` holds the refresh tokens of its moment.
+  After a restore from a backup, the accounts of such a backend hold refresh
+  tokens the API has replaced since, and their users store new ones.
+- Run such a backend on one instance. Instances do not share the store, and
+  each would send a refresh token the other has used up.
+
+A DADL without the declaration keeps the refresh token as it is stored, in
+either store. If its token endpoint issues another refresh token anyway,
+ToolMesh logs at `WARN`, once per load of the backend, that `the token
+endpoint issued another refresh token than the one sent, and the DADL does not
+declare rotates_refresh_token`: the new one is not kept, and the next token
+request may fail.
 
 ### Limiting what an account reaches
 

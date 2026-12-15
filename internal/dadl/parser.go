@@ -119,6 +119,7 @@ func ParseBytes(data []byte) (*Spec, error) {
 		return nil, fmt.Errorf("validate dadl: %w", err)
 	}
 	spec.Warnings = append(unknownKeyWarnings(data), healthWarnings(&spec.Backend)...)
+	spec.Warnings = append(spec.Warnings, refreshTokenRotationWarnings(&spec)...)
 	if err := checkRequires(&spec, version.Version); err != nil {
 		return nil, fmt.Errorf("refusing to load dadl: %w", err)
 	}
@@ -362,6 +363,9 @@ func Validate(spec *Spec) error {
 		return err
 	}
 	if err := validateLoginOptional(b.Auth); err != nil {
+		return err
+	}
+	if err := validateRefreshTokenRotation(spec); err != nil {
 		return err
 	}
 

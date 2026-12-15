@@ -392,6 +392,35 @@ func (a *RestAuth) SetPerUser(backend string, accounts UserAccounts) {
 // user.
 func (a *RestAuth) PerUser() bool { return a.perUser }
 
+// MissingCredentials returns, in the order the auth block reads them, the
+// credential names the store has no value for, read the way a call reads
+// them. Without them a call goes out without authentication (see
+// credentialNotSet), which an API that needs them answers with 401 or 403,
+// so the loader reports them once instead of only per call.
+//
+// It returns nothing for a backend that authenticates as the calling user:
+// such a call is refused with an error that names the credential. Names a
+// session login may go without (auth.login.optional) are not missing, and a
+// store that fails for another reason does not make a name missing.
+func (a *RestAuth) MissingCredentials(ctx context.Context) []string {
+	if a.perUser {
+		return nil
+	}
+	var missing []string
+	seen := make(map[string]bool)
+	for _, name := range a.config.CredentialNames() {
+		key := strings.ToLower(name)
+		if seen[key] || a.config.CanOmitCredential(name) {
+			continue
+		}
+		seen[key] = true
+		if _, err := a.creds.Get(ctx, name, credentials.TenantInfo{}); errors.Is(err, credentials.ErrCredentialNotFound) {
+			missing = append(missing, name)
+		}
+	}
+	return missing
+}
+
 // ForgetAccount drops what RestAuth keeps for one account of userID: its
 // OAuth2 token, its session and the session's cookies. The account's next
 // call authenticates anew, with the credentials stored then. The other

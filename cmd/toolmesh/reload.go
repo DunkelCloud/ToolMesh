@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync"
@@ -88,14 +89,25 @@ type backendsReloader struct {
 // After a successful reload the MCPAdapter of the previous backends is
 // closed once the calls running on it have returned; a failed reload leaves
 // it running.
-func (r *backendsReloader) reload(ctx context.Context) error {
+//
+// An entry that does not load (its DADL is missing or does not parse, its
+// backend is refused) does not fail the reload: the new state goes without
+// it, also when its backend runs now, and reload returns its name in
+// notLoaded for the log line (logBackendsReload). Keeping the running
+// backend instead would serve an entry as it was before the edit, with the
+// url, credentials, hosts and tools of the old file, while the file says
+// otherwise; the next restart would drop it anyway, and an entry the
+// operator narrowed or that is now refused for its credential binding must
+// not keep its wider predecessor. A reload thus ends where a restart on the
+// same files does.
+func (r *backendsReloader) reload(ctx context.Context) (notLoaded []string, err error) {
 	res, err := r.build(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if clashes := unitNameClashes(res, r.units); len(clashes) > 0 {
 		r.discard(res)
-		return fmt.Errorf("backends.yaml loads a backend under the name of a running unit (%s): rename the entry, or restart ToolMesh to let the entry replace the unit", strings.Join(clashes, ", "))
+		return nil, fmt.Errorf("backends.yaml loads a backend under the name of a running unit (%s): rename the entry, or restart ToolMesh to let the entry replace the unit", strings.Join(clashes, ", "))
 	}
 
 	// The echo backend replaces an entry of the same name, as at startup.
@@ -108,7 +120,7 @@ func (r *backendsReloader) reload(ctx context.Context) error {
 	if r.closed {
 		r.mu.Unlock()
 		r.discard(res)
-		return errors.New("ToolMesh is shutting down")
+		return nil, errors.New("ToolMesh is shutting down")
 	}
 	drained := r.composite.Swap(res.named, res.passthroughs)
 	previous := r.adapter
@@ -121,7 +133,25 @@ func (r *backendsReloader) reload(ctx context.Context) error {
 	if r.applied != nil {
 		r.applied(ctx, res)
 	}
-	return nil
+	return res.notLoaded, nil
+}
+
+// logBackendsReload writes the line that ends a reload of backends.yaml:
+// that it failed and changed nothing (err), that it was applied without the
+// entries in notLoaded, or that it was applied in full. units is the number
+// of units the reload kept.
+func logBackendsReload(logger *slog.Logger, notLoaded []string, units int, err error) {
+	switch {
+	case err != nil:
+		logger.Error("hot-reload failed, keeping current backends", "error", err)
+	case len(notLoaded) > 0:
+		logger.Error("backends hot-reloaded with errors: entries of backends.yaml did not load and their tools are not served; the lines above give the reason",
+			"not_loaded", len(notLoaded),
+			"backends", notLoaded,
+			"units", units)
+	default:
+		logger.Info("backends hot-reloaded successfully", "units", units)
+	}
 }
 
 // retireLocked closes a, the MCPAdapter of backends a reload has replaced,

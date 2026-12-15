@@ -22,6 +22,23 @@ for the full narrative and details.
   title `ToolMesh` and a link to the website. The image has the label
   `io.modelcontextprotocol.server.name`, by which the registry checks that
   the image belongs to the entry.
+- A REST backend whose credential has no value logs a `WARN` line
+  `credential not set` when it is loaded, with the credential name and the
+  variable to set. Until now only each call said so, at `INFO`
+  (`bearer credential not found, skipping auth header`), while the API
+  answered 401 or 403.
+
+### Fixed
+
+- A reload of `config/backends.yaml` in which an entry did not load, such
+  as one whose DADL file is missing, was logged as
+  `backends hot-reloaded successfully` while the entry's backend, also one
+  that ran before, was gone. Such a reload now ends with the `ERROR` line
+  `backends hot-reloaded with errors`, which names the entries left out
+  (`backends`, `not_loaded`); at startup the line
+  `entries of backends.yaml did not load and their tools are not served`
+  sums them up. A reload still goes without such an entry, as a restart
+  does. See [Backend Configuration](docs/configuration.md#backend-configuration).
 
 ## [0.7.0] - 2026-12-11
 

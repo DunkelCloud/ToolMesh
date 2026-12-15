@@ -274,6 +274,7 @@ func main() {
 		logger.Error("failed to build backends", "error", err)
 		os.Exit(1)
 	}
+	logBackendsNotLoaded(logger, res.notLoaded)
 
 	// Health checks declared by the DADLs (spec §4.6): each runs once now,
 	// in the background, and is polled where backends.yaml asks for it.
@@ -325,11 +326,8 @@ func main() {
 	defer reloader.close()
 	go watchBackendsConfig(ctx, cfg.BackendsConfigPath, 5*time.Second, func() {
 		logger.Info("backends.yaml changed, reloading backends")
-		if reloadErr := reloader.reload(ctx); reloadErr != nil {
-			logger.Error("hot-reload failed, keeping current backends", "error", reloadErr)
-			return
-		}
-		logger.Info("backends hot-reloaded successfully", "units", len(units))
+		notLoaded, reloadErr := reloader.reload(ctx)
+		logBackendsReload(logger, notLoaded, len(units), reloadErr)
 	})
 
 	// One bound for every bcrypt comparison in the process: password logins
@@ -817,6 +815,9 @@ type backendsResult struct {
 	// refused names the REST backends not loaded because of the
 	// credential and host binding.
 	refused []string
+	// notLoaded names, in the order of backends.yaml, every entry the
+	// build left out, the refused ones included (see notLoadedEntries).
+	notLoaded []string
 }
 
 // buildBackends creates all MCP, REST and SSH backends from backends.yaml,
@@ -872,6 +873,7 @@ func buildBackends(ctx context.Context, bc *buildBackendsConfig) (*backendsResul
 		mcpAdapter:    mcpAdapter,
 		healthTargets: healthTargets,
 		refused:       refused,
+		notLoaded:     notLoadedEntries(backendsCfg, named, mcpAdapter),
 	}, nil
 }
 
@@ -961,7 +963,7 @@ func loadRESTBackendsInto(named map[string]backend.ToolBackend, cfg *backend.Bac
 		// MCP entries are wired by the MCPAdapter, which applies
 		// include_tools/expose_tools itself after upstream tool discovery,
 		// SSH entries by loadSSHBackendsInto.
-		if entry.Transport != "rest" {
+		if entry.Transport != backend.TransportREST {
 			if entry.HealthCheck != nil && entry.Transport != backend.TransportSSH {
 				logger.Warn("health_check applies to transport: rest and ssh backends only, ignoring", "name", entry.Name, "transport", entry.Transport)
 			}
@@ -1175,6 +1177,7 @@ func loadRESTBackendsInto(named map[string]backend.ToolBackend, cfg *backend.Bac
 			"user_credentials", len(adapter.UserCredentials()),
 			"health_poll_interval", pollInterval.String(),
 		)
+		warnMissingCredentials(logger, entry, adapter)
 	}
 	return healthTargets, refused
 }

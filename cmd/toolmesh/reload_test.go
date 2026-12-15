@@ -262,16 +262,21 @@ func (s *reloadServer) assertUnitServed(t *testing.T) {
 // client surface, in the composite, and as a restart would leave them. A
 // reload that fails, or would hand a unit's name to another backend, changes
 // nothing. Before the fix, every reload dropped all units until a restart.
+//
+// An entry whose DADL does not load does not fail the reload: the reload
+// goes without it, also when its backend ran before, as a restart does, and
+// names it among the entries not loaded.
 func TestBackendsReload_KeepsUnits(t *testing.T) {
 	tests := []struct {
 		name string
 		// files are written over the startup files before the reload.
-		files        map[string]string
-		wantErr      string
-		wantBackends []string
-		wantTools    []string
-		wantNoTools  []string
-		wantHealth   []string
+		files         map[string]string
+		wantErr       string
+		wantBackends  []string
+		wantTools     []string
+		wantNoTools   []string
+		wantHealth    []string
+		wantNotLoaded []string
 	}{
 		{
 			name: "entry added",
@@ -297,6 +302,33 @@ func TestBackendsReload_KeepsUnits(t *testing.T) {
 			wantBackends: []string{reloadEcho, reloadUnitName},
 			wantTools:    []string{reloadUnitTool},
 			wantNoTools:  []string{reloadAlphaPing},
+		},
+		{
+			name: "DADL file of a running entry missing",
+			files: map[string]string{reloadConfig: `
+backends:
+  - name: alpha
+    transport: rest
+    dadl: alpha.yaml
+`},
+			wantBackends:  []string{reloadEcho, reloadUnitName},
+			wantTools:     []string{reloadUnitTool},
+			wantNoTools:   []string{reloadAlphaPing},
+			wantNotLoaded: []string{reloadAlpha},
+		},
+		{
+			name: "DADL of an added entry does not parse",
+			files: map[string]string{
+				"broken.dadl": "backend: [\n",
+				reloadConfig: reloadStartup + `
+  - name: gamma
+    transport: rest
+    dadl: broken.dadl
+`,
+			},
+			wantBackends:  []string{reloadAlpha, reloadEcho, reloadUnitName},
+			wantTools:     []string{reloadAlphaPing, reloadUnitTool},
+			wantNotLoaded: []string{"gamma"},
 		},
 		{
 			name:    "file does not load",
@@ -352,7 +384,7 @@ func TestBackendsReload_KeepsUnits(t *testing.T) {
 			version := s.composite.ToolSetVersion()
 
 			writeReloadFiles(t, dir, tt.files)
-			err := s.reloader.reload(context.Background())
+			notLoaded, err := s.reloader.reload(context.Background())
 
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
@@ -370,6 +402,9 @@ func TestBackendsReload_KeepsUnits(t *testing.T) {
 
 			if err != nil {
 				t.Fatalf("reload: %v", err)
+			}
+			if !slices.Equal(notLoaded, tt.wantNotLoaded) {
+				t.Errorf("not loaded = %v, want %v", notLoaded, tt.wantNotLoaded)
 			}
 			if s.composite.ToolSetVersion() == version {
 				t.Error("the reload did not publish a new tool set")

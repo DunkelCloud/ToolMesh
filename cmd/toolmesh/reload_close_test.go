@@ -317,7 +317,7 @@ func TestBackendsReload_ClosesReplacedMCPAdapter(t *testing.T) {
 			}
 
 			writeConfig(tt.config)
-			err := s.reloader.reload(ctx)
+			_, err := s.reloader.reload(ctx)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("reload error = %v, want one containing %q", err, tt.wantErr)
@@ -431,7 +431,7 @@ func TestBackendsReload_AfterClose(t *testing.T) {
 
 	s.reloader.close()
 	writeConfig(reloadWithMCP + reloadBeta)
-	err := s.reloader.reload(context.Background())
+	_, err := s.reloader.reload(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "shutting down") {
 		t.Fatalf("reload after close: error = %v, want one saying ToolMesh is shutting down", err)
 	}
@@ -534,7 +534,7 @@ func TestBackendsReload_RefusedReloadChecksSessionsInUse(t *testing.T) {
 		t.Fatalf("%d pings before the reload", n)
 	}
 
-	err := r.reload(context.Background())
+	_, err := r.reload(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "running unit") {
 		t.Fatalf("reload: error = %v, want the refusal for the name of a running unit", err)
 	}

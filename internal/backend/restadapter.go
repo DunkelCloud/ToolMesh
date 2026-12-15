@@ -600,6 +600,17 @@ func (a *RESTAdapter) SetFileBroker(fb *FileBrokerClient) {
 	a.fileBroker = fb
 }
 
+// MissingCredentials returns the credential names of the instance that the
+// backend's auth block reads and the credential store has no value for
+// (dadl.RestAuth.MissingCredentials): the backend's calls go out without
+// them.
+func (a *RESTAdapter) MissingCredentials(ctx context.Context) []string {
+	if a.auth == nil {
+		return nil
+	}
+	return a.auth.MissingCredentials(ctx)
+}
+
 // SetBlobStore configures the embedded blob store for binary responses.
 func (a *RESTAdapter) SetBlobStore(bs *blob.Store) {
 	a.blobStore = bs

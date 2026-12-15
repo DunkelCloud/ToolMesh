@@ -35,6 +35,10 @@ import (
 // commands run on hosts over SSH.
 const TransportSSH = transportTypeSSH
 
+// TransportREST is the transport of a backends.yaml entry whose tools a
+// DADL describes.
+const TransportREST = transportTypeREST
+
 // sshHealthTimeout bounds the health check of one host.
 const sshHealthTimeout = 15 * time.Second
 

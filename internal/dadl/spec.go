@@ -314,14 +314,20 @@ type AuthConfig struct {
 	UsernameCredential string `yaml:"username_credential"` // credential ref for username
 	PasswordCredential string `yaml:"password_credential"` // credential ref for password (optional, default "")
 	// OAuth2
-	Flow                   string   `yaml:"flow"` // client_credentials (default), refresh_token, jwt_bearer, authorization_code
-	TokenURL               string   `yaml:"token_url"`
-	ClientIDCredential     string   `yaml:"client_id_credential"`
-	ClientSecretCredential string   `yaml:"client_secret_credential"` // optional for refresh_token/authorization_code (public clients)
-	RefreshTokenCredential string   `yaml:"refresh_token_credential"` // required for flows refresh_token and authorization_code
-	Scopes                 []string `yaml:"scopes"`
-	TokenCacheKey          string   `yaml:"token_cache_key"`
-	RefreshBeforeExpiry    string   `yaml:"refresh_before_expiry"`
+	Flow                   string `yaml:"flow"` // client_credentials (default), refresh_token, jwt_bearer, authorization_code
+	TokenURL               string `yaml:"token_url"`
+	ClientIDCredential     string `yaml:"client_id_credential"`
+	ClientSecretCredential string `yaml:"client_secret_credential"` // optional for refresh_token/authorization_code (public clients)
+	RefreshTokenCredential string `yaml:"refresh_token_credential"` // required for flows refresh_token and authorization_code
+	// RotatesRefreshToken says that the API issues a new refresh token with
+	// every token request and no longer accepts the one that was sent (spec
+	// §5.3). The runtime then stores the new one in place of the old before
+	// it uses the access token, and a backend whose refresh token lies in a
+	// store that cannot be written is not loaded.
+	RotatesRefreshToken bool     `yaml:"rotates_refresh_token"`
+	Scopes              []string `yaml:"scopes"`
+	TokenCacheKey       string   `yaml:"token_cache_key"`
+	RefreshBeforeExpiry string   `yaml:"refresh_before_expiry"`
 	// jwt_bearer (spec §5.3, RFC 7523): the credential resolves to the
 	// complete service-account key JSON (client_email, private_key,
 	// token_uri). Subject optionally impersonates a user (Google Workspace

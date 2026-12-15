@@ -1107,6 +1107,16 @@ func loadRESTBackendsInto(named map[string]backend.ToolBackend, cfg *backend.Bac
 			refused = append(refused, entry.Name)
 			continue
 		}
+		var rotationErr *backend.RefreshTokenStoreError
+		if errors.As(err, &rotationErr) {
+			logger.Error("backend refused: its API replaces the refresh token with every token request, and the store the refresh token lies in cannot be written; the other backends keep running",
+				"name", entry.Name,
+				"dadl", entry.DADL,
+				"credential", rotationErr.Credential,
+				"error", rotationErr,
+			)
+			continue
+		}
 		if err != nil {
 			logger.Error("failed to create REST adapter", "name", entry.Name, "error", err)
 			continue

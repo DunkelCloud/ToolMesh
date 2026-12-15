@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -153,6 +154,35 @@ type RestAuth struct {
 	// hostScope, when set, is the set of hosts credentials may be sent to
 	// (SetScope); nil leaves the hosts unbound.
 	hostScope *HostScope
+
+	// rotation is where the refresh token is replaced when the API issues a
+	// new one with every token request (SetRefreshTokenStore); nil when
+	// there is no store that can be written.
+	rotation RefreshTokenStore
+	// undeclaredRotation limits the warning about an API that replaces the
+	// refresh token of a DADL that does not declare it to one per RestAuth,
+	// which is one per load of the backend.
+	undeclaredRotation sync.Once
+}
+
+// RefreshTokenStore keeps a refresh token that its API replaces: the token
+// endpoint issues a new one with every request and no longer accepts the
+// one that was sent (rotates_refresh_token, spec §5.3). What it promises
+// holds beyond one RestAuth, which is built anew whenever the backends are
+// loaded again: a refresh token belongs to the store.
+// *credentials.UserScopedStore implements it for a refresh token users
+// store.
+type RefreshTokenStore interface {
+	// LockCredential makes the caller the only one that sends the
+	// credential name of the identity in tenant to the API until it calls
+	// unlock. It fails when ctx ends first.
+	LockCredential(ctx context.Context, name string, tenant credentials.TenantInfo) (unlock func(), err error)
+	// SwapCredential stores next as that credential in place of prev, as
+	// one write. When the store does not hold prev, it writes nothing and
+	// returns an error that wraps credentials.ErrUserCredentialChanged.
+	// After any other error the store does not hand out prev again: reads
+	// of the credential fail until next is stored.
+	SwapCredential(ctx context.Context, name string, tenant credentials.TenantInfo, prev, next string) error
 }
 
 // UserAccounts tells RestAuth which credentials belong to the calling user
@@ -433,6 +463,109 @@ func (a *RestAuth) ForgetAccount(userID, account string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	delete(a.users, userStateKey{user: userID, account: account})
+}
+
+// sendsRefreshToken reports whether the auth block is an oauth2 flow whose
+// token request carries a refresh token.
+func (a AuthConfig) sendsRefreshToken() bool {
+	return a.Type == authTypeOAuth2 && (a.Flow == oauth2FlowRefreshToken || a.Flow == oauth2FlowAuthorizationCode)
+}
+
+// RotatingRefreshToken returns the name of the refresh token credential when
+// the auth block declares that the API replaces it with every token request
+// (rotates_refresh_token), and "" otherwise. A backend with such a
+// credential needs a store that can be written (SetRefreshTokenStore).
+func (a AuthConfig) RotatingRefreshToken() string {
+	if !a.RotatesRefreshToken || !a.sendsRefreshToken() {
+		return ""
+	}
+	return a.RefreshTokenCredential
+}
+
+// SetRefreshTokenStore sets where a refresh token the API issues is stored
+// in place of the one that was sent, for an auth block that declares
+// rotates_refresh_token. Without a store every call of such a backend
+// fails before a token request is sent: a new refresh token that is not
+// kept is lost, and the stored one with it. Call it before the first
+// request.
+func (a *RestAuth) SetRefreshTokenStore(store RefreshTokenStore) {
+	a.rotation = store
+}
+
+// rotatingExchangeTimeout bounds a token request for a refresh token that
+// the API replaces, together with storing its answer. Such a request does
+// not end when its caller gives up (see getOAuth2Token), so it needs a
+// bound of its own; the HTTP client's timeout ends the request itself
+// earlier.
+const rotatingExchangeTimeout = 45 * time.Second
+
+// issuedRefreshToken returns the refresh_token of a token answer, and ""
+// when the answer has none. It reads that member alone: whatever else is
+// wrong with the answer, a refresh token the API issued has replaced the
+// one that was sent.
+//
+// Some token endpoints answer with a form instead of JSON. The runtime
+// cannot use such an answer, but its refresh token counts. A body is read
+// as a form only when its Content-Type says so and it carries an access
+// token as well: a page that something in front of the API answers with, and
+// that quotes the request, holds the text "refresh_token=" too, and what
+// follows there must not take the place of a token that still works.
+func issuedRefreshToken(contentType string, body []byte) string {
+	var answer struct {
+		RefreshToken string `json:"refresh_token"`
+	}
+	if err := json.Unmarshal(body, &answer); err == nil {
+		return answer.RefreshToken
+	}
+	if mediaType, _, err := mime.ParseMediaType(contentType); err != nil || mediaType != "application/x-www-form-urlencoded" {
+		return ""
+	}
+	form, err := url.ParseQuery(strings.TrimSpace(string(body)))
+	if err != nil || form.Get("access_token") == "" {
+		return ""
+	}
+	return form.Get(oauth2FlowRefreshToken)
+}
+
+// logSupersededRead writes the operator's line for a call that failed
+// because the refresh token in the store is one the API has replaced and
+// the one that replaces it could not be written at this read either. It
+// does nothing for another error.
+func (a *RestAuth) logSupersededRead(ctx context.Context, tenant credentials.TenantInfo, err error) {
+	var uce *credentials.UserCredentialError
+	if !errors.As(err, &uce) || uce.Reason != credentials.UserCredentialSuperseded {
+		return
+	}
+	a.logger.ErrorContext(ctx, "oauth2 refresh token issued by the API could still not be stored; calls fail until it is",
+		"credential", a.config.RefreshTokenCredential, "per_user", a.perUser, "user", tenant.UserID, "account", tenant.Account, "error", uce.Err)
+}
+
+// keepRefreshToken stores the refresh token a token request returned
+// (issued) in place of the one it sent. The caller uses nothing else of the
+// answer unless this returns nil.
+func (a *RestAuth) keepRefreshToken(ctx context.Context, tenant credentials.TenantInfo, sent, issued string) error {
+	name := a.config.RefreshTokenCredential
+	err := a.rotation.SwapCredential(ctx, name, tenant, sent, issued)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, credentials.ErrUserCredentialChanged):
+		// The stored refresh token was replaced while this request ran, by
+		// the user. The store remembers what the API issued, should the
+		// user's change be undone; this call uses neither token.
+		return fmt.Errorf("oauth2 token request: the refresh token %q was replaced in the store while it was being renewed; repeat the call", name)
+	}
+	// The store does not hand out the replaced token again, so every call
+	// fails until it has stored the new one. The cause is for the log: the
+	// error goes to the caller of the tool.
+	cause := err
+	var uce *credentials.UserCredentialError
+	if errors.As(err, &uce) && uce.Err != nil {
+		cause = uce.Err
+	}
+	a.logger.ErrorContext(ctx, "oauth2 refresh token issued by the API could not be stored; calls fail until it is",
+		"credential", name, "per_user", a.perUser, "user", tenant.UserID, "account", tenant.Account, "error", cause)
+	return err
 }
 
 // stateFor returns the token state and the tenant of the call in ctx: the
@@ -749,6 +882,17 @@ func (a *RestAuth) injectOAuth2(ctx context.Context, req *http.Request, st *auth
 	return nil
 }
 
+// getOAuth2Token returns the access token of the identity st belongs to,
+// from the state or from a token request.
+//
+// For a refresh token that the API replaces (rotates_refresh_token) the
+// request differs in three ways. It runs under the store's lock for that
+// credential, so the refresh token is read and sent by one caller at a
+// time, whichever RestAuth serves the call. It does not end when the
+// caller gives up: the API has replaced the refresh token as soon as it
+// took the request, and an answer that nobody reads loses the new one.
+// And the new refresh token is stored before anything else of the answer
+// is used or judged.
 func (a *RestAuth) getOAuth2Token(ctx context.Context, st *authState, tenant credentials.TenantInfo) (string, error) {
 	if err := st.lock(ctx); err != nil {
 		return "", err
@@ -761,9 +905,31 @@ func (a *RestAuth) getOAuth2Token(ctx context.Context, st *authState, tenant cre
 		return st.cachedToken, nil
 	}
 
+	rotating := a.config.RotatingRefreshToken() != ""
+	if rotating {
+		if a.rotation == nil {
+			// The loader refuses such a backend; this is the second line.
+			return "", fmt.Errorf("oauth2: the DADL declares rotates_refresh_token, and the refresh token %q lies in a store that cannot be written: no token request is sent", a.config.RefreshTokenCredential)
+		}
+		unlock, err := a.rotation.LockCredential(ctx, a.config.RefreshTokenCredential, tenant)
+		if err != nil {
+			return "", fmt.Errorf("oauth2 token request: %w", err)
+		}
+		defer unlock()
+		if err := ctx.Err(); err != nil {
+			return "", fmt.Errorf("oauth2 token request not sent: %w", err)
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), rotatingExchangeTimeout)
+		defer cancel()
+	}
+
 	// Fetch new token
 	data, tokenURL, err := a.buildOAuth2TokenRequest(ctx, tenant)
 	if err != nil {
+		if rotating {
+			a.logSupersededRead(ctx, tenant, err)
+		}
 		return "", err
 	}
 	if data == nil {
@@ -784,6 +950,9 @@ func (a *RestAuth) getOAuth2Token(ctx context.Context, st *authState, tenant cre
 		return "", fmt.Errorf("create oauth2 token request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	// A token answer is JSON (RFC 6749, section 5.1). Some endpoints answer
+	// in another form unless they are asked for it.
+	req.Header.Set("Accept", "application/json")
 
 	resp, err := a.httpClient.Do(req)
 	if err != nil {
@@ -795,9 +964,37 @@ func (a *RestAuth) getOAuth2Token(ctx context.Context, st *authState, tenant cre
 	if err != nil {
 		return "", fmt.Errorf("read oauth2 token response: %w", err)
 	}
+	accepted := resp.StatusCode >= 200 && resp.StatusCode < 300
+
+	// A refresh token other than the one sent replaces it. An answer
+	// without one, or with the same one, leaves the stored one in place.
+	// This comes first, for every answer that says the request was taken:
+	// from here on the API accepts the new one only, whatever else the
+	// answer holds.
+	sent := data.Get("refresh_token")
+	replaced := false
+	if issued := issuedRefreshToken(resp.Header.Get("Content-Type"), body); accepted && sent != "" && issued != "" && issued != sent {
+		if rotating {
+			if err := a.keepRefreshToken(ctx, tenant, sent, issued); err != nil {
+				return "", err
+			}
+			replaced = true
+		} else {
+			a.undeclaredRotation.Do(func() {
+				a.logger.WarnContext(ctx, "the token endpoint issued another refresh token than the one sent, and the DADL does not declare rotates_refresh_token: the new one is not kept, and the stored one may stop working",
+					"credential", a.config.RefreshTokenCredential, "per_user", a.perUser)
+			})
+		}
+	}
 
 	if resp.StatusCode != http.StatusOK {
-		return "", &AuthExchangeError{What: "oauth2 token request", Status: resp.StatusCode, Body: string(body)}
+		text := string(body)
+		if accepted {
+			// Such an answer may carry tokens, and the error goes to the
+			// caller of the tool.
+			text = "(the body of an answer in the 2xx range is not shown: it may carry tokens)"
+		}
+		return "", &AuthExchangeError{What: "oauth2 token request", Status: resp.StatusCode, Body: text}
 	}
 
 	var tokenResp struct {
@@ -820,7 +1017,8 @@ func (a *RestAuth) getOAuth2Token(ctx context.Context, st *authState, tenant cre
 		st.tokenExpiry = time.Now().Add(time.Hour) // default 1h
 	}
 
-	a.logger.Info("oauth2 token acquired", "flow", data.Get("grant_type"), "expires_in", tokenResp.ExpiresIn, "per_user", a.perUser)
+	a.logger.Info("oauth2 token acquired", "flow", data.Get("grant_type"), "expires_in", tokenResp.ExpiresIn, "per_user", a.perUser,
+		"refresh_token_replaced", replaced)
 	return st.cachedToken, nil
 }
 

@@ -44,6 +44,9 @@ const (
 	UserCredentialNoUser = "no_user"
 	// UserCredentialStoreFailed: the user store failed.
 	UserCredentialStoreFailed = "store_failed"
+	// UserCredentialSuperseded: the API has replaced a credential of the
+	// account, and the one that replaces it could not be stored.
+	UserCredentialSuperseded = "superseded"
 )
 
 // AccountParam is the parameter every tool of a backend with user
@@ -114,6 +117,11 @@ func (e *UserCredentialError) Error() string {
 			e.Account, e.UserID, e.Backend, where, neverThroughTools)
 	case UserCredentialStoreFailed:
 		return fmt.Sprintf("the credentials of user %q for backend %q could not be read from the user credential store", e.UserID, e.Backend)
+	case UserCredentialSuperseded:
+		return fmt.Sprintf("the API of backend %q has replaced a credential (%s) of account %q of user %q, and ToolMesh could not store the one that replaces it. "+
+			"The call is not sent with the old one, which no longer works. Repeat the call; if it keeps failing, the log of ToolMesh names the cause, "+
+			"and the user can get a new one from the API and store it at %s (the one stored before does not work again). %s",
+			e.Backend, strings.ToLower(e.Name), e.Account, e.UserID, where, neverThroughTools)
 	default:
 		return fmt.Sprintf("backend %q needs credentials of its own for every user, and user %q has stored none. "+
 			"The user has to add them at %s; then repeat the call. %s",
@@ -322,8 +330,78 @@ func (s *UserScopedStore) Get(ctx context.Context, logicalName string, tenant Te
 		return "", fmt.Errorf("account %q holds no %s, which it may go without: %w", account, userCredentialKey(logicalName), ErrCredentialNotFound)
 	case errors.Is(err, ErrUserCredentialUnreadable):
 		return "", s.fail(tenant, UserCredentialUnreadable, logicalName, nil, nil)
+	case errors.Is(err, ErrUserCredentialSuperseded):
+		return "", s.fail(tenant, UserCredentialSuperseded, logicalName, nil, err)
 	default:
 		return "", s.fail(tenant, UserCredentialStoreFailed, logicalName, nil, err)
+	}
+}
+
+// CanRotate reports whether the credential name can be one that its API
+// replaces while ToolMesh runs: it is one users store, and the user store
+// is a UserRotator.
+func (s *UserScopedStore) CanRotate(name string) bool {
+	if !s.PerUser(name) {
+		return false
+	}
+	_, ok := s.users.(UserRotator)
+	return ok
+}
+
+// rotatingSlot returns the slot of the per-user credential name of the
+// account in tenant, and the store that renews it. The account is taken as
+// tenant names it and not resolved: the caller works on the account it read
+// the value from. A name that is not per user has no such slot: the
+// instance's credential store is read-only.
+func (s *UserScopedStore) rotatingSlot(name string, tenant TenantInfo) (UserRotator, UserSlot, error) {
+	if !s.PerUser(name) {
+		return nil, UserSlot{}, fmt.Errorf("credential %q of backend %q is not one its users store, and a credential of the instance cannot be replaced", userCredentialKey(name), s.backend)
+	}
+	rotator, ok := s.users.(UserRotator)
+	if !ok {
+		return nil, UserSlot{}, fmt.Errorf("the store for credentials of users cannot replace a value in place (credential %q of backend %q)", userCredentialKey(name), s.backend)
+	}
+	account, ok := NormalizeAccount(tenant.Account)
+	if tenant.UserID == "" || !ok {
+		return nil, UserSlot{}, fmt.Errorf("credential %q of backend %q: the call names no user and account", userCredentialKey(name), s.backend)
+	}
+	return rotator, UserSlot{UserID: tenant.UserID, Backend: s.backend, Account: account, Name: name}, nil
+}
+
+// LockCredential makes the caller the only one that renews the per-user
+// credential name of the account in tenant until it calls unlock, across
+// every backend adapter that reads the same user store. It fails when ctx
+// ends first.
+func (s *UserScopedStore) LockCredential(ctx context.Context, name string, tenant TenantInfo) (unlock func(), err error) {
+	rotator, slot, err := s.rotatingSlot(name, tenant)
+	if err != nil {
+		return nil, err
+	}
+	return rotator.LockUser(ctx, slot)
+}
+
+// SwapCredential stores next as the per-user credential name of the account
+// in tenant, in place of prev, as one write. When the account does not hold
+// prev, nothing is changed and the error wraps ErrUserCredentialChanged.
+// When it holds prev and next could not be stored, the error is a
+// UserCredentialError with the reason UserCredentialSuperseded, as every
+// read of the credential is until next is stored. Any other failure of the
+// store is a UserCredentialError with another reason.
+func (s *UserScopedStore) SwapCredential(ctx context.Context, name string, tenant TenantInfo, prev, next string) error {
+	rotator, slot, err := s.rotatingSlot(name, tenant)
+	if err != nil {
+		return err
+	}
+	err = rotator.SwapUser(ctx, slot, prev, next)
+	switch {
+	case err == nil, errors.Is(err, ErrUserCredentialChanged):
+		return err
+	case errors.Is(err, ErrUserCredentialUnreadable):
+		return s.fail(tenant, UserCredentialUnreadable, name, nil, nil)
+	case errors.Is(err, ErrUserCredentialSuperseded):
+		return s.fail(tenant, UserCredentialSuperseded, name, nil, err)
+	default:
+		return s.fail(tenant, UserCredentialStoreFailed, name, nil, err)
 	}
 }
 

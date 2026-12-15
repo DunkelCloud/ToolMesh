@@ -11,8 +11,43 @@ for the full narrative and details.
 
 ## [Unreleased]
 
+### Added
+
+- OAuth2 APIs that issue a new refresh token with every token request and no
+  longer accept the one that was sent (`rotates_refresh_token: true` in the
+  DADL's auth block, DADL spec v0.2 section 5.3, feature identifier
+  `refresh_token_rotation`). ToolMesh stores the new refresh token in place
+  of the one it sent before it uses anything else of the answer. A new
+  refresh token that cannot be stored ends the call with the error code
+  `user_credential_superseded`; no further request is sent with the old one,
+  and every call of the account tries to store the new one again. The token
+  requests of one account run one at a time, also across a reload of
+  `backends.yaml`, and such a request is not cut short when its caller gives
+  up. The refresh token of such a backend has to be listed under
+  `user_credentials`, because only the store for credentials of users is
+  written at run time; a backend that reads it from the instance's
+  credential store is not loaded, and the `backend refused` line names the
+  credential to list. A DADL that declares it has to list
+  `refresh_token_rotation` in `requires.features` or it does not load, and
+  `lint-dadl` reports it; one that lists the feature without the declaration
+  loads with a warning. With this, ToolMesh implements every
+  feature identifier of DADL spec v0.2; the key `auth.token_auth` of the same
+  section is still reported as not implemented. See
+  [Refresh tokens that the API replaces](docs/configuration.md#refresh-tokens-that-the-api-replaces).
+- A `WARN` line when a token endpoint issues another refresh token than the
+  one sent while the DADL does not declare `rotates_refresh_token`. Such a
+  backend worked until its first token request and failed from the second
+  one on, without a hint at the cause.
+
 ### Changed
 
+- The store for credentials of users (`user-credentials.json`) asks the
+  operating system to write its directory to disk after each change, where
+  the system can do that for a directory, so that a change holds through a
+  power loss.
+- OAuth2 token requests ask for a JSON answer (`Accept: application/json`).
+  A token endpoint that answers in another form unless asked did not work
+  before.
 - The MCP registry entry (`server.json`) lists ToolMesh as a container image
   that its operator runs: a package of type `oci`,
   `ghcr.io/dunkelcloud/toolmesh:<version>`, with the `docker run` arguments
@@ -30,6 +65,10 @@ for the full narrative and details.
 
 ### Fixed
 
+- The error of an OAuth2 token request that was answered with a status in
+  the 2xx range other than 200 quoted the body of the answer, which can
+  carry an access token and a refresh token, in the tool result. The body of
+  such an answer is no longer shown.
 - A reload of `config/backends.yaml` in which an entry did not load, such
   as one whose DADL file is missing, was logged as
   `backends hot-reloaded successfully` while the entry's backend, also one

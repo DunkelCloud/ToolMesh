@@ -91,17 +91,17 @@ func TestLintFile_UnknownKeyClassification(t *testing.T) {
 	})
 
 	t.Run("a key the spec defines is a warning", func(t *testing.T) {
-		// auth.rotates_refresh_token is spec §5.3 and this build does not
-		// implement it — the same state max_body_size and health were in.
-		// The file is correct; failing the author's build over a gap in
-		// ToolMesh would misdirect the fix.
+		// auth.token_auth is spec §5.3 and this build does not implement
+		// it — the same state max_body_size, health and
+		// rotates_refresh_token were in. The file is correct; failing the
+		// author's build over a gap in ToolMesh would misdirect the fix.
 		path := writeDADL(t, dir, "specdefined.dadl", `  auth:
     type: oauth2
     flow: refresh_token
     token_url: https://api.example.com/token
     client_id_credential: client_id
     refresh_token_credential: refresh_token
-    rotates_refresh_token: true
+    token_auth: basic
   tools:
     t:
       method: GET
@@ -114,7 +114,7 @@ func TestLintFile_UnknownKeyClassification(t *testing.T) {
 		if len(r.warnings) != 1 {
 			t.Fatalf("warnings = %v, want exactly one", r.warnings)
 		}
-		for _, want := range []string{`unknown key "rotates_refresh_token"`, "the gap is in ToolMesh, not in the file"} {
+		for _, want := range []string{`unknown key "token_auth"`, "the gap is in ToolMesh, not in the file"} {
 			if !strings.Contains(r.warnings[0], want) {
 				t.Errorf("warning = %q, want substring %q", r.warnings[0], want)
 			}
@@ -186,6 +186,51 @@ func TestLintFile_ImplementedKeyIsSilent(t *testing.T) {
 	if len(r.errors) != 0 || len(r.warnings) != 0 {
 		t.Errorf("errors = %v, warnings = %v, want both empty: max_body_size is implemented",
 			r.errors, r.warnings)
+	}
+}
+
+// TestLintFile_RotatingRefreshTokenNeedsTheFeature pins the authoring rule
+// of spec section 15.3 for rotates_refresh_token: a file that declares it
+// and does not list refresh_token_rotation in requires.features is an
+// error. A runtime without the feature would load such a file and lose the
+// refresh token with the first token request.
+func TestLintFile_RotatingRefreshTokenNeedsTheFeature(t *testing.T) {
+	dir := t.TempDir()
+	keys := loadTestKeys(t)
+	const body = `backend:
+  name: test-api
+  type: rest
+  base_url: https://api.example.com
+  auth:
+    type: oauth2
+    flow: refresh_token
+    token_url: https://api.example.com/token
+    client_id_credential: client_id
+    refresh_token_credential: refresh_token
+    rotates_refresh_token: true
+  tools:
+    t:
+      method: GET
+      path: /x
+`
+	write := func(name, requires string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		content := "spec: \"https://dadl.ai/spec/dadl-spec-v0.2.md\"\n" + requires + body
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatalf("write fixture: %v", err)
+		}
+		return path
+	}
+
+	r := lintFile(write("undeclared.dadl", ""), keys, false)
+	if len(r.errors) != 1 || !strings.Contains(r.errors[0], `requires.features must list "refresh_token_rotation"`) {
+		t.Errorf("errors = %v, want the missing requires.features entry", r.errors)
+	}
+
+	r = lintFile(write("declared.dadl", "requires:\n  features: [refresh_token_rotation]\n"), keys, false)
+	if len(r.errors) != 0 || len(r.warnings) != 0 {
+		t.Errorf("errors = %v, warnings = %v, want a clean file", r.errors, r.warnings)
 	}
 }
 

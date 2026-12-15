@@ -354,6 +354,31 @@ func (e *UserCredentialConfigError) Error() string {
 // Unwrap returns the reason.
 func (e *UserCredentialConfigError) Unwrap() error { return e.Err }
 
+// RefreshTokenStoreError is returned by NewRESTAdapter for a backend whose
+// DADL declares rotates_refresh_token while its refresh token lies in a
+// store that cannot be written. The backend is refused: the API replaces
+// the refresh token with every token request, and one that is not stored
+// is lost together with the access to the API.
+type RefreshTokenStoreError struct {
+	Backend string
+	// Credential is the name of the refresh token credential.
+	Credential string
+	// PerUser says that users store the credential, so the store for
+	// credentials of users is what cannot replace a value.
+	PerUser bool
+}
+
+// Error implements error.
+func (e *RefreshTokenStoreError) Error() string {
+	if e.PerUser {
+		return fmt.Sprintf("REST backend %q: the DADL declares rotates_refresh_token, and the store for credentials of users cannot replace %s in place", e.Backend, e.Credential)
+	}
+	return fmt.Sprintf("REST backend %q: the DADL declares rotates_refresh_token: the API replaces the refresh token with every token request, "+
+		"and the credential store of the instance, where %s lies, cannot be written. List %s under user_credentials of the backends.yaml entry: "+
+		"the refresh token of each user is then kept, and replaced, in the store for credentials of users. "+
+		"A backend of a unit has no user_credentials and cannot use such an API", e.Backend, e.Credential, e.Credential)
+}
+
 // CheckUserCredentialsYAML refuses a backends document in which an entry
 // has the key user_credentials without a credential name under it: the key
 // alone, an empty list, or an empty item. Syntax errors are left to the
@@ -576,8 +601,11 @@ func (a *RESTAdapter) CheckUserCredentials(ctx context.Context, account string) 
 		}
 		var missing *credentials.UserCredentialError
 		if errors.As(at.err, &missing) {
-			if missing.Reason == credentials.UserCredentialUnreadable {
+			switch missing.Reason {
+			case credentials.UserCredentialUnreadable:
 				return UserCredentialCheck{Outcome: UserCheckUnknown, Detail: "a stored credential of the account can no longer be read"}
+			case credentials.UserCredentialSuperseded:
+				return UserCredentialCheck{Outcome: UserCheckUnknown, Detail: "the API issued a new credential in place of a stored one, and it could not be stored"}
 			}
 			return UserCredentialCheck{Outcome: UserCheckUnknown, Detail: "not all credentials of the backend are stored yet"}
 		}

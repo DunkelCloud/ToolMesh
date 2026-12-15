@@ -160,6 +160,11 @@ backends:
   #   #     label: ACL
   #   #     format: acl
   #   #     optional: true
+  #   # A DADL that declares rotates_refresh_token (an OAuth2 API that
+  #   # replaces the refresh token with every renewal) needs the name of its
+  #   # refresh_token_credential listed here: only the store for credentials
+  #   # of users is written at run time. See docs/configuration.md, section
+  #   # "Refresh tokens that the API replaces".
   #   # Optional, for DADLs that declare a health check: how ToolMesh monitors
   #   # it. Without this block the check runs at startup, after a reload and
   #   # every 15 minutes; failures show up on /health and in the metrics.

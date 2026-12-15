@@ -124,10 +124,11 @@ func TestCheckRequires(t *testing.T) {
 			version:  testVersion100,
 		},
 		{
-			name:     "unimplemented feature refused",
-			requires: &RequiresConfig{Features: []string{"refresh_token_rotation"}},
+			// The last identifier of spec v0.2 to be implemented; it was
+			// the example of a refused one until then.
+			name:     "refresh_token_rotation is implemented",
+			requires: &RequiresConfig{Features: []string{FeatureRefreshTokenRotation}},
 			version:  testVersion100,
-			wantErr:  `requires feature "refresh_token_rotation"`,
 		},
 		{
 			name:     "unknown feature identifier refused",
@@ -166,9 +167,9 @@ func TestCheckRequires(t *testing.T) {
 		},
 		{
 			name:     "feature check runs before version skip",
-			requires: &RequiresConfig{ToolMesh: ">=0.1.0", Features: []string{"refresh_token_rotation"}},
+			requires: &RequiresConfig{ToolMesh: ">=0.1.0", Features: []string{"warp_drive"}},
 			version:  testVersionDev,
-			wantErr:  `requires feature "refresh_token_rotation"`,
+			wantErr:  `requires feature "warp_drive"`,
 		},
 	}
 	for _, tt := range tests {
@@ -224,10 +225,10 @@ backend:
 		}
 	})
 	t.Run("missing feature refuses load", func(t *testing.T) {
-		yaml := strings.Replace(base, "%s", "requires:\n  features: [refresh_token_rotation]", 1)
+		yaml := strings.Replace(base, "%s", "requires:\n  features: [warp_drive]", 1)
 		_, err := ParseBytes([]byte(yaml))
-		if err == nil || !strings.Contains(err.Error(), "refusing to load dadl") || !strings.Contains(err.Error(), `"refresh_token_rotation"`) {
-			t.Fatalf("error = %v, want refusal naming refresh_token_rotation", err)
+		if err == nil || !strings.Contains(err.Error(), "refusing to load dadl") || !strings.Contains(err.Error(), `"warp_drive"`) {
+			t.Fatalf("error = %v, want refusal naming warp_drive", err)
 		}
 	})
 	t.Run("dev build skips version range with warning", func(t *testing.T) {

@@ -140,7 +140,7 @@ func compiledTestContext(i int) GateContext {
 	rng := rand.New(rand.NewPCG(uint64(i), 0x5eed)) //nolint:gosec // G404: a fixed test sequence, no secret
 	users := []userctx.UserContext{
 		{UserID: "u1", CompanyID: "c1", Plan: "pro", Roles: []string{prodAccessAdmin}, Authenticated: true, CallerID: "agent", CallerClass: prodClassStandard},
-		{UserID: "u2", Plan: "free", Authenticated: true, CallerID: "bureau", CallerClass: prodClassTrusted},
+		{UserID: "u2", Plan: "free", Authenticated: true, CallerID: "ci-runner", CallerClass: prodClassTrusted},
 		{UserID: "u3", Authenticated: true, CallerClass: prodClassRestricted},
 		{UserID: testUserAnonymous, CallerClass: testCallerUntrust},
 		{UserID: "u5", Authenticated: true},
@@ -174,7 +174,7 @@ func compiledTestContext(i int) GateContext {
 		c.Phase = PhasePost
 		c.Response = &backend.ToolResult{Content: []any{map[string]any{
 			testContentKeyType: testContentText,
-			testContentText:    "Contact jane@example.org or +49 30 1234567, card 4111 1111 1111 1111, host 192.0.2.7, key " + "AKIA" + "IOSFODNN7EXAMPLE",
+			testContentText:    "Contact jane@example.org or +1 202 555 0143, card 4111 1111 1111 1111, host 192.0.2.7, key " + "AKIA" + "IOSFODNN7EXAMPLE",
 		}}}
 	} else {
 		c.Preflight = rng.IntN(2) == 0

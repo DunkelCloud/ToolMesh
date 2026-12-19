@@ -78,6 +78,28 @@ for the full narrative and details.
   `entries of backends.yaml did not load and their tools are not served`
   sums them up. A reload still goes without such an entry, as a restart
   does. See [Backend Configuration](docs/configuration.md#backend-configuration).
+- Every gate policy was compiled anew for each evaluation. A regular
+  expression literal costs tens of milliseconds to compile, which every
+  call paid per policy, and `tell_me_my_rights`, which asks the policies
+  about every tool the caller may use, took minutes with a few thousand
+  tools; clients gave up long before. Policies are now compiled once when
+  they load, and each evaluation still runs in a fresh runtime of its own,
+  so policies keep no state between calls and share none. The verdicts,
+  reasons and changes are the same as before. A policy that does not
+  compile is logged at startup as the error
+  `policy does not compile, every call it runs for is refused` and refuses
+  those calls with its `SyntaxError`, as before. A policy with a tagged
+  template is still compiled for every evaluation, as goja would share the
+  template's strings array between runtimes; the start log names it with a
+  warning. See [Gate Policies](docs/configuration.md#gate-policies).
+- `tell_me_my_rights` with `backend` asked the policies about every tool and
+  left out the tools of other backends afterwards; it now asks about the
+  tools of that backend only. When the caller gives up while the policies
+  are asked, they stop, and the call ends with an error instead of an
+  answer that left tools out. A call whose caller had given up was not
+  written to an audit store that refuses an ended request, such as SQLite;
+  it now is. See
+  [Asking what a caller may do](docs/configuration.md#asking-what-a-caller-may-do-tell_me_my_rights).
 
 ## [0.7.0] - 2026-12-11
 

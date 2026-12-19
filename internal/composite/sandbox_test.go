@@ -16,9 +16,11 @@ package composite
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
@@ -270,5 +272,40 @@ func TestScanCode_ExtendedStatements(t *testing.T) {
 	_, err := ScanCode(code, "test")
 	if err != nil {
 		t.Fatalf("parse error: %v", err)
+	}
+}
+
+// TestSandbox_FreezeProgramsApplyInEveryRuntime: the freeze scripts are
+// compiled once, and the compiled programs clear the constructor slots in
+// every runtime they run in, also in runtimes locked down at the same time.
+func TestSandbox_FreezeProgramsApplyInEveryRuntime(t *testing.T) {
+	if len(prototypeFreezePrograms) != len(prototypeFreezeScripts) {
+		t.Fatalf("%d programs for %d scripts", len(prototypeFreezePrograms), len(prototypeFreezeScripts))
+	}
+	for i, p := range prototypeFreezePrograms {
+		if p == nil {
+			t.Fatalf("freeze script %d does not compile: %s", i, prototypeFreezeScripts[i])
+		}
+	}
+	const check = `[(function(){}).constructor, [].constructor.constructor, ({}).constructor,
+		(async function(){}).constructor, (function*(){}).constructor].every(function (c) { return c === undefined; })`
+	errs := make(chan string, 80)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 10 {
+				rt := goja.New()
+				LockdownRuntime(rt)
+				v, err := rt.RunString(check)
+				if err != nil || !v.ToBoolean() {
+					errs <- fmt.Sprintf("constructor slots after lockdown: %v, %v", v, err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Error(e)
 	}
 }

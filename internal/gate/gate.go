@@ -26,11 +26,14 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"time"
 
 	"github.com/DunkelCloud/ToolMesh/internal/audit"
 	"github.com/DunkelCloud/ToolMesh/internal/composite"
 	"github.com/dop251/goja"
+	jsast "github.com/dop251/goja/ast"
+	"github.com/dop251/goja/file"
 )
 
 func init() {
@@ -58,6 +61,13 @@ type Gate struct {
 type policy struct {
 	name   string
 	source string
+	// program is the policy compiled once when it is loaded; it runs in a
+	// fresh runtime for every evaluation, so that compiling, which costs most
+	// for regular expressions, is not paid per call. Nil when the source does
+	// not compile, and such a policy refuses every call it runs for, or when
+	// its program cannot be shared (see compilePolicy); evalPolicy then
+	// compiles the source for each evaluation.
+	program *goja.Program
 	// enforceWithKit is set by the directive "// toolmesh: enforce-with-kit"
 	// in the policy's header comment: the policy runs in the pre-execution
 	// phase even when a kit the caller holds covers the tool. Without it the
@@ -101,9 +111,17 @@ func New(policiesDir string, logger *slog.Logger) (*Gate, error) {
 		}
 
 		d := parseDirectives(string(data))
+		program, shared, cerr := compilePolicy(string(data))
+		switch {
+		case cerr != nil:
+			logger.Error("policy does not compile, every call it runs for is refused", "name", entry.Name(), "error", cerr)
+		case !shared:
+			logger.Warn("policy uses a tagged template and is compiled for every evaluation", "name", entry.Name())
+		}
 		g.policies = append(g.policies, policy{
 			name:           entry.Name(),
 			source:         string(data),
+			program:        program,
 			enforceWithKit: d.enforceWithKit,
 		})
 		withKit := withKitSkipped
@@ -191,6 +209,91 @@ func (g *Gate) logRejection(policy string, gctx GateContext, err error) {
 	g.logger.Warn(msgPolicyRejectedRequest, attrs...)
 }
 
+// scriptName is the name goja's RunString gives the script it runs; policies
+// are compiled under it, so that errors and stack traces read as they did
+// when each evaluation compiled the source itself.
+const scriptName = ""
+
+// compilePolicy compiles the source of a policy as RunString would, into a
+// program that runtimes share. It returns a nil program with shared false
+// when the policy has a tagged template: goja builds the strings array of
+// such a template on memory of the program, so that Object.freeze in one
+// runtime writes what another reads. Such a policy is compiled for every
+// evaluation, as are policies that do not compile (err), which refuse every
+// call they run for.
+func compilePolicy(src string) (program *goja.Program, shared bool, err error) {
+	parsed, err := goja.Parse(scriptName, src)
+	if err != nil {
+		return nil, false, err
+	}
+	if hasTaggedTemplate(parsed) {
+		return nil, false, nil
+	}
+	program, err = goja.CompileAST(parsed, false)
+	if err != nil {
+		return nil, false, err
+	}
+	return program, true, nil
+}
+
+var (
+	templateLiteralType = reflect.TypeFor[*jsast.TemplateLiteral]()
+	sourceFileType      = reflect.TypeFor[*file.File]()
+)
+
+// hasTaggedTemplate reports whether a tagged template appears anywhere in
+// the program. It walks every node by reflection rather than by a list of
+// node types, so that no kind of node can hide one.
+func hasTaggedTemplate(program *jsast.Program) bool {
+	type visit struct {
+		ptr uintptr
+		typ reflect.Type
+	}
+	seen := map[visit]bool{}
+	var walk func(v reflect.Value) bool
+	walk = func(v reflect.Value) bool {
+		switch v.Kind() {
+		case reflect.Pointer:
+			if v.IsNil() || v.Type() == sourceFileType {
+				return false
+			}
+			if v.Type() == templateLiteralType && !v.Elem().FieldByName("Tag").IsNil() {
+				return true
+			}
+			key := visit{v.Pointer(), v.Type()}
+			if seen[key] {
+				return false
+			}
+			seen[key] = true
+			return walk(v.Elem())
+		case reflect.Interface:
+			return !v.IsNil() && walk(v.Elem())
+		case reflect.Struct:
+			for i := range v.NumField() {
+				if walk(v.Field(i)) {
+					return true
+				}
+			}
+		case reflect.Slice, reflect.Array:
+			for i := range v.Len() {
+				if walk(v.Index(i)) {
+					return true
+				}
+			}
+		case reflect.Map:
+			for it := v.MapRange(); it.Next(); {
+				if walk(it.Value()) {
+					return true
+				}
+			}
+		default:
+			// Scalars, strings and functions hold no nodes.
+		}
+		return false
+	}
+	return walk(reflect.ValueOf(program))
+}
+
 // gatePolicyTimeout is the maximum time a gate policy may run before being interrupted.
 const gatePolicyTimeout = 5 * time.Second
 
@@ -263,7 +366,14 @@ func (g *Gate) evalPolicy(p policy, gctx GateContext) ([]audit.PolicyModificatio
 		return nil, fmt.Errorf("set ctx: %w", err)
 	}
 
-	_, err = vm.RunString(p.source)
+	// A policy without a program is compiled here: one that does not
+	// compile refuses the call with its SyntaxError, as it always did, and
+	// one whose program cannot be shared runs from a program of its own.
+	if p.program != nil {
+		_, err = vm.RunProgram(p.program)
+	} else {
+		_, err = vm.RunString(p.source)
+	}
 	if err != nil {
 		var jsErr *goja.Exception
 		if errors.As(err, &jsErr) {

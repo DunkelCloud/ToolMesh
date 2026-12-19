@@ -1074,6 +1074,14 @@ reason names the policy and its message. Discovery (`discover_tools`,
 `toolmesh.discover`) does not ask the policies: its `grant_required` marker
 comes from the kit definitions alone.
 
+The policies are asked about one tool after the other: the overview asks
+about every tool the caller may call or get through a kit, `backend` about
+the tools of that backend, the preflight about the tools named. When the
+caller gives up meanwhile, for example a client whose request timed out or
+a script that reached its time limit, they stop, and the call ends with an
+error such as `tell_me_my_rights: context canceled` instead of an answer
+that left tools out.
+
 Every answer also lists the kits the caller holds (`grants`, with id, expiry
 and time remaining) and its pending requests (`requests`, each with its
 approval link and fingerprint, so that the link can be handed over later), and
@@ -1136,6 +1144,18 @@ A policy sees one object, `ctx`:
 Policies load at startup. The log shows one line `loaded policy` per file,
 and a warning for every tool-name literal in a policy that matches no
 registered tool, a branch that would never fire.
+
+Each policy is compiled once when it loads. Every evaluation runs it in a
+fresh runtime of its own: a policy keeps no state from one call to the next,
+and policies share none, so a global variable or a change to a prototype
+lasts for one evaluation of one policy. A policy that does not compile is
+logged as the error `policy does not compile, every call it runs for is
+refused` and refuses each call it runs for with its `SyntaxError`. A policy
+with a tagged template (``String.raw`…` ``) is compiled for every evaluation
+instead, as the template's strings array would be shared between runtimes;
+the start log names it with the warning `policy uses a tagged template and
+is compiled for every evaluation`. Compiling costs most for regular
+expressions, so such a policy slows every call it runs for.
 
 A policy's refusal of a call is logged as the warning `policy rejected
 request`, with the policy, the tool, the user and the error. A refusal in a

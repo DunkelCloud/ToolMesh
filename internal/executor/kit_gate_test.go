@@ -101,6 +101,12 @@ func newKitGateLogged(t *testing.T, policies map[string]string, logger *slog.Log
 // with the shipped prod-access policy plus the given policies.
 func newKitGateExecutor(t *testing.T, policies map[string]string) (*Executor, *recordingAudit) {
 	t.Helper()
+	return newKitPipelineExecutor(t, newKitGate(t, policies))
+}
+
+// newKitPipelineExecutor is newKitGateExecutor with the given gate pipeline.
+func newKitPipelineExecutor(t *testing.T, pipeline *gate.Pipeline) (*Executor, *recordingAudit) {
+	t.Helper()
 	engine, err := authz.OpenEmbedded(context.Background(), authz.EmbeddedOptions{Path: filepath.Join(t.TempDir(), authz.DBFileName)})
 	if err != nil {
 		t.Fatalf("OpenEmbedded: %v", err)
@@ -116,12 +122,17 @@ func newKitGateExecutor(t *testing.T, policies map[string]string) (*Executor, *r
 	}); err != nil {
 		t.Fatalf("ApplyPolicy: %v", err)
 	}
-	composite := backend.NewCompositeBackend(map[string]backend.ToolBackend{
+	rec := &recordingAudit{}
+	return New(engine, nil, kitTestComposite(), pipeline, rec, time.Second, newTestLogger(), nil, nil), rec
+}
+
+// kitTestComposite routes the tools of the kit tests: graylog_search (read),
+// graylog_delete_stream (write) and unifi_list_clients (read).
+func kitTestComposite() *backend.CompositeBackend {
+	return backend.NewCompositeBackend(map[string]backend.ToolBackend{
 		testBackendGraylog: &classifiedBackend{access: map[string]string{"search": testAccessRead, "delete_stream": testAccessWrite}},
 		testBackendUnifi:   &classifiedBackend{access: map[string]string{"list_clients": testAccessRead}},
 	})
-	rec := &recordingAudit{}
-	return New(engine, nil, composite, newKitGate(t, policies), rec, time.Second, newTestLogger(), nil, nil), rec
 }
 
 // kitCaller is an authenticated caller of the class, connected as the kit

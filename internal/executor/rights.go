@@ -88,6 +88,10 @@ func (e *Executor) Kits() []authz.Kit {
 // gateRights); without, a kit counts when its definition covers the tool
 // and no policy is asked, which costs no checks beyond the one per tool.
 // The answer is information only: ExecuteTool checks every call again.
+//
+// With verify, the policies are asked about one tool after the other until
+// ctx ends; the tools not asked about by then are denied (see gateRights).
+// A caller that may see ctx end checks ctx.Err() and discards the answer.
 func (e *Executor) AssessTools(ctx context.Context, uc *userctx.UserContext, tools []backend.ToolDescriptor, verify bool) []ToolRight {
 	reqs := e.authzRequests(ctx, uc, tools)
 	var out []ToolRight
@@ -100,10 +104,14 @@ func (e *Executor) AssessTools(ctx context.Context, uc *userctx.UserContext, too
 		out = e.assess(ctx, reqs, e.checkAll(ctx, reqs), verify)
 	}
 	if verify {
-		e.gateRights(uc, reqs, out)
+		e.gateRights(ctx, uc, reqs, out)
 	}
 	return out
 }
+
+// BackendOf returns the backend a call of the tool is routed to, as
+// ToolRight.Backend names it: empty when no backend claims the tool.
+func (e *Executor) BackendOf(tool string) string { return e.routedBackend(tool) }
 
 // gateRights asks the pre-execution policies about every tool the caller
 // may execute or get through a kit, as ExecuteTool would after the
@@ -113,12 +121,24 @@ func (e *Executor) AssessTools(ctx context.Context, uc *userctx.UserContext, too
 // replaces the gate, except for policies that declare enforce-with-kit), or
 // denied when no kit does; an escalatable tool keeps only the kits with
 // which the gate passes. Tools the caller may not see are left alone.
-func (e *Executor) gateRights(uc *userctx.UserContext, reqs []authz.Request, rights []ToolRight) {
+//
+// The policies run for one tool after the other, which is what an answer
+// costs; they stop when ctx ends, as when the caller has given up. A tool
+// they have not been asked about by then is denied, without kits: an answer
+// never names a tool allowed or escalatable that the policies were not
+// asked about.
+func (e *Executor) gateRights(ctx context.Context, uc *userctx.UserContext, reqs []authz.Request, rights []ToolRight) {
 	if e.gate == nil {
 		return
 	}
 	for i := range rights {
 		r := &rights[i]
+		if ctx.Err() != nil {
+			if r.Verdict != VerdictDenied {
+				*r = ToolRight{Tool: r.Tool, Backend: r.Backend, Verdict: VerdictDenied}
+			}
+			continue
+		}
 		switch r.Verdict {
 		case VerdictAllowed:
 			refusal := e.gatePreflight(uc, reqs[i], nil)
@@ -428,6 +448,9 @@ func (e *Executor) remedyText(kits []string) string {
 		subject, RightsToolName, RequestGrantToolName)
 }
 
+// rightsAuditTimeout bounds the audit write of a tell_me_my_rights call.
+const rightsAuditTimeout = 5 * time.Second
+
 // AuditRightsQuery records a call of tell_me_my_rights in the audit trail.
 // Its answer lists what the caller may and may not do, the first thing an
 // agent that was taken over would look up, so every call is recorded.
@@ -457,6 +480,12 @@ func (e *Executor) AuditRightsQuery(ctx context.Context, params map[string]any, 
 		entry.Status = statusError
 		entry.Error = failure
 	}
+	// A caller that gives up does not keep its query out of the audit
+	// trail: the entry is written after its context ended, as when the
+	// policies stopped for it, and a store that hangs holds the answer up
+	// for rightsAuditTimeout at most.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rightsAuditTimeout)
+	defer cancel()
 	if err := e.audit.Record(ctx, entry); err != nil {
 		e.logger.ErrorContext(ctx, "failed to record audit entry", "traceId", entry.TraceID, "tool", entry.Tool, "error", err)
 	}

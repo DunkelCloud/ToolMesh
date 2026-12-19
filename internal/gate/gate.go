@@ -226,12 +226,15 @@ func compilePolicy(src string) (program *goja.Program, shared bool, err error) {
 	if err != nil {
 		return nil, false, err
 	}
-	if hasTaggedTemplate(parsed) {
-		return nil, false, nil
-	}
+	tagged := hasTaggedTemplate(parsed)
+	// Compiled also when it is not kept, so that an error the compiler
+	// finds is reported as one.
 	program, err = goja.CompileAST(parsed, false)
 	if err != nil {
 		return nil, false, err
+	}
+	if tagged {
+		return nil, false, nil
 	}
 	return program, true, nil
 }

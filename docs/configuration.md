@@ -1151,7 +1151,7 @@ and policies share none, so a global variable or a change to a prototype
 lasts for one evaluation of one policy. A policy that does not compile is
 logged as the error `policy does not compile, every call it runs for is
 refused` and refuses each call it runs for with its `SyntaxError`. A policy
-with a tagged template (``String.raw`…` ``) is compiled for every evaluation
+with a tagged template (`` String.raw`…` ``) is compiled for every evaluation
 instead, as the template's strings array would be shared between runtimes;
 the start log names it with the warning `policy uses a tagged template and
 is compiled for every evaluation`. Compiling costs most for regular

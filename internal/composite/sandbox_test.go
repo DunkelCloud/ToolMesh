@@ -286,6 +286,11 @@ func TestSandbox_FreezeProgramsApplyInEveryRuntime(t *testing.T) {
 		if p == nil {
 			t.Fatalf("freeze script %d does not compile: %s", i, prototypeFreezeScripts[i])
 		}
+		// A template literal could share its strings between the runtimes
+		// that run the program.
+		if strings.ContainsRune(prototypeFreezeScripts[i], '`') {
+			t.Errorf("freeze script %d has a template literal: %s", i, prototypeFreezeScripts[i])
+		}
 	}
 	const check = `[(function(){}).constructor, [].constructor.constructor, ({}).constructor,
 		(async function(){}).constructor, (function*(){}).constructor].every(function (c) { return c === undefined; })`

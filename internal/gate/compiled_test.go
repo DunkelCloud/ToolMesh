@@ -410,3 +410,17 @@ func TestGate_TaggedTemplatePolicyNotShared(t *testing.T) {
 		t.Errorf("%s = %+v, %v; want allowed", testToolName, res, err)
 	}
 }
+
+// TestCompilePolicy_TaggedTemplateWithCompileError: a policy with a tagged
+// template and an error only the compiler finds is reported as a policy that
+// does not compile, not as one compiled per evaluation.
+func TestCompilePolicy_TaggedTemplateWithCompileError(t *testing.T) {
+	program, shared, err := compilePolicy("var s = String.raw`x`;\nlet a; let a;")
+	if err == nil || program != nil || shared {
+		t.Errorf("compilePolicy = %v, %v, %v; want the compiler's error", program != nil, shared, err)
+	}
+	program, shared, err = compilePolicy("var s = String.raw`x`;")
+	if err != nil || program != nil || shared {
+		t.Errorf("compilePolicy = %v, %v, %v; want no shared program and no error", program != nil, shared, err)
+	}
+}

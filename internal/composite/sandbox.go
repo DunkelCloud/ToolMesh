@@ -46,8 +46,8 @@ var blockedGlobals = []string{
 // prototypeFreezeScripts clears the `constructor` reference on the intrinsic
 // prototypes so the prototype chain cannot be used to reach the Function
 // constructor, e.g. `(function(){}).constructor('code')()` or
-// `[].constructor.constructor('code')()`. Each statement runs in its own
-// RunString: a parse error in one (e.g. an unsupported literal) must not
+// `[].constructor.constructor('code')()`. Each statement is compiled and run
+// on its own: a parse error in one (e.g. an unsupported literal) must not
 // prevent the others from applying, and a surrounding try/catch does not
 // catch SyntaxErrors.
 var prototypeFreezeScripts = []string{
@@ -57,6 +57,25 @@ var prototypeFreezeScripts = []string{
 	// prototype's `constructor` slot, independent of Function.prototype (H-11).
 	`Object.defineProperty((async function(){}).constructor.prototype, 'constructor', {value: undefined, writable: false, configurable: false});`,
 	`Object.defineProperty((function*(){}).constructor.prototype, 'constructor', {value: undefined, writable: false, configurable: false});`,
+}
+
+// prototypeFreezePrograms holds prototypeFreezeScripts compiled once, by
+// index, as every runtime runs them: compiling them took most of the time a
+// runtime spent in LockdownRuntime. A program runs in any number of runtimes.
+// An entry is nil when its script does not compile; LockdownRuntime then runs
+// the source, as it did before.
+var prototypeFreezePrograms = compileScripts(prototypeFreezeScripts)
+
+// compileScripts compiles each script as RunString would, nil for one that
+// does not compile.
+func compileScripts(scripts []string) []*goja.Program {
+	out := make([]*goja.Program, len(scripts))
+	for i, s := range scripts {
+		if p, err := goja.Compile("", s, false); err == nil {
+			out[i] = p
+		}
+	}
+	return out
 }
 
 // LockdownRuntime removes the dangerous globals from the goja runtime and
@@ -78,7 +97,11 @@ func LockdownRuntime(rt *goja.Runtime) {
 
 	// Clear the constructor reference on the intrinsic prototypes while the real
 	// Function constructor is still reachable as the global binding.
-	for _, script := range prototypeFreezeScripts {
+	for i, script := range prototypeFreezeScripts {
+		if p := prototypeFreezePrograms[i]; p != nil {
+			_, _ = rt.RunProgram(p)
+			continue
+		}
 		_, _ = rt.RunString(script)
 	}
 

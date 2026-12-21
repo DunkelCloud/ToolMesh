@@ -230,6 +230,11 @@ func (h *Handler) rights(ctx context.Context, params map[string]any) (answer *ri
 	default:
 		h.overviewRights(ctx, uc, all, answer, kitsUsed)
 	}
+	// The policies stop asking when ctx ends, and the tools they did not
+	// get to count as denied: such an answer is incomplete, not given.
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Sprintf("%s: %s", toolTellMeMyRights, err)
+	}
 	answer.Kits = describeKits(h.executor.Kits(), kitsUsed)
 	return answer, ""
 }
@@ -374,10 +379,20 @@ func (h *Handler) preflight(ctx context.Context, uc *userctx.UserContext, all, l
 	}
 }
 
-// backendRights gives the verdict for each visible tool of one backend.
+// backendRights gives the verdict for each visible tool of one backend. Only
+// the tools routed to it are assessed, since the policies are asked about
+// every tool assessed.
 func (h *Handler) backendRights(ctx context.Context, uc *userctx.UserContext, all []backend.ToolDescriptor, name string, answer *rightsAnswer, kitsUsed map[string]bool) {
 	answer.Backend = name
-	for _, r := range h.executor.AssessTools(ctx, uc, all, true) {
+	var tools []backend.ToolDescriptor
+	for _, t := range all {
+		if h.executor.BackendOf(t.Name) == name {
+			tools = append(tools, t)
+		}
+	}
+	for _, r := range h.executor.AssessTools(ctx, uc, tools, true) {
+		// Routed again by the assessment: a reload in between may have
+		// moved a tool to another backend.
 		if r.Backend != name || !visible(r) {
 			continue
 		}

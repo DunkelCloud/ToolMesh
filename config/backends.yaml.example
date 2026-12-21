@@ -120,6 +120,8 @@ backends:
   #     # A larger body fails the call with response_too_large instead of
   #     # being cut off.
   #     max_response_size: "10MB"
+  #   health_check:
+  #     degrade_after: 2  # one failed check (a restart, a timeout) is not an outage yet
   #
   # For DADLs requiring credentials (download from https://dadl.ai/browse):
   # - name: vikunja
@@ -165,14 +167,18 @@ backends:
   #   # refresh_token_credential listed here: only the store for credentials
   #   # of users is written at run time. See docs/configuration.md, section
   #   # "Refresh tokens that the API replaces".
-  #   # Optional, for DADLs that declare a health check: how ToolMesh monitors
-  #   # it. Without this block the check runs at startup, after a reload and
+  #   # For DADLs that declare a health check: how ToolMesh monitors it.
+  #   # Without this block the check runs at startup, after a reload and
   #   # every 15 minutes; failures show up on /health and in the metrics.
+  #   # degrade_after: 2 is recommended when an alert follows the degraded
+  #   # state: with the default of 1, a single failed check (the API
+  #   # restarting, a deploy, one timeout) already counts as degraded for a
+  #   # whole interval. The other keys are optional.
   #   # (Not for a backend with user_credentials: it is not monitored in the
   #   # background, where no user and so no credential exists.)
   #   health_check:
-  #     interval: 1h               # poll hourly instead (minimum 30s, 0 turns polling off)
   #     degrade_after: 2           # consecutive failures before "degraded" (default: 1)
+  #     interval: 1h               # poll hourly instead (minimum 30s, 0 turns polling off)
   #     warn_before: 7d            # warn this long before a known credential expiry (default: 7d)
   #     auth_expires_at: 2026-12-31  # credential expiry, when the API does not report it
 

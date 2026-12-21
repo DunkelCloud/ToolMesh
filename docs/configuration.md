@@ -2772,6 +2772,12 @@ backends:
 
 Choose the interval by how soon you want to hear about a broken credential
 and by what the API allows: every check is a real, authenticated request.
+Set `degrade_after: 2` when an alert follows the degraded state, such as an
+alert on [`toolmesh_backend_health_degraded`](metrics.md#toolmesh_backend_health_degraded-gauge):
+with the default of 1, a single failed check, from the API restarting, a
+deploy or one timeout, counts as degraded until the next check passes, a
+whole interval later. With 2, a backend counts as degraded once it has failed
+two checks in a row, one interval later than with 1.
 With `interval: 0` the check runs only at startup, after a reload, and
 whenever someone calls `<backend>_health`. Every result, polled or on
 demand, counts toward the backend's state. `auth_expires_at` covers APIs whose check endpoint does not report when

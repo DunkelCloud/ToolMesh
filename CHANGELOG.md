@@ -33,6 +33,12 @@ for the full narrative and details.
   the OpenFGA one above; it reports none now. OpenFGA v1.23.1 also raises
   `modernc.org/sqlite` to v1.62.0 (was v1.60.1), which the SQLite audit
   store and `grant-anchors.db` use as well.
+- With `golang.org/x/crypto` v0.62.0 the SSH backends prefer other key
+  exchanges: after `mlkem768x25519-sha256` they now offer
+  `ecdh-sha2-nistp384` and `ecdh-sha2-nistp521` before `curve25519-sha256`
+  and `ecdh-sha2-nistp256`. A server without ML-KEM, such as OpenSSH before
+  9.9, agrees on P-384 instead of Curve25519. ToolMesh does not set the key
+  exchanges itself.
 
 ### Added
 

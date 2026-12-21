@@ -11,6 +11,29 @@ for the full narrative and details.
 
 ## [Unreleased]
 
+### Security
+
+- The embedded OpenFGA is v1.23.1 (was v1.22.0), with the fixes of the five
+  OpenFGA advisories that v1.23.0 resolves. One of them concerns the
+  embedded engine:
+  [GHSA-637h-v79h-mvqf](https://github.com/openfga/openfga/security/advisories/GHSA-637h-v79h-mvqf).
+  A check that ends before its evaluation has finished could answer wrongly
+  when the model combines relations with `or`, `and` or `but not`, as the
+  ToolMesh model does. ToolMesh sets no deadline of its own on a check and
+  leaves OpenFGA's check query cache off, so a wrong answer was possible
+  only for a check whose caller's context ended while it ran. The other
+  four advisories (GHSA-m562-64rh-w5h6, GHSA-ff83-98vv-96mp,
+  GHSA-vqr9-86pc-9932, GHSA-jrgh-3793-rjvj) concern conditions and the
+  ListUsers API, which the ToolMesh model and engine do not use. The
+  database of the embedded engine keeps its schema, so an earlier image
+  still opens it.
+- `golang.org/x/net` is v0.65.0 (was v0.59.0) and `golang.org/x/crypto`
+  v0.62.0 (was v0.57.0). `govulncheck ./...` reported six advisories of
+  `golang.org/x/net` in code that ToolMesh reaches (HTTP/2 and IDNA) besides
+  the OpenFGA one above; it reports none now. OpenFGA v1.23.1 also raises
+  `modernc.org/sqlite` to v1.62.0 (was v1.60.1), which the SQLite audit
+  store and `grant-anchors.db` use as well.
+
 ### Added
 
 - OAuth2 APIs that issue a new refresh token with every token request and no

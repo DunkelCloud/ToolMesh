@@ -16,6 +16,7 @@ package backend
 
 import (
 	"context"
+	"crypto/tls"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -125,6 +126,32 @@ func TestSSRFSafeTransport_AllowPrivate(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		t.Errorf("status = %d, want 200", resp.StatusCode)
+	}
+}
+
+// TestSSRFSafeTransport_AgreesOnHybridKeyExchange pins that the transport of
+// the backends keeps Go's default key exchanges: with a server that offers
+// it, TLS agrees on the hybrid post-quantum X25519MLKEM768. Setting curve
+// preferences, or a go line in go.mod before 1.24, would lose it.
+func TestSSRFSafeTransport_AgreesOnHybridKeyExchange(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	// The test server's certificate is self-signed, hence tlsSkipVerify.
+	client := &http.Client{Transport: SSRFSafeTransport(5*time.Second, true, true)}
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.TLS == nil {
+		t.Fatal("no TLS connection state")
+	}
+	if resp.TLS.CurveID != tls.X25519MLKEM768 {
+		t.Errorf("key exchange = %v, want %v", resp.TLS.CurveID, tls.X25519MLKEM768)
 	}
 }
 

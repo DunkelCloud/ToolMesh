@@ -321,8 +321,12 @@ func (p *Process) failure(err error) error {
 // stopGrace, and returns its exit status, -1 when it was ended.
 func (p *Process) wait() int {
 	_ = p.stdin.Close()
-	done := make(chan error, 1)
-	go func() { done <- p.cmd.Wait() }()
+	// The exit status comes from ProcessState; Wait's error adds nothing.
+	done := make(chan struct{})
+	go func() {
+		_ = p.cmd.Wait()
+		close(done)
+	}()
 	select {
 	case <-done:
 	case <-time.After(stopGrace):

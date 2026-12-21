@@ -45,6 +45,8 @@ func idKey(state, id string) string           { return prefixGrants + state + ":
 // now in Unix milliseconds, and counts the others in count. An entry whose
 // kit is the one in matchKit is returned from the script as
 // {"existing", entry} when matchKit is set.
+//
+//nolint:dupword // Lua closes nested blocks with consecutive "end" lines.
 const pruneLua = `
 local count = 0
 local all = redis.call("HGETALL", KEYS[1])

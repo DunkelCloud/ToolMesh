@@ -381,7 +381,7 @@ Both resolve the tag to a digest and print it. To run exactly the image you chec
 
 ## Building from source
 
-Go 1.26 or later.
+Go 1.27 or later.
 
 ```bash
 make build    # binaries

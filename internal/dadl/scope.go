@@ -696,11 +696,11 @@ func (e *ScopeError) Error() string {
 		var how string
 		switch {
 		case v.Credential != "" && fix != "":
-			how = fmt.Sprintf("give this backend a credential of its own with `%s` in the backends.yaml entry; `%s` instead makes it read that variable itself, which every entry that owns or lists it reads too", fix, wide)
+			how = fmt.Sprintf("give this backend a credential of its own with %#q in the backends.yaml entry; %#q instead makes it read that variable itself, which every entry that owns or lists it reads too", fix, wide)
 		case v.Credential != "":
-			how = fmt.Sprintf("`%s` in the backends.yaml entry makes it read that variable itself, which every entry that owns or lists it reads too", wide)
+			how = fmt.Sprintf("%#q in the backends.yaml entry makes it read that variable itself, which every entry that owns or lists it reads too", wide)
 		case wide != "":
-			how = fmt.Sprintf("this backend's credentials would be sent there; if you know the destination belongs to the API, allow it with `%s` in the backends.yaml entry", wide)
+			how = fmt.Sprintf("this backend's credentials would be sent there; if you know the destination belongs to the API, allow it with %#q in the backends.yaml entry", wide)
 		default:
 			how = "only a change to the DADL can fix this"
 		}

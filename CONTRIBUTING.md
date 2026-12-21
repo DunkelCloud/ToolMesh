@@ -6,7 +6,7 @@ Thank you for your interest in contributing to ToolMesh.
 
 ### Prerequisites
 
-- Go 1.26+
+- Go 1.27+
 - Docker and Docker Compose v2
 
 ### Getting Started

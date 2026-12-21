@@ -39,6 +39,13 @@ for the full narrative and details.
   and `ecdh-sha2-nistp256`. A server without ML-KEM, such as OpenSSH before
   9.9, agrees on P-384 instead of Curve25519. ToolMesh does not set the key
   exchanges itself.
+- Building ToolMesh requires Go 1.27.5 or later (was 1.26); the Docker
+  image is built with `golang:1.27-alpine`. Go 1.27.5 and 1.26.12 are the
+  first releases in their lines that prefer P-384 and P-521 to X25519 and
+  P-256 in TLS clients when no hybrid post-quantum key exchange is
+  possible; the `go` line keeps toolchains before them from building
+  ToolMesh. Outgoing TLS connections still agree on `X25519MLKEM768` with
+  servers that offer it, and nothing in ToolMesh sets the curves itself.
 
 ### Added
 

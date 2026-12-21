@@ -114,7 +114,7 @@ func TestFileUserStore_UnframedEntryIsUnreadable(t *testing.T) {
 	if _, err := rand.Read(nonce); err != nil {
 		t.Fatal(err)
 	}
-	unframed := s.aead.Seal(nil, nonce, []byte(usSecret), sealAAD(slot.canonical()))
+	unframed := s.aead.Seal(nil, nonce, []byte(usSecret), sealAAD(slot.canonical())) //nolint:gosec // G407: rand.Read fills the nonce above
 	usRewrite(t, dir, func(f *userFile) {
 		f.Entries[0].Nonce, f.Entries[0].Value = nonce, unframed
 	})

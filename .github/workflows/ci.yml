@@ -29,13 +29,13 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
         with:
-          go-version: "1.26"
+          go-version: "1.27"
       - uses: golangci/golangci-lint-action@v9
         with:
           # Pin to a known-good lint version. The action otherwise floats to
           # the latest release; bump deliberately, alongside a cleanup commit,
           # when adopting a newer version.
-          version: v2.12.2
+          version: v2.16.0
 
   build:
     runs-on: ubuntu-latest
@@ -44,7 +44,7 @@ jobs:
 
       - uses: actions/setup-go@v6
         with:
-          go-version: "1.26"
+          go-version: "1.27"
 
       - name: Download dependencies
         run: go mod download

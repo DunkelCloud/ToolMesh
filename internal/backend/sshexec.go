@@ -180,7 +180,7 @@ func (a *SSHAdapter) run(ctx context.Context, host sshHost, line string, timeout
 		_ = session.Signal(ssh.SIGTERM)
 		_ = client.Close()
 		select {
-		case <-done:
+		case <-done: //nolint:errcheck // after the cancel the command's own result no longer counts
 		case <-time.After(sshCloseGrace):
 		}
 		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {

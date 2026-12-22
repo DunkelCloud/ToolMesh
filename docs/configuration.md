@@ -2880,7 +2880,7 @@ The exit code is 0 whatever the report says, and 2 for a wrong argument.
 
 | Class | Meaning |
 |-------|---------|
-| `auth` | The API did not accept the credentials (401), a login or a token request failed, or a credential is not set. As long as a credential is not set, every refusal of the API (4xx) except 408 and 429 counts here |
+| `auth` | The API did not accept the credentials (401), a login or a token request failed, or a credential is not set. As long as a credential is not set and no call of the backend has succeeded since the start, every refusal of the API (4xx) except 408 and 429 counts here |
 | `permission` | The API knows the account and refuses the call (403) |
 | `schema` | The arguments were refused, by ToolMesh or by the API (400, 422), or the DADL has a defect |
 | `timeout` | A deadline passed before the answer came (408 included) |

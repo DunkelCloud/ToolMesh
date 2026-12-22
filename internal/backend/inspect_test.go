@@ -74,7 +74,7 @@ func (l *requestLog) assertBare(t *testing.T, secret string) {
 func TestRESTAdapter_Reach(t *testing.T) {
 	const secret = "reach-secret-value" //nolint:gosec // test value
 	t.Setenv(fcVariable, secret)
-	auth := dadl.AuthConfig{Type: "bearer", Credential: fcCredential}
+	auth := dadl.AuthConfig{Type: testTokenBearer, Credential: fcCredential}
 
 	for _, status := range []int{http.StatusOK, http.StatusUnauthorized, http.StatusFound, http.StatusBadGateway} {
 		var log requestLog

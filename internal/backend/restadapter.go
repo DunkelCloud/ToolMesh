@@ -98,6 +98,7 @@ type RESTAdapter struct {
 	syntheticHealth     bool                          // the DADL's health check is offered as the synthetic health tool (spec §4.6)
 	authExpiresAt       time.Time                     // operator-recorded credential expiry from backends.yaml; zero = unknown
 	healthObserver      atomic.Pointer[HealthObserver]
+	succeeded           atomic.Bool                  // a call has succeeded; see Execute
 	userCredentials     []UserCredential             // credentials every user stores for themselves (backends.yaml user_credentials); nil = none
 	userAccounts        *credentials.UserScopedStore // resolves the account a call uses; nil without user credentials
 }
@@ -831,7 +832,13 @@ func (a *RESTAdapter) Execute(ctx context.Context, toolName string, params map[s
 		}
 		result.Metadata[MetadataKeyAccount] = account
 	}
-	if refused(result) && len(a.MissingCredentials(ctx)) > 0 {
+	switch {
+	case err != nil || result == nil:
+	case !result.IsError:
+		a.succeeded.Store(true)
+	case refused(result) && !a.succeeded.Load() && len(a.MissingCredentials(ctx)) > 0:
+		// Once a call has succeeded, the API works without the credential,
+		// and its refusals mean what they say.
 		result.FailureClass = toolerr.ClassAuth
 	}
 	return result, err

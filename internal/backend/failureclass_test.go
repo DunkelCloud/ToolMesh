@@ -204,11 +204,11 @@ func fcAuthAdapter(t *testing.T, url string, auth dadl.AuthConfig) *RESTAdapter 
 }
 
 // An API refuses a request without credentials in a way of its own. As long
-// as the credential is not set, that is a matter of the login, whatever the
-// status says.
+// as the credential is not set and no call has succeeded, that is a matter of
+// the login, whatever the status says.
 func TestFailureClass_WithoutACredential(t *testing.T) {
 	srv := fcServer(t)
-	auth := dadl.AuthConfig{Type: "bearer", Credential: fcCredential}
+	auth := dadl.AuthConfig{Type: testTokenBearer, Credential: fcCredential}
 	for _, tc := range []struct {
 		status        any
 		notSet, isSet toolerr.Class
@@ -230,6 +230,31 @@ func TestFailureClass_WithoutACredential(t *testing.T) {
 					t.Errorf("class = %q, want %q (%v %+v)", got, want, err, result)
 				}
 			})
+		}
+	}
+}
+
+// An API that has answered a call without the credential does not need it, so
+// a later refusal means what its status says.
+func TestFailureClass_WithoutACredentialTheAPIDoesNotNeed(t *testing.T) {
+	t.Setenv(fcVariable, "")
+	a := fcAuthAdapter(t, fcServer(t).URL, dadl.AuthConfig{Type: testTokenBearer, Credential: fcCredential})
+	for i, tc := range []struct {
+		status int
+		want   toolerr.Class
+	}{
+		{404, toolerr.ClassAuth},
+		{200, ""},
+		{404, toolerr.ClassTarget},
+		{400, toolerr.ClassSchema},
+		{401, toolerr.ClassAuth},
+	} {
+		result, err := a.Execute(t.Context(), fcToolStatus, map[string]any{fcParamCode: tc.status})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := ResultClass(result); got != tc.want {
+			t.Errorf("call %d, status %d: class = %q, want %q", i+1, tc.status, got, tc.want)
 		}
 	}
 }

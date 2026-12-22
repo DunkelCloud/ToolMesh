@@ -420,7 +420,7 @@ func NewMCPAdapterFromEntries(entries []BackendEntry, creds credentials.Credenti
 			continue
 		}
 		if entry.Transport != transportTypeHTTP && entry.Transport != transportTypeSTDIO {
-			logger.Error("backend refused: transport must be http, stdio, rest or ssh",
+			logger.Error("backend refused: transport is missing or unknown",
 				"name", entry.Name, "transport", entry.Transport)
 			continue
 		}

@@ -1238,7 +1238,7 @@ CREDENTIAL_BRAVE_API_KEY=BSA-xxxxx
 
 The calls of two kinds of backends fail with an error that names the credential instead of going out without it, and the `WARN` line says so: a backend that logs in for a session (`auth.type: session`) cannot log in, and a backend that authenticates as the calling user (`user_credentials`) sends no call without authentication. Of the latter, the `WARN` line reports the credentials that stay with the instance, such as an OAuth2 client id, and not the ones each user stores.
 
-A credential the backend works without is not reported: a login field that `auth.login.optional` lists, and the `session_token_credential` of `sigv4`, which long-term keys come without. For the temporary keys of AWS (`ASIA…`), which are valid only with their session token, it is. The REST backends of a unit (`TOOLMESH_UNITS_DIR`) are not checked when they load; for them only the line of each call says so.
+A credential the backend works without is not reported: a login field that `auth.login.optional` lists, and the `session_token_credential` of `sigv4`, which long-term keys come without. For the temporary keys of AWS (`ASIA…`), which are valid only with their session token, it is. The REST backends of a unit (`TOOLMESH_UNITS_DIR`) are not checked when they load; there, a credential that is not set shows only in the calls.
 
 ### Why the environment is not the place for credentials
 

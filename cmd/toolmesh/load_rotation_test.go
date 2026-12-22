@@ -80,6 +80,7 @@ func TestLoadRESTBackends_RotatingRefreshToken(t *testing.T) {
 	}
 	t.Setenv(testUserKeyEnv, testUserKey())
 	t.Setenv("TOOLMESH_DATA_DIR", t.TempDir())
+	t.Setenv("CREDENTIAL_BOOKS_CLIENT_ID", "")
 	cfg, err := config.Load()
 	if err != nil {
 		t.Fatal(err)
@@ -110,5 +111,23 @@ func TestLoadRESTBackends_RotatingRefreshToken(t *testing.T) {
 	}
 	if got := notLoadedEntries(backendsCfg, named, nil); len(got) != 1 || got[0] != "ledger" {
 		t.Errorf("entries not loaded = %v, want the refused one", got)
+	}
+
+	// The client id stays with the instance and is not set: the load says
+	// so, and that the calls are refused. The refresh token is for the
+	// users to store and not reported.
+	var unset []string
+	for _, line := range strings.Split(string(buf.data), "\n") {
+		if strings.Contains(line, diagWarnMsg) {
+			unset = append(unset, line)
+		}
+	}
+	if len(unset) != 1 {
+		t.Fatalf("got %d %q lines, want one for the client id:\n%s", len(unset), diagWarnMsg, strings.Join(unset, "\n"))
+	}
+	for _, want := range []string{"level=WARN", "name=books", "sends no call without it", "credential=books_client_id", "variable=CREDENTIAL_BOOKS_CLIENT_ID"} {
+		if !strings.Contains(unset[0], want) {
+			t.Errorf("the warning does not contain %q:\n%s", want, unset[0])
+		}
 	}
 }

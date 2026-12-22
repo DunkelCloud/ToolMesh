@@ -38,6 +38,7 @@ const (
 	diagToken    = "testapi_token"
 	diagTokenVar = "CREDENTIAL_TESTAPI_TOKEN" //nolint:gosec // the name of a variable, not a credential
 	diagWarnMsg  = "credential not set"
+	diagGoesOut  = "calls of this backend go out without it"
 	diagError    = "ERROR"
 
 	// diagAuthDADL is testDADLContent with bearer auth on testapi_token.
@@ -145,6 +146,11 @@ backends:
     command: toolmesh-notloaded-test-no-such-command
   - transport: rest
     dadl: api.dadl
+  - name: capital
+    transport: Rest
+    dadl: api.dadl
+  - name: bare
+    dadl: api.dadl
 `,
 	})
 	bc := &buildBackendsConfig{
@@ -162,7 +168,7 @@ backends:
 	}
 	t.Cleanup(res.mcpAdapter.Close)
 
-	want := []string{diagNetbox, diagShell, "(entry 5, no name)"}
+	want := []string{diagNetbox, diagShell, "(entry 5, no name)", "capital", "bare"}
 	if !slices.Equal(res.notLoaded, want) {
 		t.Errorf("notLoaded = %v, want %v", res.notLoaded, want)
 	}
@@ -241,9 +247,10 @@ func TestLoadRESTBackends_WarnsMissingCredential(t *testing.T) {
 		wantVar string
 		wantMsg string
 	}{
-		{name: "not set", dadl: diagAuthDADL, wantVar: diagTokenVar, wantMsg: "calls of this backend go out without it"},
+		{name: "not set", dadl: diagAuthDADL, wantVar: diagTokenVar, wantMsg: diagGoesOut},
 		{name: "set", dadl: diagAuthDADL, setVar: diagTokenVar},
-		{name: "remapped and not set", dadl: diagAuthDADL, entry: "    env:\n      CREDENTIAL_TESTAPI_TOKEN: TESTAPI_STAGING_TOKEN\n", wantVar: "TESTAPI_STAGING_TOKEN", wantMsg: "calls of this backend go out without it"},
+		{name: "remapped and not set", dadl: diagAuthDADL, entry: "    env:\n      CREDENTIAL_TESTAPI_TOKEN: TESTAPI_STAGING_TOKEN\n", wantVar: "TESTAPI_STAGING_TOKEN", wantMsg: diagGoesOut},
+		{name: "remapped to nothing", dadl: diagAuthDADL, setVar: diagTokenVar, entry: "    env:\n      CREDENTIAL_TESTAPI_TOKEN: \"\"\n", wantVar: "(none: the env: line CREDENTIAL_TESTAPI_TOKEN of the entry has no value)", wantMsg: diagGoesOut},
 		{name: "session login", dadl: diagSessionDADL, wantVar: diagTokenVar, wantMsg: "the login of this backend fails without it"},
 	}
 	for _, c := range cases {

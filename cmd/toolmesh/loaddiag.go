@@ -71,10 +71,12 @@ func logBackendsNotLoaded(logger *slog.Logger, notLoaded []string) {
 }
 
 // The warnings of warnMissingCredentials. Without its credential a call goes
-// out unauthenticated, while a session login cannot be sent at all.
+// out unauthenticated, while a session login cannot be sent at all and a
+// backend that authenticates as the calling user refuses the call.
 const (
 	unsetWarning      = "credential not set: calls of this backend go out without it, and an API that requires it answers 401 or 403; set the variable, or ignore this if the API is used without it on purpose"
 	unsetLoginWarning = "credential not set: the login of this backend fails without it, and so does every call; set the variable"
+	unsetUserWarning  = "credential not set: this backend authenticates as the calling user and sends no call without it; set the variable"
 )
 
 // warnMissingCredentials logs a warning for each credential of the
@@ -85,8 +87,11 @@ func warnMissingCredentials(logger *slog.Logger, entry backend.BackendEntry, ada
 	ctx, cancel := context.WithTimeout(context.Background(), missingCredentialsTimeout)
 	defer cancel()
 	msg := unsetWarning
-	if adapter.HasSessionLogin() {
+	switch {
+	case adapter.HasSessionLogin():
 		msg = unsetLoginWarning
+	case adapter.AuthenticatesAsUser():
+		msg = unsetUserWarning
 	}
 	for _, name := range adapter.MissingCredentials(ctx) {
 		logger.Warn(msg,
@@ -98,12 +103,18 @@ func warnMissingCredentials(logger *slog.Logger, entry backend.BackendEntry, ada
 
 // credentialVariable returns the variable the credential name is read
 // from: the one the entry's env: remaps it to, CREDENTIAL_<NAME> otherwise.
+// An env: line without a value leaves none to set, and the text returned
+// then names that line.
 func credentialVariable(name string, env map[string]string) string {
 	key := credentials.CanonicalEnvKey(credentials.EnvKeyPrefix + name)
 	for k, v := range env {
-		if credentials.CanonicalEnvKey(k) == key && v != "" {
-			return v
+		if credentials.CanonicalEnvKey(k) != key {
+			continue
 		}
+		if v == "" {
+			return fmt.Sprintf("(none: the env: line %s of the entry has no value)", k)
+		}
+		return v
 	}
 	return key
 }

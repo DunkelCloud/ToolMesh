@@ -602,7 +602,10 @@ func TestSessionTransport(t *testing.T) {
 // under names that are routed elsewhere, and says how many more there are.
 func TestMCPAdapter_ShadowedToolsAreLoggedInBounds(t *testing.T) {
 	logs := &rfLogs{}
-	adapter := NewMCPAdapterFromEntries([]BackendEntry{{Name: prShort}, {Name: prLong}}, nil,
+	adapter := NewMCPAdapterFromEntries([]BackendEntry{
+		{Name: prShort, Transport: transportTypeHTTP},
+		{Name: prLong, Transport: transportTypeHTTP},
+	}, nil,
 		slog.New(slog.NewTextHandler(logs, nil)))
 	listed := listedTools{upstream: map[string]struct{}{}}
 	for i := range maxLoggedToolNames + 5 {

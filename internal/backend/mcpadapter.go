@@ -404,7 +404,9 @@ func NewMCPAdapter(configPath string, creds credentials.CredentialStore, logger 
 // those dependencies to appear in the global tool surface.
 //
 // REST and SSH entries are skipped because the MCPAdapter handles only MCP
-// transports; non-MCP transports are wired separately by the caller.
+// transports; non-MCP transports are wired separately by the caller. An
+// entry with another transport, or none, is refused: no attempt to connect it
+// could ever succeed.
 func NewMCPAdapterFromEntries(entries []BackendEntry, creds credentials.CredentialStore, logger *slog.Logger) *MCPAdapter {
 	adapter := newEmptyMCPAdapter(creds, logger)
 	for _, entry := range entries {
@@ -415,6 +417,11 @@ func NewMCPAdapterFromEntries(entries []BackendEntry, creds credentials.Credenti
 			if entry.TrustAnnotations {
 				logger.Warn("trust_annotations is honored for MCP server backends only, ignoring it", "name", entry.Name, "transport", entry.Transport)
 			}
+			continue
+		}
+		if entry.Transport != transportTypeHTTP && entry.Transport != transportTypeSTDIO {
+			logger.Error("backend refused: transport is missing or unknown",
+				"name", entry.Name, "transport", entry.Transport)
 			continue
 		}
 		// Refused, not ignored: the backend would otherwise run with one

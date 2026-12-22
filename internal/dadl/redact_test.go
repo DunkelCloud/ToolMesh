@@ -277,22 +277,11 @@ backend:
 			t.Fatalf("error = %v, want defaults.response.redact rejection", err)
 		}
 	})
-	t.Run("requires feature redact now satisfied", func(t *testing.T) {
-		yaml := `
-spec: "https://dadl.ai/spec/dadl-spec-v0.2.md"
-requires:
-  features: [redact]
-backend:
-  name: test-api
-  type: rest
-  base_url: https://api.example.com
-  tools:
-    t:
-      method: GET
-      path: /x
-`
+	t.Run("requires feature redact satisfied", func(t *testing.T) {
+		yaml := strings.Replace(base, "%s", "redact: [\"$[*].secret\"]", 1)
+		yaml = strings.Replace(yaml, "backend:", "requires:\n  features: [redact]\nbackend:", 1)
 		if _, err := ParseBytes([]byte(yaml)); err != nil {
-			t.Fatalf("redact is implemented, requires must pass: %v", err)
+			t.Fatalf("redact is implemented and used, requires must pass: %v", err)
 		}
 	})
 }

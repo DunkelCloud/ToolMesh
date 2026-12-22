@@ -42,7 +42,7 @@ func writeDADL(t *testing.T, dir, name, body string) string {
 	return path
 }
 
-func loadTestKeys(t *testing.T) specKeys {
+func loadTestKeys(t *testing.T) *specKeys {
 	t.Helper()
 	keys, err := loadSpecKeys(canonicalSchema)
 	if err != nil {
@@ -234,6 +234,61 @@ func TestLintFile_RotatingRefreshTokenNeedsTheFeature(t *testing.T) {
 	}
 }
 
+// TestLintFile_LoadBearingFeatures covers the two ways a file could promise
+// to mask a secret and hand it out all the same: a redact that nothing
+// reads, and one that an older runtime ignores because the file does not
+// demand the feature.
+func TestLintFile_LoadBearingFeatures(t *testing.T) {
+	dir := t.TempDir()
+	keys := loadTestKeys(t)
+	tests := []struct {
+		name, body, want string
+	}{
+		{
+			name: "redact one level too high",
+			body: `  tools:
+    t:
+      method: GET
+      path: /x
+      redact: ["$.secret"]
+`,
+			want: "[the spec defines this key, but not in tool definition]",
+		},
+		{
+			name: "redact not listed",
+			body: `  tools:
+    t:
+      method: GET
+      path: /x
+      response:
+        redact: ["$.secret"]
+`,
+			want: `requires.features must list "redact"`,
+		},
+		{
+			name: "idempotency not listed",
+			body: `  tools:
+    t:
+      method: POST
+      path: /x
+      idempotency: { header: Idempotency-Key }
+`,
+			want: `requires.features must list "idempotency"`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := lintFile(writeDADL(t, dir, "f.dadl", tt.body), keys, false)
+			if len(r.errors) != 1 || !strings.Contains(r.errors[0], tt.want) {
+				t.Errorf("errors = %v, want exactly one containing %q", r.errors, tt.want)
+			}
+			if len(r.warnings) != 0 {
+				t.Errorf("warnings = %v, want none", r.warnings)
+			}
+		})
+	}
+}
+
 func TestCollectPaths(t *testing.T) {
 	dir := t.TempDir()
 	writeDADL(t, dir, "b.dadl", "  tools:\n    t: { method: GET, path: /x }\n")
@@ -277,12 +332,12 @@ func TestLoadSpecKeys(t *testing.T) {
 	t.Run("the canonical schema loads", func(t *testing.T) {
 		keys := loadTestKeys(t)
 		for _, name := range []string{"max_body_size", "next_cursor", "total_pages_header", "retry_after_header"} {
-			if !keys[name] {
+			if !keys.anywhere[name] {
 				t.Errorf("schema key %q not collected", name)
 			}
 		}
 		for _, name := range []string{"next_link_header", "requests_per_second", "current_page"} {
-			if keys[name] {
+			if keys.anywhere[name] {
 				t.Errorf("key %q collected, but the spec does not define it", name)
 			}
 		}
@@ -305,10 +360,53 @@ func TestLoadSpecKeys(t *testing.T) {
 		}
 	})
 
-	t.Run("definedBySpec ignores anything that is not an unknown-key warning", func(t *testing.T) {
+	t.Run("every place has keys of its own", func(t *testing.T) {
 		keys := loadTestKeys(t)
-		if keys.definedBySpec(`requires.toolmesh ">=9.0.0" not checked: running version "dev" is not a semver literal`) {
-			t.Error("a non-§15.3 warning was classified as a spec key")
+		for context := range contextSchemaPaths {
+			if len(keys.byContext[context]) == 0 {
+				t.Errorf("no schema keys collected for %s", context)
+			}
 		}
 	})
+
+	t.Run("a schema that lacks a place is an error", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "partial.json")
+		if err := os.WriteFile(path, []byte(`{"properties":{"spec":{}}}`), 0o600); err != nil {
+			t.Fatalf("write fixture: %v", err)
+		}
+		if _, err := loadSpecKeys(path); err == nil {
+			t.Error("err = nil, want the missing definitions reported")
+		}
+	})
+}
+
+func TestSpecKeysOrigin(t *testing.T) {
+	keys := loadTestKeys(t)
+	const tail = " (line 9): not implemented by this ToolMesh version, ignored (DADL spec 15.3)"
+	tests := []struct {
+		name    string
+		keys    *specKeys
+		warning string
+		want    keyOrigin
+	}{
+		{"defined at its place", keys, `unknown key "token_auth" in auth` + tail, keyDefined},
+		{"defined in an alternative of its place", keys, `unknown key "expect_path" in health` + tail, keyDefined},
+		{"defined in a nested place", keys, `unknown key "generate" in idempotency` + tail, keyDefined},
+		{"defined below its place only", keys, `unknown key "next_cursor" in pagination` + tail, keyMisplaced},
+		{"redact in a tool", keys, `unknown key "redact" in tool definition` + tail, keyMisplaced},
+		{"in a place the spec does not define", keys, `unknown key "path" in upload` + tail, keyMisplaced},
+		{"several occurrences", keys,
+			`unknown key "token_auth" in auth (2 occurrences, first at line 9): not implemented`, keyDefined},
+		{"invented", keys, `unknown key "redcat" in response` + tail, keyInvented},
+		{"no schema loaded", nil, `unknown key "token_auth" in auth` + tail, keyInvented},
+		{"not an unknown-key warning", keys,
+			`requires.toolmesh ">=9.0.0" not checked: running version "dev" is not a semver literal`, keyInvented},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got, _ := tt.keys.origin(tt.warning); got != tt.want {
+				t.Errorf("origin = %v, want %v", got, tt.want)
+			}
+		})
+	}
 }

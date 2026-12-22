@@ -21,19 +21,21 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 // implementedFeatures lists the DADL feature identifiers (spec §15.3) this
 // ToolMesh build implements. checkRequires matches requires.features entries
 // against this set at load time — extend it as features land in the runtime.
 var implementedFeatures = map[string]bool{
-	"refresh_token":   true, // §5.3: oauth2 flow refresh_token
-	"composites":      true, // §12: composite tools
-	"file_url":        true, // §6.2: file handling (input params + response type)
-	"redact":          true, // §9.3: response.redact masking
-	"semantic_errors": true, // §8.2: errors.map semantic codes + code_path
-	"idempotency":     true, // §6.6: idempotency-key header + §8 retry safety
-	"jwt_bearer":      true, // §5.3: RFC 7523 service-account flow
+	"refresh_token":    true, // §5.3: oauth2 flow refresh_token
+	"composites":       true, // §12: composite tools
+	"file_url":         true, // §6.2: file handling (input params + response type)
+	FeatureRedact:      true, // §9.3: response.redact masking
+	"semantic_errors":  true, // §8.2: errors.map semantic codes + code_path
+	FeatureIdempotency: true, // §6.6: idempotency-key header + §8 retry safety
+	"jwt_bearer":       true, // §5.3: RFC 7523 service-account flow
 	// §5.3: runtime renewal for setup-driven three-legged OAuth
 	"authorization_code": true,
 	// §5.3: a refresh token the API replaces with every token request
@@ -105,6 +107,144 @@ func refreshTokenRotationWarnings(spec *Spec) []string {
 	}
 	return []string{fmt.Sprintf("requires.features lists %q, but auth does not declare rotates_refresh_token: true: "+
 		"the refresh token is treated as one the API does not replace", FeatureRefreshTokenRotation)}
+}
+
+// FeatureRedact is the requires.features identifier a file must list when a
+// response block declares redact (spec §9.3, §15.3).
+const FeatureRedact = "redact"
+
+// FeatureIdempotency is the requires.features identifier a file must list
+// when a tool declares idempotency (spec §6.6, §15.3).
+const FeatureIdempotency = "idempotency"
+
+// UndeclaredFeatures returns the features the file uses without listing
+// them in requires.features although the spec demands it (§15.3, authoring
+// rule). The rule binds authors and validators: a runtime that implements
+// the feature applies it either way, so the file loads. A runtime that does
+// not implement it can refuse the file only if the entry is there.
+//
+// refresh_token_rotation falls under the same rule and is not reported
+// here, because Validate already refuses such a file.
+func UndeclaredFeatures(spec *Spec) []string {
+	listed := func(feature string) bool {
+		return spec.Requires != nil && slices.Contains(spec.Requires.Features, feature)
+	}
+	var missing []string
+	if declaresRedact(spec) && !listed(FeatureRedact) {
+		missing = append(missing, FeatureRedact)
+	}
+	if !listed(FeatureIdempotency) {
+		for _, tool := range spec.Backend.Tools {
+			if tool.Idempotency != nil {
+				missing = append(missing, FeatureIdempotency)
+				break
+			}
+		}
+	}
+	return missing
+}
+
+// declaresRedact reports whether any response block of the file, that of
+// the defaults included, declares a redact path.
+func declaresRedact(spec *Spec) bool {
+	if rc := spec.Backend.Defaults.Response; rc != nil && len(rc.Redact) > 0 {
+		return true
+	}
+	for _, tool := range spec.Backend.Tools {
+		if tool.Response != nil && len(tool.Response.Redact) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// checkRequiredRedact refuses a file that lists redact in requires.features
+// when its masking may not take effect as its author wrote it. Such a file
+// says that its results must not go out unmasked, so ToolMesh does not
+// ignore a key that may be the masking:
+//
+//   - an unknown key in a response block, which may be a misspelled redact;
+//   - redact at a place where nothing reads it, or below an unknown key,
+//     which may be meant as response;
+//   - no redact path at all.
+//
+// Without the entry in requires.features the keys are only warned about, as
+// spec §15.3 asks of a runtime. The rule costs such a file the tolerance
+// for additive newer keys in its response blocks.
+func checkRequiredRedact(spec *Spec, data []byte, unknown []unknownKey) error {
+	if spec.Requires == nil || !slices.Contains(spec.Requires.Features, FeatureRedact) {
+		return nil
+	}
+	var doc yaml.Node
+	if len(unknown) > 0 {
+		if err := yaml.Unmarshal(data, &doc); err != nil {
+			return fmt.Errorf("re-parse for requires.features %q: %w", FeatureRedact, err)
+		}
+	}
+	for _, k := range unknown {
+		var reason string
+		switch {
+		case k.field == FeatureRedact:
+			reason = "is not read there; it belongs in the response block of a tool or of defaults"
+		case k.goType == typeResponseConfig:
+			reason = "is not a key this ToolMesh version implements and may be a misspelled redact"
+		case unknownKeyHolds(&doc, k, FeatureRedact):
+			reason = "is not a key this ToolMesh version implements, and the redact below it would be ignored"
+		default:
+			continue
+		}
+		return fmt.Errorf("file requires feature %q, but the key %q in %s (line %d) %s",
+			FeatureRedact, k.field, k.context(), k.line, reason)
+	}
+	if !declaresRedact(spec) {
+		return fmt.Errorf("file requires feature %q, but no response block declares a redact path, so nothing would be masked; "+
+			"declare response.redact or remove the entry", FeatureRedact)
+	}
+	return nil
+}
+
+// unknownKeyHolds reports whether the value of the unknown key k has a
+// mapping key named name at any depth, also where the value is an alias.
+func unknownKeyHolds(doc *yaml.Node, k unknownKey, name string) bool {
+	// Walks the document as written, without following aliases, so it
+	// meets each node once.
+	for i, n := range doc.Content {
+		if doc.Kind == yaml.MappingNode && i%2 == 0 {
+			if n.Line == k.line && n.Value == k.field && nodeHolds(doc.Content[i+1], name, make(map[*yaml.Node]bool)) {
+				return true
+			}
+			continue
+		}
+		if unknownKeyHolds(n, k, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// nodeHolds reports whether n has a mapping key named name at any depth.
+// It follows aliases. The decoder skips the value of an unknown key, so an
+// alias there may even refer to a node around it: visited ends such a loop.
+func nodeHolds(n *yaml.Node, name string, visited map[*yaml.Node]bool) bool {
+	if n == nil || visited[n] {
+		return false
+	}
+	visited[n] = true
+	if n.Kind == yaml.AliasNode {
+		return nodeHolds(n.Alias, name, visited)
+	}
+	for i, c := range n.Content {
+		if n.Kind == yaml.MappingNode && i%2 == 0 {
+			if c.Value == name {
+				return true
+			}
+			continue
+		}
+		if nodeHolds(c, name, visited) {
+			return true
+		}
+	}
+	return false
 }
 
 // checkRequires enforces the file's requires block (DADL spec §15.3,

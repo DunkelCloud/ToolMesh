@@ -13,6 +13,13 @@ for the full narrative and details.
 
 ### Security
 
+- A DADL that lists `redact` in `requires.features` is no longer loaded when
+  its masking may not take effect as written: with an unknown key in a
+  `response` block, such as a misspelled `redact`, with `redact` at a place
+  where nothing reads it, or without any `redact` path. Until now ToolMesh
+  logged a warning and served the results unmasked. The error names the key
+  and its line. A file without the entry still loads with a warning. See
+  [Unknown keys in a DADL](docs/configuration.md#unknown-keys-in-a-dadl).
 - The embedded OpenFGA is v1.23.1 (was v1.22.0), with the fixes of the five
   OpenFGA advisories that v1.23.0 resolves. One of them concerns the
   embedded engine:
@@ -77,6 +84,10 @@ for the full narrative and details.
 
 ### Changed
 
+- `lint-dadl` reports two more mistakes as errors: a key that DADL defines
+  only at another place, such as `redact` directly under a tool, which was a
+  warning about a gap in ToolMesh, and `redact` or `idempotency` used without
+  the entry in `requires.features` that the DADL spec demands.
 - The store for credentials of users (`user-credentials.json`) asks the
   operating system to write its directory to disk after each change, where
   the system can do that for a directory, so that a change holds through a

@@ -33,6 +33,7 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 
 	"github.com/DunkelCloud/ToolMesh/internal/credentials"
+	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 )
 
 const (
@@ -78,6 +79,19 @@ func (e *sshConnectError) Error() string { return e.public }
 
 // Unwrap exposes the cause, so that a canceled call is still recognized.
 func (e *sshConnectError) Unwrap() error { return e.detail }
+
+// class returns the failure class of the connect. A key that cannot be used
+// and a login that is refused are problems of the credentials; a host key
+// that does not match ends the connection, as a failed TLS handshake does.
+func (e *sshConnectError) class() toolerr.Class {
+	switch {
+	case e.reason == sshReasonKey, e.reason == sshReasonAuth:
+		return toolerr.ClassAuth
+	case e.code == HealthErrTimeout:
+		return toolerr.ClassTimeout
+	}
+	return toolerr.ClassConnection
+}
 
 // sshHost is one host of an SSH backend.
 type sshHost struct {

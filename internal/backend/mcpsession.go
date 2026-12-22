@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -110,11 +111,33 @@ func (a *MCPAdapter) connectOnce(ctx context.Context, client *mcp.Client, entry 
 	scope.settle(err == nil)
 	if err != nil {
 		if scope.timedOut.Load() {
-			return nil, nil, fmt.Errorf("no connection within %s: %w", timeout, err)
+			return nil, nil, toolerr.WithClass(toolerr.ClassTimeout, fmt.Errorf("no connection within %s: %w", timeout, err))
 		}
-		return nil, nil, err
+		return nil, nil, toolerr.WithClass(refusalClass(transport), err)
 	}
 	return session, scope.cancel, nil
+}
+
+// refusalClass returns the class of the refusal that ended an attempt to
+// connect over transport, "" when the server refused nothing or gave no
+// answer.
+// The SDK reports the status of an answer as text only.
+func refusalClass(transport mcp.Transport) toolerr.Class {
+	var client *http.Client
+	switch t := transport.(type) {
+	case *mcp.StreamableClientTransport:
+		client = t.HTTPClient
+	case *mcp.SSEClientTransport:
+		client = t.HTTPClient
+	}
+	if client == nil {
+		return ""
+	}
+	t, ok := client.Transport.(*sessionTransport)
+	if !ok || t.status.Load() < http.StatusBadRequest {
+		return ""
+	}
+	return toolerr.ClassOfCode("", int(t.status.Load()))
 }
 
 // mcpRequestTimeout returns the setting TOOLMESH_MCP_TIMEOUT: how long a
@@ -137,6 +160,22 @@ type sessionTransport struct {
 	base    http.RoundTripper
 	scope   context.Context
 	timeout time.Duration
+	// status is the HTTP status of the latest answer to a POST, 0 when it
+	// got none. Until the first POST any request counts: the HTTP+SSE
+	// transport begins with a GET. Later ones do not, because the SDK still
+	// asks for the stream and ends the session when a POST was refused.
+	status atomic.Int32
+	posted atomic.Bool
+}
+
+// note keeps the status req was answered with, 0 for no answer.
+func (t *sessionTransport) note(req *http.Request, status int) {
+	if req.Method == http.MethodPost {
+		t.posted.Store(true)
+	} else if t.posted.Load() {
+		return
+	}
+	t.status.Store(int32(status)) //nolint:gosec // three digits
 }
 
 // RoundTrip implements http.RoundTripper.
@@ -158,9 +197,11 @@ func (t *sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 
 	resp, err := t.base.RoundTrip(req.WithContext(ctx))
 	if err != nil {
+		t.note(req, 0)
 		release()
 		return nil, err
 	}
+	t.note(req, resp.StatusCode)
 	// The request lasts until its answer has been read: reading the body is
 	// part of it, and of what the timeout bounds.
 	resp.Body = &releasingBody{ReadCloser: resp.Body, release: release}

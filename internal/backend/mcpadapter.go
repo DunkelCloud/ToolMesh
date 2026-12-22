@@ -16,6 +16,7 @@ package backend
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,6 +35,7 @@ import (
 	"time"
 
 	"github.com/DunkelCloud/ToolMesh/internal/credentials"
+	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"gopkg.in/yaml.v3"
 )
@@ -275,6 +277,9 @@ type backendConn struct {
 	session *mcp.ClientSession
 	ended   bool
 	tools   []ToolDescriptor
+	// failure is the class of the failure of the last attempt to connect,
+	// "" when it succeeded or there was none. Guarded by the adapter lock.
+	failure toolerr.Class
 	// calls keeps track of the calls on the session in place; it is
 	// replaced with the session (see sessionCalls). closing says that a
 	// session that said nothing is being closed, and no session is opened
@@ -514,6 +519,12 @@ func (a *MCPAdapter) connectLocked(ctx context.Context, name string, conn *backe
 
 	session, release, err := a.openSession(ctx, name, conn)
 	if err != nil {
+		// An attempt its caller gave up says nothing about the backend.
+		if class := ErrorClass(err); class != "" || !errors.Is(err, context.Canceled) {
+			a.mu.Lock()
+			conn.failure = class
+			a.mu.Unlock()
+		}
 		return err
 	}
 
@@ -527,6 +538,7 @@ func (a *MCPAdapter) connectLocked(ctx context.Context, name string, conn *backe
 	}
 	previous := conn.session
 	conn.session, conn.ended, conn.calls = session, false, &sessionCalls{}
+	conn.failure = ""
 	// A session that ends without being closed here, because the backend
 	// went away or no longer knows it, is marked as ended, and the watcher
 	// then connects the backend again without a call having to fail first.
@@ -599,7 +611,7 @@ func (a *MCPAdapter) createHTTPTransport(ctx context.Context, entry BackendEntry
 	if entry.APIKeyEnv != "" {
 		apiKey, err := a.creds.Get(ctx, entry.APIKeyEnv, credentials.TenantInfo{})
 		if err != nil {
-			return nil, fmt.Errorf("credential lookup for %s: %w", entry.APIKeyEnv, err)
+			return nil, toolerr.WithClass(toolerr.ClassAuth, fmt.Errorf("credential lookup for %s: %w", entry.APIKeyEnv, err))
 		}
 		httpClient.Transport = &bearerTransport{
 			base:   httpClient.Transport,
@@ -666,7 +678,7 @@ func (a *MCPAdapter) credentialEnv(entry BackendEntry) ([]string, error) {
 		}
 		val, _ := credentials.LookupKey(a.creds, key)
 		if val == "" {
-			return nil, fmt.Errorf("credential_env %s: key %q not found in the credential store", name, key)
+			return nil, toolerr.WithClass(toolerr.ClassAuth, fmt.Errorf("credential_env %s: key %q not found in the credential store", name, key))
 		}
 		env = append(env, name+"="+val)
 	}
@@ -986,9 +998,10 @@ func (a *MCPAdapter) Execute(ctx context.Context, toolName string, params map[st
 	var schema map[string]any
 	var session *mcp.ClientSession
 	var calls *sessionCalls
+	var failure toolerr.Class
 	if conn != nil {
 		schema = conn.inputSchema(realTool)
-		session, calls = conn.session, conn.calls
+		session, calls, failure = conn.session, conn.calls, conn.failure
 	}
 	a.mu.RUnlock()
 
@@ -1012,7 +1025,7 @@ func (a *MCPAdapter) Execute(ctx context.Context, toolName string, params map[st
 		// The watcher of the backend tries to connect it at growing
 		// intervals; a call that needs the backend has it try soon.
 		signal(conn.want)
-		return nil, fmt.Errorf("backend %q is not connected", backendName)
+		return nil, toolerr.WithClass(cmp.Or(failure, toolerr.ClassConnection), fmt.Errorf("backend %q is not connected", backendName))
 	}
 
 	// Check the arguments against the advertised input schema before the
@@ -1060,7 +1073,7 @@ func (a *MCPAdapter) Execute(ctx context.Context, toolName string, params map[st
 					"backend", backendName,
 					"error", loggableError(reconnErr),
 				)
-				return nil, fmt.Errorf("call tool %s on backend %s (reconnect also failed): %w", realTool, backendName, reconnErr)
+				return nil, fmt.Errorf("call tool %s on backend %s (reconnect also failed): %w", realTool, backendName, withClass(reconnErr, toolerr.ClassConnection))
 			}
 
 			// Retry with the fresh session.
@@ -1069,14 +1082,15 @@ func (a *MCPAdapter) Execute(ctx context.Context, toolName string, params map[st
 				Arguments: params,
 			})
 			if err != nil {
-				return nil, fmt.Errorf("call tool %s on backend %s (after reconnect): %w", realTool, backendName, err)
+				return nil, fmt.Errorf("call tool %s on backend %s (after reconnect): %w", realTool, backendName, withClass(err, toolerr.ClassTarget))
 			}
 			a.logger.InfoContext(ctx, "retry after reconnect succeeded",
 				"backend", backendName,
 				"tool", realTool,
 			)
 		} else {
-			return nil, fmt.Errorf("call tool %s on backend %s: %w", realTool, backendName, err)
+			// The connection stands, so this is the server's own answer.
+			return nil, fmt.Errorf("call tool %s on backend %s: %w", realTool, backendName, withClass(err, toolerr.ClassTarget))
 		}
 	}
 
@@ -1105,14 +1119,18 @@ func (a *MCPAdapter) Execute(ctx context.Context, toolName string, params map[st
 		)
 	}
 
-	return &ToolResult{
+	out := &ToolResult{
 		Content: content,
 		IsError: result.IsError,
 		Metadata: map[string]any{
 			metadataKeyBackend:   backendName,
 			metadataKeyTransport: conn.entry.Transport,
 		},
-	}, nil
+	}
+	if out.IsError {
+		out.FailureClass = toolerr.ClassTarget
+	}
+	return out, nil
 }
 
 // ListTools aggregates tools from all backends, prefixed with the backend name.

@@ -49,6 +49,25 @@ for the full narrative and details.
 
 ### Added
 
+- `toolmesh doctor` prints a report about an installation: version,
+  backends, whether their credentials are set and their hosts answer, and
+  the class of the latest failures. It holds no credential values, host
+  names or error texts and is sent nowhere; the operator reads it and passes
+  it on by hand. For the latest failures ToolMesh keeps `diagnostics.json`
+  in the data directory. See
+  [Diagnostics](docs/configuration.md#diagnostics-toolmesh-doctor).
+- A link to a prefilled request for help on GitHub: in the start log, in the
+  answer to a call that fails with a matter of the setup on a backend that
+  has not worked yet, and in the log 24 hours after a start when no tool has
+  been called yet.
+- The telemetry reports how many of the failed calls per DADL fell into each
+  of seven classes: `auth`, `permission`, `schema`, `timeout`, `connection`,
+  `target` and `policy` (`error_classes`). It also reports the word in
+  `TOOLMESH_INSTALL_SOURCE` that says which instructions an installation was
+  set up with (`install_source`), when one is set. No error texts, status
+  codes, host names or URLs are sent, and
+  `DO_NOT_SEND_ANONYMOUS_STATISTICS=yes` still turns everything off. See
+  [Telemetry](docs/configuration.md#telemetry).
 - OAuth2 APIs that issue a new refresh token with every token request and no
   longer accept the one that was sent (`rotates_refresh_token: true` in the
   DADL's auth block, DADL spec v0.2 section 5.3, feature identifier

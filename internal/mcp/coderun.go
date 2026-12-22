@@ -311,13 +311,16 @@ func (c *codeRun) backendTool(sn, cn string, toolParams map[string]any) codeRepl
 			logKeyTool, cn,
 			outcomeError, err.Error(),
 		)
+		te := toolerr.From(err)
+		entry := map[string]any{
+			logKeyTool:      cn,
+			outcomeError:    err.Error(),
+			resultKeyParams: listedParams(toolParams),
+		}
+		addNotice(entry, te.SetupHelp)
 		return c.failCall(
-			map[string]any{
-				logKeyTool:      cn,
-				outcomeError:    err.Error(),
-				resultKeyParams: listedParams(toolParams),
-			},
-			r.toolError(sn, cn, toolerr.From(err)),
+			entry,
+			r.toolError(sn, cn, te),
 			failedCall{r.backendLabel(cn), metrics.SwallowedDispatch},
 			codeReply{Kind: replyValue, Value: map[string]any{outcomeError: err.Error(), logKeyTool: cn}},
 		)
@@ -369,9 +372,10 @@ func (c *codeRun) backendTool(sn, cn string, toolParams map[string]any) codeRepl
 	}
 	if notice := r.hints.noticeFor(ctx, cn); notice != "" {
 		r.logger.InfoContext(ctx, "delivered backend hint on first use", logKeyTool, cn)
-		entry[resultKeyNotice] = notice
+		addNotice(entry, notice)
 	}
 	if result.IsError {
+		addNotice(entry, result.SetupHelp)
 		entry[resultKeyParams] = listedParams(toolParams)
 		te := r.toolError(sn, cn, backend.ToolErrorOf(result))
 		te.Result = errorResultObject(result)
@@ -388,6 +392,18 @@ func (c *codeRun) backendTool(sn, cn string, toolParams map[string]any) codeRepl
 	// wrapper: the script uses result.field directly instead of
 	// result.Content[0].text.
 	return codeReply{Kind: replyValue, Value: resultValue(result)}
+}
+
+// addNotice adds a note of the gateway to the entry of a call, after one
+// that is there already. An empty note changes nothing.
+func addNotice(entry map[string]any, note string) {
+	if note == "" {
+		return
+	}
+	if first, ok := entry[resultKeyNotice].(string); ok {
+		note = first + "\n\n" + note
+	}
+	entry[resultKeyNotice] = note
 }
 
 // metaTool runs a call of the built-in tool mn.

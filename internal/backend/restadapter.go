@@ -617,12 +617,18 @@ func (a *RESTAdapter) SetFileBroker(fb *FileBrokerClient) {
 // MissingCredentials returns the credential names of the instance that the
 // backend's auth block reads and the credential store has no value for
 // (dadl.RestAuth.MissingCredentials): the backend's calls go out without
-// them.
+// them, or fail when the backend logs in for a session (HasSessionLogin).
 func (a *RESTAdapter) MissingCredentials(ctx context.Context) []string {
 	if a.auth == nil {
 		return nil
 	}
 	return a.auth.MissingCredentials(ctx)
+}
+
+// HasSessionLogin reports whether the backend logs in with a request of its
+// own, whose body carries the credentials (dadl.AuthConfig.IsSessionLogin).
+func (a *RESTAdapter) HasSessionLogin() bool {
+	return a.spec.Backend.Auth.IsSessionLogin()
 }
 
 // SetBlobStore configures the embedded blob store for binary responses.

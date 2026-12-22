@@ -70,15 +70,26 @@ func logBackendsNotLoaded(logger *slog.Logger, notLoaded []string) {
 		"backends", notLoaded)
 }
 
+// The warnings of warnMissingCredentials. Without its credential a call goes
+// out unauthenticated, while a session login cannot be sent at all.
+const (
+	unsetWarning      = "credential not set: calls of this backend go out without it, and an API that requires it answers 401 or 403; set the variable, or ignore this if the API is used without it on purpose"
+	unsetLoginWarning = "credential not set: the login of this backend fails without it, and so does every call; set the variable"
+)
+
 // warnMissingCredentials logs a warning for each credential of the
 // instance that the REST backend of entry reads and the credential store
-// has no value for. Its calls go out without it, and the log would
-// otherwise say so only per call and at INFO.
+// has no value for. The log would otherwise say so only per call, at INFO
+// or as the error of the login.
 func warnMissingCredentials(logger *slog.Logger, entry backend.BackendEntry, adapter *backend.RESTAdapter) {
 	ctx, cancel := context.WithTimeout(context.Background(), missingCredentialsTimeout)
 	defer cancel()
+	msg := unsetWarning
+	if adapter.HasSessionLogin() {
+		msg = unsetLoginWarning
+	}
 	for _, name := range adapter.MissingCredentials(ctx) {
-		logger.Warn("credential not set: calls of this backend go out without it, and an API that requires it answers 401 or 403; set the variable, or ignore this if the API is used without it on purpose",
+		logger.Warn(msg,
 			"name", entry.Name,
 			"credential", name,
 			"variable", credentialVariable(name, entry.Env))

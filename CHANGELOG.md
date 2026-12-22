@@ -97,7 +97,8 @@ for the full narrative and details.
   `credential not set` when it is loaded, with the credential name and the
   variable to set. Until now only each call said so, at `INFO`
   (`bearer credential not found, skipping auth header`), while the API
-  answered 401 or 403.
+  answered 401 or 403. Credentials a backend works without, such as the
+  session token of `sigv4` with long-term keys, are not reported.
 
 ### Fixed
 

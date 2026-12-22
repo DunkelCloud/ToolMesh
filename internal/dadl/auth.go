@@ -426,12 +426,13 @@ func (a *RestAuth) PerUser() bool { return a.perUser }
 // credential names the store has no value for, read the way a call reads
 // them. Without them a call goes out without authentication (see
 // credentialNotSet), which an API that needs them answers with 401 or 403,
-// so the loader reports them once instead of only per call.
+// or, with a session login, fails at the login. The loader reports them
+// once instead of only per call.
 //
 // It returns nothing for a backend that authenticates as the calling user:
-// such a call is refused with an error that names the credential. Names a
-// session login may go without (auth.login.optional) are not missing, and a
-// store that fails for another reason does not make a name missing.
+// such a call is refused with an error that names the credential. Names the
+// backend authenticates without (worksWithout) are not missing, and a store
+// that fails for another reason does not make a name missing.
 func (a *RestAuth) MissingCredentials(ctx context.Context) []string {
 	if a.perUser {
 		return nil
@@ -440,7 +441,7 @@ func (a *RestAuth) MissingCredentials(ctx context.Context) []string {
 	seen := make(map[string]bool)
 	for _, name := range a.config.CredentialNames() {
 		key := strings.ToLower(name)
-		if seen[key] || a.config.CanOmitCredential(name) {
+		if seen[key] || a.config.worksWithout(name) {
 			continue
 		}
 		seen[key] = true
@@ -449,6 +450,20 @@ func (a *RestAuth) MissingCredentials(ctx context.Context) []string {
 		}
 	}
 	return missing
+}
+
+// worksWithout reports whether the backend authenticates in full when the
+// credential name has no value: a session login that may leave it out
+// (CanOmitCredential), or the session token of sigv4, which only temporary
+// keys come with.
+func (a AuthConfig) worksWithout(name string) bool {
+	if a.CanOmitCredential(name) {
+		return true
+	}
+	return strings.EqualFold(a.Type, authTypeSigV4) &&
+		strings.EqualFold(name, a.SessionTokenCredential) &&
+		!strings.EqualFold(name, a.AccessKeyCredential) &&
+		!strings.EqualFold(name, a.SecretKeyCredential)
 }
 
 // ForgetAccount drops what RestAuth keeps for one account of userID: its

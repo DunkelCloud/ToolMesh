@@ -63,6 +63,13 @@ func TestRestAuth_MissingCredentials(t *testing.T) {
 		{"no-secret placeholder", AuthConfig{Type: authTypeBearer, Credential: NoCredential}, nil, nil},
 		{"no auth", AuthConfig{}, nil, nil},
 		{"session login: the optional field is not missing", session, nil, []string{mcUser}},
+		{
+			"sigv4 with long-term keys, which have no session token",
+			sigV4AuthConfig(),
+			map[string]string{svAccessKeyName: "a", svSecretKeyName: "s"},
+			nil,
+		},
+		{"sigv4 without its keys", sigV4AuthConfig(), nil, []string{svAccessKeyName, svSecretKeyName}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

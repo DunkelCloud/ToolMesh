@@ -2854,6 +2854,76 @@ LOG_LEVEL=error          # keep stdout quiet, debug goes to the file
 
 The `./data` directory is typically volume-mounted to the host, so the debug file is directly accessible without `docker cp`.
 
+## Diagnostics (`toolmesh doctor`)
+
+`toolmesh doctor` prints a report about an installation, for yourself or for a request for help:
+
+```bash
+docker compose exec toolmesh /toolmesh doctor
+
+# When ToolMesh does not start: a container of its own, same settings
+docker compose run --rm toolmesh doctor
+```
+
+It reads the configuration with the loaders the server uses and changes nothing. The report is written to the terminal and sent nowhere.
+
+| Part | What it says |
+|------|--------------|
+| Head | Version, commit and platform; whether the server answers on this machine and its health; TLS, authorization mode, credential store, telemetry with the install source, credentials of users, number of units |
+| Per backend | Transport and DADL file name; whether the entry loads, and if not, what the loader says; each credential and whether it is set, by its variable when it is and by its setting when it is not; whether the host answers, or for a stdio backend whether the program is there; what the health check says when it fails; when a call last succeeded and last failed |
+| Latest failures | Time, class and backend of the ten latest failed calls |
+| Link | A request for help on GitHub with the version filled in |
+
+**What it leaves out.** Values of credentials, host names, URLs, paths and error texts. An error text can quote a setting or an address, so the report names the setting, the line or the class of the failure instead, and the server's log has the text. It does name your backends and the variables of their credentials: read it before you pass it on. A credential that is not set appears as its setting, such as `auth.credential in github.dadl` or `api_key_env in backends.yaml`, and not as the name that stands there: when somebody has written the key itself where the name of its variable belongs, that name is the key. For a REST backend, the start log names the variable that is missing.
+
+**What it does on the network.** It sends one `HEAD` request without credentials to the base URL of each REST backend and the URL of each MCP server, and opens a TCP connection to each SSH host. Any answer counts as "host answers", also 401 or 404. It does not log in anywhere, starts no stdio backend, and so does not find out whether a credential is right; the latest failures tell that. `-offline` leaves these requests out. With `CREDENTIAL_STORE=command` it runs the credential command once, as a start does.
+
+The exit code is 0 whatever the report says, and 2 for a wrong argument.
+
+**Classes of failures.** The report, the [telemetry](#telemetry) and the setup help use the same seven words:
+
+| Class | Meaning |
+|-------|---------|
+| `auth` | The API did not accept the credentials (401), a login or a token request failed, or a credential is not set. As long as a credential is not set and no call of the backend has succeeded since the start, every refusal of the API (4xx) except 408 and 429 counts here |
+| `permission` | The API knows the account and refuses the call (403) |
+| `schema` | The arguments were refused, by ToolMesh or by the API (400, 422), or the DADL has a defect |
+| `timeout` | A deadline passed before the answer came (408 included) |
+| `connection` | No answer: the name did not resolve, or the TCP or TLS connection failed |
+| `target` | The API, the MCP server or the command answered with another failure, such as 404, 409, 429 or 5xx |
+| `policy` | ToolMesh refused the call: authorization, a gate policy, or a hint the agent has to read first |
+
+A failure that fits none of them is listed as `other`.
+
+**The record.** For the last lines of the report, ToolMesh keeps `diagnostics.json` in the data directory: per backend the time of the last successful and the last failed call, and time, backend and class of the 50 latest failures. No parameters, users or texts. It is never sent. You can delete it at any time while ToolMesh is stopped.
+
+**Setup help.** ToolMesh points to the report and to a prefilled request for help on GitHub in three places: in one line of the start log; when a call fails with `auth`, `permission` or `connection` on a backend that has no successful call on record, in the log and at the end of the answer to the caller, at most once an hour per backend (after an upgrade from a version without the record, from the second such failure on); and in the log 24 hours after a start when no tool call is on record yet. The link carries the version and the class of the failure and nothing else. Opening it publishes nothing; you write and send the request yourself.
+
+## Telemetry
+
+ToolMesh sends usage statistics to `tmc.dunkel.cloud` once every 24 hours, the first time a few minutes after the first start. Restarts keep this schedule.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `DO_NOT_SEND_ANONYMOUS_STATISTICS` | *(empty)* | `yes` turns the telemetry off. No site ID is created then |
+| `TOOLMESH_INSTALL_SOURCE` | *(empty)* | Which instructions the installation was set up with. The instructions name the word, such as `readme`. At most 32 characters `a-z`, `0-9` and hyphen; any other value is not sent, and the start log says so without repeating it |
+
+A report has one entry per loaded DADL with exactly these fields:
+
+| Field | Content |
+|-------|---------|
+| `site_id` | A random UUIDv7, which includes its creation time, created on the first start with telemetry on and kept in `toolmesh.json` in the data directory. It links the reports of one installation; nothing in it is derived from the host, the configuration or you |
+| `dadl_hash` | SHA-256 of the DADL file. No name, no URL |
+| `call_count` | Successful calls since the last report |
+| `error_count` | Failed calls since the last report |
+| `error_classes` | How many of the failed calls fell into each [class](#diagnostics-toolmesh-doctor), such as `{"auth": 3, "timeout": 1}`. Classes without a failure are left out, and a failure that fits none is in `error_count` only |
+| `version` | Version of ToolMesh |
+| `mcp_server_count` | Number of configured MCP server backends; left out when there are none |
+| `install_source` | `TOOLMESH_INSTALL_SOURCE`; left out when it is empty |
+
+Not sent: users, keys, parameters, URLs, host names, names of backends or tools, error texts, status codes, and the content of requests and answers. The receiving endpoint sees the sender's IP address, as with any HTTP request.
+
+To discard the site ID, stop ToolMesh and remove `site_id` from `toolmesh.json`; the next start creates a new one.
+
 ## Docker Compose Databases
 
 These variables are used by `docker-compose.yml` and do not affect the ToolMesh binary itself. The `OPENFGA_DB_*` and `MYSQL_*` variables matter only for the optional OpenFGA services of [external mode](#external-mode).

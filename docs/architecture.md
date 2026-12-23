@@ -183,7 +183,7 @@ authorization and pre-execution checks (`CheckChild`), kit included.
 ```
 toolmesh/
 ├── cmd/
-│   ├── toolmesh/       # Main entrypoint (MCP Server) and `toolmesh proof`
+│   ├── toolmesh/       # Main entrypoint (MCP Server), `toolmesh proof`, `toolmesh doctor`
 │   ├── lint-dadl/      # CLI: Validate DADL composite files
 │   └── openapi2dadl/   # CLI: Convert an OpenAPI document into a DADL
 ├── internal/
@@ -197,6 +197,8 @@ toolmesh/
 │   ├── ots/            # OpenTimestamps proofs, calendar client, merkle paths
 │   ├── credentials/    # Credential store interface, EmbeddedStore, CommandStore
 │   ├── gate/           # Output Gate (goja policy engine)
+│   ├── telemetry/      # Counts per DADL and the daily report
+│   ├── diagnostics/    # Record of how calls ended, setup help (toolmesh doctor)
 │   ├── userctx/        # UserContext propagation
 │   └── config/         # Environment-based configuration
 ├── config/             # Backend configuration (backends.yaml)

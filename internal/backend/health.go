@@ -296,22 +296,15 @@ func (a *RESTAdapter) healthStatusError(tool *dadl.ToolDef, at healthAttempt, ex
 // spec §4.6 error_code values.
 func classifyTransportError(err error) string {
 	var (
-		dnsErr      *net.DNSError
-		verifyErr   *tls.CertificateVerificationError
-		authorityEr x509.UnknownAuthorityError
-		hostnameErr x509.HostnameError
-		invalidErr  x509.CertificateInvalidError
-		recordErr   tls.RecordHeaderError
-		alertErr    tls.AlertError
-		netErr      net.Error
+		dnsErr *net.DNSError
+		netErr net.Error
 	)
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		return HealthErrTimeout
 	case errors.As(err, &dnsErr):
 		return HealthErrDNS
-	case errors.As(err, &verifyErr), errors.As(err, &authorityEr), errors.As(err, &hostnameErr),
-		errors.As(err, &invalidErr), errors.As(err, &recordErr), errors.As(err, &alertErr):
+	case isTLSFailure(err):
 		return HealthErrTLS
 	case isConnectionRefused(err):
 		return HealthErrConnectionRefused
@@ -319,6 +312,21 @@ func classifyTransportError(err error) string {
 		return HealthErrTimeout
 	}
 	return HealthErrProtocol
+}
+
+// isTLSFailure reports whether err comes from a TLS handshake that failed or
+// a certificate that was not accepted.
+func isTLSFailure(err error) bool {
+	var (
+		verifyErr   *tls.CertificateVerificationError
+		authorityEr x509.UnknownAuthorityError
+		hostnameErr x509.HostnameError
+		invalidErr  x509.CertificateInvalidError
+		recordErr   tls.RecordHeaderError
+		alertErr    tls.AlertError
+	)
+	return errors.As(err, &verifyErr) || errors.As(err, &authorityEr) || errors.As(err, &hostnameErr) ||
+		errors.As(err, &invalidErr) || errors.As(err, &recordErr) || errors.As(err, &alertErr)
 }
 
 // wsaeConnRefused is the Windows socket error for a refused connection,

@@ -40,6 +40,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/credentials"
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 	"github.com/DunkelCloud/ToolMesh/internal/debuglog"
+	"github.com/DunkelCloud/ToolMesh/internal/diagnostics"
 	"github.com/DunkelCloud/ToolMesh/internal/enroll"
 	"github.com/DunkelCloud/ToolMesh/internal/executor"
 	"github.com/DunkelCloud/ToolMesh/internal/gate"
@@ -64,6 +65,14 @@ func main() {
 	// approvals. It needs no configuration and starts no server.
 	if len(os.Args) > 1 && os.Args[1] == "proof" {
 		os.Exit(runProof(os.Args[2:], os.Stdout, os.Stderr))
+	}
+	// "toolmesh doctor" describes this installation for a request for help.
+	// It looks at the configuration the server uses and starts none. What
+	// is logged on the way, such as the messages of a credential command,
+	// must not end up between the lines somebody copies from a terminal.
+	if len(os.Args) > 1 && os.Args[1] == "doctor" {
+		slog.SetDefault(slog.New(slog.DiscardHandler))
+		os.Exit(runDoctor(os.Args[2:], os.Stdout, os.Stderr))
 	}
 
 	// Load configuration
@@ -180,18 +189,14 @@ func main() {
 	// Initialize credential store via registry. A store that fetches its
 	// values (command) runs its first fetch here; when that fails, ToolMesh
 	// does not start and the restart policy tries again.
-	credStore, err := credentials.New(cfg.CredentialStore, cfg.CredentialStoreConfig())
+	credStore, applied, err := openCredentialStore(cfg)
 	if err != nil {
 		logger.Error("failed to create credential store", "type", cfg.CredentialStore, "error", err)
 		os.Exit(1) //nolint:gocritic // intentional in main
 	}
 	logger.Info("credential store initialized", "type", cfg.CredentialStore)
-	// A store that keeps its values outside the environment also supplies
-	// ToolMesh's own secrets, once at startup.
-	if src, ok := credStore.(credentials.KeyLookup); ok {
-		if applied := cfg.ApplySecrets(src.LookupKey); len(applied) > 0 {
-			logger.Info("settings taken from the credential store", "names", applied)
-		}
+	if len(applied) > 0 {
+		logger.Info("settings taken from the credential store", "names", applied)
 	}
 	if r, ok := credStore.(credentials.Refresher); ok {
 		go r.Run(ctx)
@@ -239,6 +244,10 @@ func main() {
 		logger.Error("failed to create blob store", "error", err)
 		os.Exit(1)
 	}
+
+	// Remember how the latest calls ended, for toolmesh doctor and for the
+	// pointer to help with the setup of a backend that never worked.
+	calls := diagnostics.NewRecorder(cfg.DataDir, telemetry.HasState(cfg.DataDir), logger)
 
 	// Initialize telemetry collector
 	tc := telemetry.New(cfg.DataDir, version.Version, logger)
@@ -418,6 +427,8 @@ func main() {
 	// Initialize executor
 	execTimeout := time.Duration(cfg.ExecTimeout) * time.Second
 	exec := executor.New(authzEngine.authorizer, credStore, compositeBackend, gatePipeline, auditStore, execTimeout, logger, tc, metricsReg)
+
+	exec.SetCallWatcher(calls)
 
 	// Authorize composite child api.* calls with the same authz + pre-gate as a
 	// direct tool call. Wired here because the guard (the executor) is built
@@ -695,6 +706,7 @@ func main() {
 
 	// Start telemetry send loop (persists counters on ctx cancellation)
 	go tc.Run(ctx)
+	go calls.Run(ctx)
 
 	// Graceful shutdown
 	go func() {
@@ -739,6 +751,8 @@ func main() {
 		os.Exit(1)
 	}
 	logger.Info("ToolMesh MCP server listening", "addr", srv.Addr, "tls", srvTLS.mode)
+	logger.Info("help with the setup: the report shows the state of this installation without secrets, the link opens a prefilled request on GitHub",
+		"report", diagnostics.DoctorHint, "setupHelp", diagnostics.SetupHelpURL(""))
 	if err := srvTLS.serve(ctx, srv, ln, logger); !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("http server error", "error", err)
 		os.Exit(1)
@@ -753,8 +767,24 @@ func main() {
 		logger.Error("credentials page listener shutdown error", "error", err)
 	}
 	pageCancel()
+	calls.Save()
 
 	logger.Info("ToolMesh stopped")
+}
+
+// openCredentialStore opens the credential store the configuration names. A
+// store that keeps its values outside the environment also supplies
+// ToolMesh's own secrets, once at startup: cfg then has them, and applied
+// lists their names.
+func openCredentialStore(cfg *config.Config) (store credentials.CredentialStore, applied []string, err error) {
+	store, err = credentials.New(cfg.CredentialStore, cfg.CredentialStoreConfig())
+	if err != nil {
+		return nil, nil, err
+	}
+	if src, ok := store.(credentials.KeyLookup); ok {
+		applied = cfg.ApplySecrets(src.LookupKey)
+	}
+	return store, applied, nil
 }
 
 // newBlobStore creates the blob store of the file broker with the configured
@@ -950,9 +980,13 @@ func loadRESTBackendsInto(named map[string]backend.ToolBackend, cfg *backend.Bac
 	// refused names the backends not loaded because their DADL breaks the
 	// credential or host binding, or their entry has no name.
 
-	// Fetch remote spec manifest once (best-effort, non-blocking with 5s timeout)
+	// Fetch remote spec manifest once (best-effort, non-blocking with 5s
+	// timeout). It only leads to warnings, so a caller that logs none, such
+	// as "toolmesh doctor", does without the request.
 	var specManifest *dadl.SpecManifest
-	if m, fetchErr := dadl.FetchSpecManifest(context.Background()); fetchErr != nil {
+	if !logger.Enabled(context.Background(), slog.LevelWarn) {
+		logger.Debug("DADL spec manifest not fetched")
+	} else if m, fetchErr := dadl.FetchSpecManifest(context.Background()); fetchErr != nil {
 		logger.Debug("could not fetch DADL spec manifest", "error", fetchErr)
 	} else {
 		specManifest = m

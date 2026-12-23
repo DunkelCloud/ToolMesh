@@ -208,12 +208,21 @@ type FileUserStore struct {
 // needed, and loads what is there. key is the 32-byte encryption key (see
 // ParseUserCredentialsKey).
 func NewFileUserStore(dataDir string, key []byte) (*FileUserStore, error) {
-	aead, err := newUserAEAD(key)
-	if err != nil {
+	if _, err := newUserAEAD(key); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(dataDir, 0o750); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
+	}
+	return OpenFileUserStore(dataDir, key)
+}
+
+// OpenFileUserStore is NewFileUserStore for a look at the store: it creates
+// nothing, and a directory that does not exist is an empty store.
+func OpenFileUserStore(dataDir string, key []byte) (*FileUserStore, error) {
+	aead, err := newUserAEAD(key)
+	if err != nil {
+		return nil, err
 	}
 	s := &FileUserStore{
 		path:    filepath.Join(dataDir, userFileName),

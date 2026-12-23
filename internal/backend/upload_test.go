@@ -35,6 +35,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/blob"
 	"github.com/DunkelCloud/ToolMesh/internal/credentials"
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
+	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 )
 
 // Fixtures of the upload tests.
@@ -969,6 +970,9 @@ func TestUpload_CredentialFailsMidUpload(t *testing.T) {
 	handle, data := fx.file(t, 2*upChunk)
 	first := fx.call(t, handle, 10*time.Second)
 	wantErrorCode(t, first, dadl.ErrCodeUploadIncomplete)
+	if got := ResultClass(first); got != toolerr.ClassAuth {
+		t.Errorf("failure class = %q, want %q", got, toolerr.ClassAuth)
+	}
 
 	fx.creds.fail.Store(false)
 	fx.srv.setHook(nil)

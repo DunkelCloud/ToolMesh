@@ -13,13 +13,16 @@
 // limitations under the License.
 
 // Package telemetry implements opt-out usage telemetry for ToolMesh.
-// It collects aggregated DADL usage statistics (call counts, error counts per
-// content-hashed DADL file) and reports them to a central endpoint every 24 hours.
+// It collects aggregated DADL usage statistics (call counts, error counts and
+// how many errors fell into which class, per content-hashed DADL file) and
+// reports them to a central endpoint every 24 hours.
 // A report that is due when ToolMesh starts, because none succeeded yet or
 // the last one is older than 24 hours, goes out a few minutes after the start.
 // Every report carries the installation's site ID: a random UUIDv7 created on
 // the first start with telemetry enabled and kept in the state file, so that
-// reports can be counted per installation instead of per source IP.
+// reports can be counted per installation instead of per source IP. An
+// installation that names where its instructions came from
+// (TOOLMESH_INSTALL_SOURCE) reports that code as well.
 package telemetry
 
 import (
@@ -28,16 +31,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 )
 
 const (
@@ -56,12 +63,35 @@ const (
 	// update, from reporting at the same moment.
 	startDelayMin = 1 * time.Minute
 	startDelayMax = 5 * time.Minute
+
+	// installSourceEnv names the setting that says which instructions the
+	// installation was set up with.
+	installSourceEnv = "TOOLMESH_INSTALL_SOURCE"
 )
+
+// installSourceRe is the form of an install source: a short code from public
+// instructions. The narrow form keeps out what somebody could enter by
+// mistake, such as a host name, an address or a sentence.
+var installSourceRe = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
+
+// classCounts holds how many errors fell into which class. A class without
+// an error has no entry.
+type classCounts map[toolerr.Class]int
 
 // counterPair tracks calls and errors for a single DADL backend.
 type counterPair struct {
 	CallCount  int `json:"call_count"`
 	ErrorCount int `json:"error_count"`
+	// ErrorClasses divides ErrorCount by class. Errors that fit no class
+	// are only in ErrorCount.
+	ErrorClasses classCounts `json:"error_classes,omitempty"`
+}
+
+// clone returns a copy that shares nothing with cp.
+func (cp *counterPair) clone() *counterPair {
+	c := *cp
+	c.ErrorClasses = maps.Clone(cp.ErrorClasses)
+	return &c
 }
 
 // stateData is the JSON structure persisted in the state file.
@@ -77,12 +107,17 @@ type telemetryState struct {
 
 // report is a single entry in the telemetry payload.
 type report struct {
-	SiteID         string `json:"site_id,omitempty"`
-	DADLHash       string `json:"dadl_hash"`
-	CallCount      int    `json:"call_count"`
-	ErrorCount     int    `json:"error_count"`
-	Version        string `json:"version"`
-	MCPServerCount int    `json:"mcp_server_count,omitempty"`
+	SiteID     string `json:"site_id,omitempty"`
+	DADLHash   string `json:"dadl_hash"`
+	CallCount  int    `json:"call_count"`
+	ErrorCount int    `json:"error_count"`
+	// ErrorClasses is always present: an empty object says that this version
+	// counts by class and has nothing to report, which older versions do not
+	// say.
+	ErrorClasses   classCounts `json:"error_classes"`
+	Version        string      `json:"version"`
+	MCPServerCount int         `json:"mcp_server_count,omitempty"`
+	InstallSource  string      `json:"install_source,omitempty"`
 }
 
 // Collector accumulates tool call statistics and periodically sends them.
@@ -94,6 +129,8 @@ type Collector struct {
 	siteID   string                  // random UUIDv7 of this installation (from state file)
 
 	mcpServerCount int
+
+	installSource string // code of the instructions used, "" when not given
 
 	dataDir  string
 	version  string
@@ -109,12 +146,42 @@ type Collector struct {
 	after      func(time.Duration) <-chan time.Time
 }
 
+// Disabled reports whether the operator has turned telemetry off
+// (DO_NOT_SEND_ANONYMOUS_STATISTICS=yes).
+func Disabled() bool {
+	return strings.EqualFold(os.Getenv("DO_NOT_SEND_ANONYMOUS_STATISTICS"), "yes")
+}
+
+// InstallSource returns the code in TOOLMESH_INSTALL_SOURCE that says which
+// instructions the installation was set up with, "" when none is set. valid
+// is false for a value of another form, which is not reported.
+func InstallSource() (source string, valid bool) {
+	source = strings.TrimSpace(os.Getenv(installSourceEnv))
+	if source != "" && !installSourceRe.MatchString(source) {
+		return "", false
+	}
+	return source, true
+}
+
+// HasState reports whether dataDir holds a state of the telemetry. Before New
+// that is the case in an installation that has run before.
+func HasState(dataDir string) bool {
+	_, err := os.Stat(filepath.Join(dataDir, stateFile))
+	return err == nil
+}
+
 // New creates a Collector. If DO_NOT_SEND_ANONYMOUS_STATISTICS=yes, sending
 // is disabled but counters are still accumulated (persisted for re-enablement)
 // and no site ID is created. Otherwise New makes sure the installation has a
 // site ID and persists a newly created one right away.
 func New(dataDir, version string, logger *slog.Logger) *Collector {
-	disabled := strings.EqualFold(os.Getenv("DO_NOT_SEND_ANONYMOUS_STATISTICS"), "yes")
+	disabled := Disabled()
+	installSource, valid := InstallSource()
+	if !valid {
+		// The value is not repeated: it is something other than a code,
+		// entered by mistake.
+		logger.Warn("telemetry: " + installSourceEnv + " is ignored and not reported: use at most 32 characters a-z, 0-9 and hyphen")
+	}
 
 	interval := sendInterval
 	if raw := os.Getenv("TELEMETRY_INTERVAL"); raw != "" {
@@ -125,8 +192,10 @@ func New(dataDir, version string, logger *slog.Logger) *Collector {
 	}
 
 	c := &Collector{
-		counters: make(map[string]*counterPair),
-		backends: make(map[string]string),
+		counters:      make(map[string]*counterPair),
+		backends:      make(map[string]string),
+		installSource: installSource,
+
 		dataDir:  dataDir,
 		version:  version,
 		interval: interval,
@@ -203,27 +272,50 @@ func (c *Collector) RegisterBackend(backendName, dadlHash string) {
 	c.backends[backendName] = dadlHash
 }
 
-// RecordCall increments the call or error counter for the given backend.
+// RecordCall increments the call or error counter for the given backend. An
+// error counted here has no class; RecordFailure takes one that has.
 // This is safe for concurrent use and works even when telemetry sending is disabled.
 func (c *Collector) RecordCall(backendName string, success bool) {
+	if !success {
+		c.RecordFailure(backendName, "")
+		return
+	}
+	c.count(backendName, func(cp *counterPair) { cp.CallCount++ })
+}
+
+// RecordFailure increments the error counter for the given backend and the
+// counter of the error's class. An error whose class is unknown ("" or none
+// of toolerr.Classes) counts as an error only. Like RecordCall it is safe for
+// concurrent use and works when sending is disabled.
+func (c *Collector) RecordFailure(backendName string, class toolerr.Class) {
+	c.count(backendName, func(cp *counterPair) {
+		cp.ErrorCount++
+		if !class.Known() {
+			return
+		}
+		if cp.ErrorClasses == nil {
+			cp.ErrorClasses = make(classCounts)
+		}
+		cp.ErrorClasses[class]++
+	})
+}
+
+// count applies add to the counters of the given backend's DADL. Backends
+// without a DADL are not counted.
+func (c *Collector) count(backendName string, add func(*counterPair)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	hash, ok := c.backends[backendName]
 	if !ok {
-		return // not a DADL/REST backend — skip silently
+		return
 	}
-
 	cp := c.counters[hash]
 	if cp == nil {
 		cp = &counterPair{}
 		c.counters[hash] = cp
 	}
-	if success {
-		cp.CallCount++
-	} else {
-		cp.ErrorCount++
-	}
+	add(cp)
 }
 
 // Run starts the send loop. It blocks until ctx is canceled, at which
@@ -368,18 +460,24 @@ func (c *Collector) buildPayload() []report {
 		}
 		seen[hash] = struct{}{}
 
-		var calls, errors int
+		// A copy: the entry is marshaled after the lock is released, while
+		// calls go on being counted.
+		counts := &counterPair{}
 		if cp := c.counters[hash]; cp != nil {
-			calls = cp.CallCount
-			errors = cp.ErrorCount
+			counts = cp.clone()
+		}
+		if counts.ErrorClasses == nil {
+			counts.ErrorClasses = classCounts{}
 		}
 		reports = append(reports, report{
 			SiteID:         c.siteID,
 			DADLHash:       hash,
-			CallCount:      calls,
-			ErrorCount:     errors,
+			CallCount:      counts.CallCount,
+			ErrorCount:     counts.ErrorCount,
+			ErrorClasses:   counts.ErrorClasses,
 			Version:        c.version,
 			MCPServerCount: c.mcpServerCount,
+			InstallSource:  c.installSource,
 		})
 	}
 	// A stable order keeps each DADL in the same request of a split report.
@@ -394,6 +492,13 @@ func (c *Collector) resetCounters(sent []report) {
 		if cp, ok := c.counters[r.DADLHash]; ok {
 			cp.CallCount -= r.CallCount
 			cp.ErrorCount -= r.ErrorCount
+			for class, n := range r.ErrorClasses {
+				if left := cp.ErrorClasses[class] - n; left > 0 {
+					cp.ErrorClasses[class] = left
+				} else {
+					delete(cp.ErrorClasses, class)
+				}
+			}
 			if cp.CallCount <= 0 && cp.ErrorCount <= 0 {
 				delete(c.counters, r.DADLHash)
 			}
@@ -436,10 +541,13 @@ func (c *Collector) loadState() {
 	}
 
 	for hash, cp := range state.Telemetry.Counters {
-		c.counters[hash] = &counterPair{
-			CallCount:  cp.CallCount,
-			ErrorCount: cp.ErrorCount,
+		if cp == nil {
+			continue
 		}
+		// Only what this version counts is reported again: the file may come
+		// from another version or from an editor.
+		maps.DeleteFunc(cp.ErrorClasses, func(class toolerr.Class, n int) bool { return !class.Known() || n <= 0 })
+		c.counters[hash] = cp
 	}
 
 	c.logger.Debug("telemetry: state loaded",
@@ -465,10 +573,7 @@ func (c *Collector) persistState() {
 		state.Telemetry.LastSent = c.lastSent.UTC().Format(time.RFC3339)
 	}
 	for hash, cp := range c.counters {
-		state.Telemetry.Counters[hash] = &counterPair{
-			CallCount:  cp.CallCount,
-			ErrorCount: cp.ErrorCount,
-		}
+		state.Telemetry.Counters[hash] = cp.clone()
 	}
 	c.mu.Unlock()
 

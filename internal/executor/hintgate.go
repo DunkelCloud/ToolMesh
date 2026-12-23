@@ -24,6 +24,7 @@ import (
 
 	"github.com/DunkelCloud/ToolMesh/internal/audit"
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
+	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 	"github.com/DunkelCloud/ToolMesh/internal/userctx"
 	"github.com/google/uuid"
 )
@@ -284,7 +285,7 @@ func (e *Executor) toolsLackingProof(ctx context.Context, tools, proofs []string
 			Error:       errHintProofMissing,
 		}
 		addMetadata(&entry, metaHintRequired, c.info.Name)
-		e.recordAudit(ctx, entry)
+		e.recordAudit(ctx, entry, toolerr.ClassPolicy)
 	}
 	return lacking
 }

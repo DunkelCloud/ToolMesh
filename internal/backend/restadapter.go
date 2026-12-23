@@ -98,6 +98,7 @@ type RESTAdapter struct {
 	syntheticHealth     bool                          // the DADL's health check is offered as the synthetic health tool (spec §4.6)
 	authExpiresAt       time.Time                     // operator-recorded credential expiry from backends.yaml; zero = unknown
 	healthObserver      atomic.Pointer[HealthObserver]
+	succeeded           atomic.Bool                  // a call has succeeded; see Execute
 	userCredentials     []UserCredential             // credentials every user stores for themselves (backends.yaml user_credentials); nil = none
 	userAccounts        *credentials.UserScopedStore // resolves the account a call uses; nil without user credentials
 }
@@ -844,7 +845,35 @@ func (a *RESTAdapter) Execute(ctx context.Context, toolName string, params map[s
 		}
 		result.Metadata[MetadataKeyAccount] = account
 	}
+	switch {
+	case err != nil || result == nil:
+	case !result.IsError:
+		a.succeeded.Store(true)
+	case refused(result) && !a.succeeded.Load() && len(a.MissingCredentials(ctx)) > 0:
+		// Once a call has succeeded, the API works without the credential,
+		// and its refusals mean what they say.
+		result.FailureClass = toolerr.ClassAuth
+	}
 	return result, err
+}
+
+// refused reports whether the API has answered a call with a 4xx status that
+// can come from a credential that is not set. The call goes out without it,
+// and an API refuses that in a way of its own: with 401, with 403, with 400,
+// or with 404 to hide what is there. A timeout and a rate limit mean what
+// they say.
+func refused(result *ToolResult) bool {
+	if result == nil || !result.IsError || result.notSent {
+		return false
+	}
+	code, _ := result.Metadata[metadataKeyErrorCode].(string)
+	status := metadataInt(result.Metadata[metadataKeyStatusCode])
+	switch {
+	case status == http.StatusRequestTimeout, status == http.StatusTooManyRequests,
+		code == dadl.ErrCodeTimeout, code == dadl.ErrCodeRateLimited:
+		return false
+	}
+	return status >= 400 && status < 500
 }
 
 // execute is Execute without the translation of a missing user credential.
@@ -890,8 +919,9 @@ func (a *RESTAdapter) execute(ctx context.Context, toolName string, params map[s
 	params, err := a.substituteBlobHandles(&tool, params)
 	if err != nil {
 		return &ToolResult{
-			Content: []any{textContent(fmt.Sprintf("Error: %s", err))},
-			IsError: true,
+			Content:      []any{textContent(fmt.Sprintf("Error: %s", err))},
+			IsError:      true,
+			FailureClass: toolerr.ClassSchema,
 		}, nil
 	}
 
@@ -1086,8 +1116,9 @@ func (a *RESTAdapter) finishResult(ctx context.Context, toolName string, tool *d
 	if len(redactPaths) > 0 {
 		if err != nil {
 			return &ToolResult{
-				Content: []any{textContent(fmt.Sprintf("Error: response transformation failed on a tool with response.redact; refusing unredacted output: %s", err))},
-				IsError: true,
+				Content:      []any{textContent(fmt.Sprintf("Error: response transformation failed on a tool with response.redact; refusing unredacted output: %s", err))},
+				IsError:      true,
+				FailureClass: toolerr.ClassSchema,
 			}
 		}
 		redact := dadl.RedactResult
@@ -1097,8 +1128,9 @@ func (a *RESTAdapter) finishResult(ctx context.Context, toolName string, tool *d
 		body, err = redact(body, redactPaths)
 		if err != nil {
 			return &ToolResult{
-				Content: []any{textContent(fmt.Sprintf("Error: response redaction failed: %s", err))},
-				IsError: true,
+				Content:      []any{textContent(fmt.Sprintf("Error: response redaction failed: %s", err))},
+				IsError:      true,
+				FailureClass: toolerr.ClassSchema,
 			}
 		}
 	} else if err != nil {
@@ -1237,7 +1269,7 @@ func (a *RESTAdapter) PromotedTools() []Promotion {
 func (a *RESTAdapter) doRequest(ctx context.Context, tool *dadl.ToolDef, params map[string]any, idemKey string) (*http.Response, []byte, error) {
 	req, err := a.buildHTTPRequest(ctx, tool, params, idemKey)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, withClass(err, toolerr.ClassSchema)
 	}
 
 	// Debug-level request trace. Header-based auth is not in the URL; a
@@ -1252,7 +1284,7 @@ func (a *RESTAdapter) doRequest(ctx context.Context, tool *dadl.ToolDef, params 
 
 	resp, err := a.httpClient.Do(req)
 	if err != nil {
-		return nil, nil, fmt.Errorf("http request: %w", redactTransportError(err))
+		return nil, nil, fmt.Errorf("http request: %w", withClass(redactTransportError(err), toolerr.ClassConnection))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -1267,7 +1299,7 @@ func (a *RESTAdapter) doRequest(ctx context.Context, tool *dadl.ToolDef, params 
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return nil, nil, fmt.Errorf("read response: %w", err)
+		return nil, nil, fmt.Errorf("read response: %w", withClass(err, toolerr.ClassConnection))
 	}
 	if int64(len(body)) > limit {
 		return nil, nil, a.responseTooLarge(ctx, tool, resp, int64(len(body)), limit, binaryResp)
@@ -1473,7 +1505,7 @@ func (a *RESTAdapter) newToolRequest(ctx context.Context, tool *dadl.ToolDef, pa
 	// Inject auth last: a signing auth type (sigv4) covers what is set above.
 	if err := a.auth.InjectAuth(ctx, req); err != nil {
 		closeBody()
-		return nil, fmt.Errorf("inject auth: %w", err)
+		return nil, fmt.Errorf("inject auth: %w", withClass(err, toolerr.ClassAuth))
 	}
 
 	return req, nil
@@ -2130,8 +2162,9 @@ func (a *RESTAdapter) apiErrorResult(err error) *ToolResult {
 // must look the same to the caller.
 func errorToolResult(err error) *ToolResult {
 	result := &ToolResult{
-		Content: []any{textContent(fmt.Sprintf("Error: %s", err))},
-		IsError: true,
+		Content:      []any{textContent(fmt.Sprintf("Error: %s", err))},
+		IsError:      true,
+		FailureClass: ErrorClass(err),
 	}
 	var apiErr *dadl.APIError
 	if errors.As(err, &apiErr) {
@@ -2177,7 +2210,9 @@ func (a *RESTAdapter) paramErrorResult(ctx context.Context, toolName string, err
 		"tool", toolName,
 		"error", err,
 	)
-	return a.apiErrorResult(err)
+	result := a.apiErrorResult(err)
+	result.notSent = true
+	return result
 }
 
 // apiErrorResultNote builds the error ToolResult like apiErrorResult, with
@@ -2538,7 +2573,7 @@ func (a *RESTAdapter) executeStreamingBinary(ctx context.Context, tool *dadl.Too
 func (a *RESTAdapter) doRequestRaw(ctx context.Context, tool *dadl.ToolDef, params map[string]any, idemKey string) (*http.Response, error) {
 	req, err := a.buildHTTPRequest(ctx, tool, params, idemKey)
 	if err != nil {
-		return nil, err
+		return nil, withClass(err, toolerr.ClassSchema)
 	}
 
 	a.logger.DebugContext(ctx, "REST streaming request",
@@ -2549,7 +2584,7 @@ func (a *RESTAdapter) doRequestRaw(ctx context.Context, tool *dadl.ToolDef, para
 
 	resp, err := a.streamingHTTPClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("http request: %w", redactTransportError(err))
+		return nil, fmt.Errorf("http request: %w", withClass(redactTransportError(err), toolerr.ClassConnection))
 	}
 	return resp, nil
 }
@@ -2991,16 +3026,17 @@ func (a *RESTAdapter) executeComposite(ctx context.Context, name string, comp *d
 			return nil, err
 		}
 		if result.IsError {
+			class := ResultClass(result)
 			// Surface the §8.2 structured error so the sandbox can expose
 			// e.code / e.http_status / e.provider_code to composite code.
 			if apiErr := apiErrorFromMetadata(result); apiErr != nil {
-				return nil, apiErr
+				return nil, toolerr.WithClass(class, apiErr)
 			}
 			// No API answer behind the result: keep the code it carries
 			// (timeout, or none).
 			failure := ToolErrorOf(result)
 			failure.Message = fmt.Sprintf("tool %s returned error: %v", toolName, result.Content)
-			return nil, failure
+			return nil, toolerr.WithClass(class, failure)
 		}
 		return extractToolResultContent(result), nil
 	}
@@ -3008,10 +3044,20 @@ func (a *RESTAdapter) executeComposite(ctx context.Context, name string, comp *d
 	// The sandbox throws a failed child call as a ToolError, so every
 	// failure names the tool and the backend, and carries the trace ID of
 	// the composite's own call, which the child belongs to.
+	//
+	// lastFailure is the class of the last child call that failed, and
+	// lastMessage its message. The script runs in a process of its own, so
+	// what it ends with is only a text: it ended with that failure when the
+	// text holds the message.
+	var (
+		lastFailure toolerr.Class
+		lastMessage string
+	)
 	executor := func(ctx context.Context, toolName string, toolParams map[string]any) (any, error) {
 		value, err := child(ctx, toolName, toolParams)
 		if err != nil {
 			te := toolerr.From(err)
+			lastFailure, lastMessage = ErrorClass(err), te.Message
 			te.Tool = a.spec.Backend.Name + "_" + toolName
 			te.Backend = a.spec.Backend.Name
 			te.TraceID = toolerr.TraceID(ctx)
@@ -3027,7 +3073,7 @@ func (a *RESTAdapter) executeComposite(ctx context.Context, name string, comp *d
 			"composite", name,
 			"error", err,
 		)
-		return withFailureCode(&ToolResult{
+		failed := withFailureCode(&ToolResult{
 			Content: []any{textContent(fmt.Sprintf("Error: %s", err))},
 			IsError: true,
 			Metadata: map[string]any{
@@ -3036,7 +3082,11 @@ func (a *RESTAdapter) executeComposite(ctx context.Context, name string, comp *d
 				"consoleOutput": result.ConsoleOutput,
 				"auditEvents":   result.AuditEvents,
 			},
-		}, err), nil
+		}, err)
+		if failed.FailureClass == "" && lastMessage != "" && strings.Contains(err.Error(), lastMessage) {
+			failed.FailureClass = lastFailure
+		}
+		return failed, nil
 	}
 
 	// Marshal the result value to JSON for the MCP content block

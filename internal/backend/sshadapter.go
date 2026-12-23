@@ -29,6 +29,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/credentials"
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 	"github.com/DunkelCloud/ToolMesh/internal/sshcmd"
+	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 )
 
 // TransportSSH is the transport of a backends.yaml entry whose tools are
@@ -38,6 +39,15 @@ const TransportSSH = transportTypeSSH
 // TransportREST is the transport of a backends.yaml entry whose tools a
 // DADL describes.
 const TransportREST = transportTypeREST
+
+// KnownTransport reports whether name is a transport of backends.yaml.
+func KnownTransport(name string) bool {
+	switch name {
+	case TransportREST, TransportSSH, transportTypeHTTP, transportTypeSTDIO:
+		return true
+	}
+	return false
+}
 
 // sshHealthTimeout bounds the health check of one host.
 const sshHealthTimeout = 15 * time.Second
@@ -437,11 +447,16 @@ func (a *SSHAdapter) result(t *sshcmd.Tool, host sshHost, line string, run *sshR
 	if err != nil {
 		return errorToolResult(fmt.Errorf("render the result: %w", err))
 	}
-	return &ToolResult{
+	res := &ToolResult{
 		Content:  []any{textContent(string(text))},
 		IsError:  failed,
 		Metadata: meta,
 	}
+	if failed && !run.timedOut {
+		// The command ran and says itself that it failed.
+		res.FailureClass = toolerr.ClassTarget
+	}
+	return res
 }
 
 // Healthy implements ToolBackend: every host accepts the backend's login.

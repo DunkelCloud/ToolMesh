@@ -1,0 +1,12 @@
+{
+  "name": "toolmesh",
+  "description": "Sets up ToolMesh for NetBox, Checkmk or Zammad, up to the first successful call. The user enters all credentials; the agent is told not to ask for them or read them.",
+  "author": {
+    "name": "Dunkel Cloud GmbH",
+    "url": "https://www.toolmesh.io"
+  },
+  "homepage": "https://www.toolmesh.io/en/agents/",
+  "repository": "https://github.com/DunkelCloud/ToolMesh",
+  "license": "Apache-2.0",
+  "keywords": ["toolmesh", "mcp", "netbox", "checkmk", "zammad"]
+}

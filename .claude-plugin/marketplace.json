@@ -1,0 +1,15 @@
+{
+  "name": "toolmesh",
+  "description": "Plugins for ToolMesh, the self-hosted gateway between AI agents and the APIs they use",
+  "owner": {
+    "name": "Dunkel Cloud GmbH",
+    "url": "https://www.toolmesh.io"
+  },
+  "plugins": [
+    {
+      "name": "toolmesh",
+      "source": "./plugins/toolmesh",
+      "description": "Sets up ToolMesh for NetBox, Checkmk or Zammad, up to the first successful call"
+    }
+  ]
+}

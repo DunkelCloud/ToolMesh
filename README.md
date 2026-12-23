@@ -140,6 +140,19 @@ The following steps end with a first tool call. They use the Hacker News DADL th
 
 6. Ask Claude Code: "What are the top stories on Hacker News right now?" It calls `hackernews_get_top_stories` through ToolMesh, and the audit entry shows up in `docker compose logs toolmesh`.
 
+### Let an agent set it up
+
+A coding agent can do these steps for NetBox, Checkmk or Zammad. In Claude Code:
+
+```bash
+claude plugin marketplace add DunkelCloud/ToolMesh
+claude plugin install toolmesh@toolmesh
+```
+
+Then ask: "Set up ToolMesh for my NetBox." Codex installs the same plugin with `codex plugin marketplace add DunkelCloud/ToolMesh` and `codex plugin add toolmesh@toolmesh`. For any other agent, point it to [SKILL.md](plugins/toolmesh/skills/toolmesh-setup/SKILL.md).
+
+You enter the credentials in `.env` yourself. The skill tells the agent not to ask for them, not to read the file and not to run commands that print it. That is an instruction, not a barrier: an agent with access to your files could read `.env`, so use a read-only credential for the product.
+
 ### Your own API
 
 1. Take a DADL from [dadl.ai/browse](https://dadl.ai/browse) or have an LLM write one, and put the file into `dadl/`.

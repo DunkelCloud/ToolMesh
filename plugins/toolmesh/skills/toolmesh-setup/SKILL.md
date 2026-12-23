@@ -237,7 +237,8 @@ Tell the user in a few lines:
 
 | What you see | Cause and remedy |
 |---|---|
-| `port is already allocated` | Another program uses port 8123 or 9090. In `.env`, change `TOOLMESH_PORT` to `127.0.0.1:8124`, or add `TOOLMESH_METRICS_PORT=9091`. Use the new port everywhere |
+| `port is already allocated` or `ports are not available` | Another program uses port 8123 or 9090. In `.env`, change `TOOLMESH_PORT` to `127.0.0.1:18123`, or add `TOOLMESH_METRICS_PORT=19090`. Use the new port everywhere |
+| `forbidden by its access permissions` after `ports are not available` | Windows has reserved a block of ports around this one. `netsh interface ipv4 show excludedportrange protocol=tcp` lists the reserved ranges. Take a port outside them and change it as in the line above |
 | `Unauthorized` in step 7, no answer from the product in it | ToolMesh did not accept its own key. Run the check in step 5 and `docker compose up -d` again |
 | 401 from the product | The credential is wrong, incomplete or expired. NetBox needs the whole `nbt_` token, Checkmk the user name in front of the secret and activated changes. User step: enter it again, then `docker compose up -d` |
 | 403 from the product | The account may not read this. The user gives it the right to read, in the product |

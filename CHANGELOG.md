@@ -108,10 +108,19 @@ for the full narrative and details.
   `credential not set` when it is loaded, with the credential name and the
   variable to set. Until now only each call said so, at `INFO`
   (`bearer credential not found, skipping auth header`), while the API
-  answered 401 or 403.
+  answered 401 or 403. Credentials a backend works without, such as the
+  session token of `sigv4` with long-term keys, are not reported.
+- An entry of `config/backends.yaml` whose `transport` is missing or is none
+  of `http`, `stdio`, `rest` and `ssh` is refused when it is loaded, with a
+  `backend refused` line, and counts as an entry that did not load. Until
+  now it was treated as an MCP backend that does not answer.
 
 ### Fixed
 
+- A call of an OAuth2 backend with `user_credentials` that was refused
+  because a credential is not set named the credential `oauth2`, which does
+  not exist. The error now names the one to set, such as the client id; so
+  does the `INFO` line of a backend without `user_credentials`.
 - The error of an OAuth2 token request that was answered with a status in
   the 2xx range other than 200 quoted the body of the answer, which can
   carry an access token and a refresh token, in the tool result. The body of

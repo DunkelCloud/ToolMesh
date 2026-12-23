@@ -21,6 +21,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/DunkelCloud/ToolMesh/internal/credentials"
+	"github.com/DunkelCloud/ToolMesh/internal/userctx"
 )
 
 const (
@@ -28,6 +31,10 @@ const (
 	mcUser     = "api_user"
 	mcPassword = "api_password"
 	mcScope    = "api_scope"
+
+	mcClientID     = "books_client_id"
+	mcClientSecret = "books_client_secret" //nolint:gosec // the name of a credential, not its value
+	mcRefresh      = "books_refresh_token"
 )
 
 // TestRestAuth_MissingCredentials pins which credentials the loader reports
@@ -64,6 +71,19 @@ func TestRestAuth_MissingCredentials(t *testing.T) {
 		{"no-secret placeholder", AuthConfig{Type: authTypeBearer, Credential: NoCredential}, nil, nil},
 		{"no auth", AuthConfig{}, nil, nil},
 		{"session login: the optional field is not missing", session, nil, []string{mcUser}},
+		{
+			"sigv4 with long-term keys, which have no session token",
+			sigV4AuthConfig(),
+			map[string]string{svAccessKeyName: "a", svSecretKeyName: "s"},
+			nil,
+		},
+		{
+			"sigv4 with temporary keys of AWS, which are valid with their session token only",
+			sigV4AuthConfig(),
+			map[string]string{svAccessKeyName: "ASIAEXAMPLEKEYID", svSecretKeyName: "s"},
+			[]string{svTokenName},
+		},
+		{"sigv4 without its keys", sigV4AuthConfig(), nil, []string{svAccessKeyName, svSecretKeyName}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -85,14 +105,81 @@ func TestRestAuth_MissingCredentials_StoreError(t *testing.T) {
 	}
 }
 
-// A backend that authenticates as the calling user reports nothing: its
-// calls are refused with an error naming the credential instead of going
-// out without it.
+// mcUserNames declares the names it holds as credentials of users.
+type mcUserNames []string
+
+func (n mcUserNames) PerUser(name string) bool { return slices.Contains(n, name) }
+
+func (mcUserNames) ResolveAccount(context.Context, credentials.TenantInfo) (string, error) {
+	return "", nil
+}
+
+func (mcUserNames) JSONValue(string) bool { return false }
+
+// A backend that authenticates as the calling user reports the credentials
+// that stay with the instance, and not the ones every user stores: those are
+// not the operator's to set.
 func TestRestAuth_MissingCredentials_PerUser(t *testing.T) {
-	auth := NewRestAuth(sigV4AuthConfig(), svBucketHost, &realMockCreds{}, newQuietLogger())
-	auth.SetPerUser("bucket", sigV4UserAccounts{})
-	if got := auth.MissingCredentials(context.Background()); len(got) != 0 {
-		t.Errorf("MissingCredentials = %v, want none for a per-user backend", got)
+	oauth := AuthConfig{ //nolint:gosec // names of credentials, not values
+		Type: authTypeOAuth2, Flow: oauth2FlowRefreshToken, TokenURL: "https://auth.example.com/token",
+		ClientIDCredential: mcClientID, ClientSecretCredential: mcClientSecret, RefreshTokenCredential: mcRefresh,
+	}
+	cases := []struct {
+		name   string
+		auth   AuthConfig
+		users  mcUserNames
+		values map[string]string
+		want   []string
+	}{
+		{"every key of the users", sigV4AuthConfig(), mcUserNames{svAccessKeyName, svSecretKeyName}, nil, nil},
+		{"client of the instance not set", oauth, mcUserNames{mcRefresh}, nil, []string{mcClientID, mcClientSecret}},
+		{"client of the instance set", oauth, mcUserNames{mcRefresh}, map[string]string{mcClientID: "i", mcClientSecret: "s"}, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			auth := NewRestAuth(c.auth, svBucketHost, &realMockCreds{creds: c.values}, newQuietLogger())
+			auth.SetPerUser("books", c.users)
+			if got := auth.MissingCredentials(context.Background()); !slices.Equal(got, c.want) {
+				t.Errorf("MissingCredentials = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// A call of a per-user backend whose OAuth2 client is not set is refused
+// with an error that names the credential to set, whichever of them it is.
+func TestRestAuth_OAuth2_UnsetCredentialIsNamed(t *testing.T) {
+	cases := []struct {
+		name   string
+		flow   string
+		values map[string]string
+		want   string
+	}{
+		{"client id", oauth2FlowRefreshToken, nil, mcClientID},
+		{"client secret", oauth2FlowRefreshToken, map[string]string{mcClientID: "i", mcRefresh: "r"}, mcClientSecret},
+		{"refresh token", oauth2FlowAuthorizationCode, map[string]string{mcClientID: "i"}, mcRefresh},
+		{"client secret of client_credentials", oauth2FlowClientCredentials, map[string]string{mcClientID: "i"}, mcClientSecret},
+		{"service account", oauth2FlowJWTBearer, nil, mcToken},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cfg := AuthConfig{ //nolint:gosec // names of credentials, not values
+				Type: authTypeOAuth2, Flow: c.flow, TokenURL: "https://auth.example.com/token",
+				ClientIDCredential: mcClientID, ClientSecretCredential: mcClientSecret,
+				RefreshTokenCredential: mcRefresh, ServiceAccountCredential: mcToken,
+			}
+			auth := NewRestAuth(cfg, "https://api.example.com", &realMockCreds{creds: c.values}, newQuietLogger())
+			auth.SetPerUser("books", mcUserNames{mcClientID, mcClientSecret, mcRefresh, mcToken})
+			ctx := userctx.WithUserContext(t.Context(), &userctx.UserContext{UserID: testUserAlice, Authenticated: true})
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.example.com/", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = auth.InjectAuth(ctx, req)
+			if err == nil || !strings.Contains(err.Error(), `credential "`+c.want+`" is not set`) {
+				t.Errorf("err = %v, want it to name %s", err, c.want)
+			}
+		})
 	}
 }
 
@@ -143,6 +230,17 @@ func TestRestAuth_CredentialStates(t *testing.T) {
 	auth = NewRestAuth(AuthConfig{Type: authTypeBearer, Credential: mcToken}, "", broken, newQuietLogger())
 	if got := auth.CredentialStates(t.Context()); !slices.Equal(got, []CredentialState{{Name: mcToken, Field: "auth.credential"}}) {
 		t.Errorf("states with a store that fails = %+v, want neither set nor missing", got)
+	}
+
+	// Long-term keys of AWS have no session token, temporary ones are valid
+	// with it only.
+	for accessKey, optional := range map[string]bool{"a": true, "ASIAEXAMPLEKEYID": false} {
+		creds := &realMockCreds{creds: map[string]string{svAccessKeyName: accessKey, svSecretKeyName: "s"}}
+		auth = NewRestAuth(sigV4AuthConfig(), svBucketHost, creds, newQuietLogger())
+		got := auth.CredentialStates(t.Context())
+		if last := got[len(got)-1]; last.Name != svTokenName || !last.Missing || last.Optional != optional {
+			t.Errorf("access key %q: state = %+v, want the session token missing, optional: %v", accessKey, last, optional)
+		}
 	}
 
 	auth = NewRestAuth(sigV4AuthConfig(), svBucketHost, &realMockCreds{}, newQuietLogger())

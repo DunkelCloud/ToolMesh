@@ -38,6 +38,7 @@ const (
 	diagToken    = "testapi_token"
 	diagTokenVar = "CREDENTIAL_TESTAPI_TOKEN" //nolint:gosec // the name of a variable, not a credential
 	diagWarnMsg  = "credential not set"
+	diagGoesOut  = "calls of this backend go out without it"
 	diagError    = "ERROR"
 
 	// diagAuthDADL is testDADLContent with bearer auth on testapi_token.
@@ -55,6 +56,26 @@ backend:
       path: /ping
 `
 )
+
+// diagSessionDADL is a DADL whose session login reads testapi_token.
+const diagSessionDADL = `spec: "https://dadl.ai/spec/dadl-spec-v0.2.md"
+backend:
+  name: testapi
+  type: rest
+  base_url: "https://example.com"
+  auth:
+    type: session
+    login:
+      method: POST
+      path: /login
+      body:
+        token: "credential:testapi_token"
+    inject: []
+  tools:
+    get_ping:
+      method: GET
+      path: /ping
+`
 
 // logLine is one record of a JSON log.
 type logLine map[string]any
@@ -125,6 +146,11 @@ backends:
     command: toolmesh-notloaded-test-no-such-command
   - transport: rest
     dadl: api.dadl
+  - name: capital
+    transport: Rest
+    dadl: api.dadl
+  - name: bare
+    dadl: api.dadl
 `,
 	})
 	bc := &buildBackendsConfig{
@@ -142,7 +168,7 @@ backends:
 	}
 	t.Cleanup(res.mcpAdapter.Close)
 
-	want := []string{diagNetbox, diagShell, "(entry 5, no name)"}
+	want := []string{diagNetbox, diagShell, "(entry 5, no name)", "capital", "bare"}
 	if !slices.Equal(res.notLoaded, want) {
 		t.Errorf("notLoaded = %v, want %v", res.notLoaded, want)
 	}
@@ -209,17 +235,23 @@ func TestLogBackendsReload(t *testing.T) {
 
 // A REST backend whose credential is not set is loaded, with one WARN that
 // names the credential and the variable to set: the one env: remaps it to,
-// if any. A credential that is set gives no warning.
+// if any. A credential that is set gives no warning. The line says what the
+// calls do without it: they go out unauthenticated, or, with a session
+// login, fail.
 func TestLoadRESTBackends_WarnsMissingCredential(t *testing.T) {
 	cases := []struct {
 		name    string
+		dadl    string
 		entry   string
 		setVar  string
 		wantVar string
+		wantMsg string
 	}{
-		{name: "not set", wantVar: diagTokenVar},
-		{name: "set", setVar: diagTokenVar},
-		{name: "remapped and not set", entry: "    env:\n      CREDENTIAL_TESTAPI_TOKEN: TESTAPI_STAGING_TOKEN\n", wantVar: "TESTAPI_STAGING_TOKEN"},
+		{name: "not set", dadl: diagAuthDADL, wantVar: diagTokenVar, wantMsg: diagGoesOut},
+		{name: "set", dadl: diagAuthDADL, setVar: diagTokenVar},
+		{name: "remapped and not set", dadl: diagAuthDADL, entry: "    env:\n      CREDENTIAL_TESTAPI_TOKEN: TESTAPI_STAGING_TOKEN\n", wantVar: "TESTAPI_STAGING_TOKEN", wantMsg: diagGoesOut},
+		{name: "remapped to nothing", dadl: diagAuthDADL, setVar: diagTokenVar, entry: "    env:\n      CREDENTIAL_TESTAPI_TOKEN: \"\"\n", wantVar: "(none: the env: line CREDENTIAL_TESTAPI_TOKEN of the entry has no value)", wantMsg: diagGoesOut},
+		{name: "session login", dadl: diagSessionDADL, wantVar: diagTokenVar, wantMsg: "the login of this backend fails without it"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -230,7 +262,7 @@ func TestLoadRESTBackends_WarnsMissingCredential(t *testing.T) {
 			}
 			dir := t.TempDir()
 			writeReloadFiles(t, dir, map[string]string{
-				reloadDADL: diagAuthDADL,
+				reloadDADL: c.dadl,
 				reloadConfig: `
 backends:
   - name: testapi
@@ -257,6 +289,9 @@ backends:
 			w := warns[0]
 			if w["level"] != "WARN" || w["name"] != "testapi" || w["credential"] != diagToken || w["variable"] != c.wantVar {
 				t.Errorf("warning = %v, want WARN for testapi, %s, %s", w, diagToken, c.wantVar)
+			}
+			if msg, _ := w["msg"].(string); !strings.Contains(msg, c.wantMsg) {
+				t.Errorf("msg = %q, want it to say %q", msg, c.wantMsg)
 			}
 		})
 	}

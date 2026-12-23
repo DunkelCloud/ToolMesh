@@ -266,6 +266,7 @@ func TestDoctor_NoCredentialValues(t *testing.T) {
 		{"login0", docVariable, "ssh.key_credential in backends.yaml: NOT SET"},
 		{"child0", docVariable, "credential_env in backends.yaml: NOT SET"},
 		{"strange", docLoaded, yesNo(false)},
+		{"strange", docProblem, "backend refused: transport is missing or unknown"},
 		{docLocal, docVariable, "CREDENTIAL_LOCAL_TOKEN: set"},
 		{docLocal, docProgram, yesNo(false)},
 		{docShell, docVariable, "CREDENTIAL_SHELL_SSH_KEY: set"},

@@ -426,16 +426,15 @@ func (a *RestAuth) PerUser() bool { return a.perUser }
 // credential names the store has no value for, read the way a call reads
 // them. Without them a call goes out without authentication (see
 // credentialNotSet), which an API that needs them answers with 401 or 403,
-// so the loader reports them once instead of only per call.
+// or, with a session login, fails at the login. A backend that authenticates
+// as the calling user refuses such a call. The loader reports them once
+// instead of only per call.
 //
-// It returns nothing for a backend that authenticates as the calling user:
-// such a call is refused with an error that names the credential. Names a
-// session login may go without (auth.login.optional) are not missing, and a
-// store that fails for another reason does not make a name missing.
+// Names that every user stores for themselves are not among them: those are
+// not the operator's to set. Names the backend authenticates without
+// (worksWithout) are not missing, and a store that fails for another reason
+// does not make a name missing.
 func (a *RestAuth) MissingCredentials(ctx context.Context) []string {
-	if a.perUser {
-		return nil
-	}
 	var missing []string
 	for _, c := range a.CredentialStates(ctx) {
 		if c.Missing && !c.Optional {
@@ -485,10 +484,33 @@ func (a *RestAuth) CredentialStates(ctx context.Context) []CredentialState {
 		if a.accounts == nil || !a.accounts.PerUser(ref.name) {
 			state = StateOfCredential(ctx, a.creds, ref.where, ref.name)
 		}
-		state.Optional = a.config.CanOmitCredential(ref.name)
+		state.Optional = a.worksWithout(ctx, ref.name)
 		states = append(states, state)
 	}
 	return states
+}
+
+// sigV4TemporaryKeyPrefix starts the access key IDs AWS STS issues. Such a
+// key pair is valid only together with its session token.
+const sigV4TemporaryKeyPrefix = "ASIA"
+
+// worksWithout reports whether the backend authenticates in full when the
+// credential name has no value: a session login that may leave it out
+// (CanOmitCredential), or the session token of sigv4 unless the access key
+// is a temporary one of AWS.
+func (a *RestAuth) worksWithout(ctx context.Context, name string) bool {
+	c := a.config
+	if c.CanOmitCredential(name) {
+		return true
+	}
+	if !strings.EqualFold(c.Type, authTypeSigV4) ||
+		!strings.EqualFold(name, c.SessionTokenCredential) ||
+		strings.EqualFold(name, c.AccessKeyCredential) ||
+		strings.EqualFold(name, c.SecretKeyCredential) {
+		return false
+	}
+	accessKey, err := a.creds.Get(ctx, c.AccessKeyCredential, credentials.TenantInfo{})
+	return err != nil || !strings.HasPrefix(strings.TrimSpace(accessKey), sigV4TemporaryKeyPrefix)
 }
 
 // ForgetAccount drops what RestAuth keeps for one account of userID: its
@@ -912,6 +934,10 @@ func (a *RestAuth) injectAPIKey(ctx context.Context, req *http.Request, tenant c
 
 func (a *RestAuth) injectOAuth2(ctx context.Context, req *http.Request, st *authState, tenant credentials.TenantInfo) error {
 	token, err := a.getOAuth2Token(ctx, st, tenant)
+	var unset *unsetCredentialError
+	if errors.As(err, &unset) {
+		return a.credentialNotSet(ctx, "oauth2 credentials not found, skipping auth header", unset.name)
+	}
 	if err != nil {
 		return err
 	}
@@ -971,9 +997,6 @@ func (a *RestAuth) getOAuth2Token(ctx context.Context, st *authState, tenant cre
 			a.logSupersededRead(ctx, tenant, err)
 		}
 		return "", err
-	}
-	if data == nil {
-		return "", nil // required credential missing: caller skips the auth header
 	}
 	// A declared token_url must be one of the backend's hosts. A token_uri
 	// taken from a jwt_bearer service-account credential is operator data
@@ -1062,10 +1085,19 @@ func (a *RestAuth) getOAuth2Token(ctx context.Context, st *authState, tenant cre
 	return st.cachedToken, nil
 }
 
+// unsetCredentialError says that a token request cannot be built because
+// the store has no value for the credential name. injectOAuth2 turns it into
+// what credentialNotSet decides, as the other inject* methods do.
+type unsetCredentialError struct{ name string }
+
+// Error implements error.
+func (e *unsetCredentialError) Error() string {
+	return fmt.Sprintf("credential %q is not set", e.name)
+}
+
 // buildOAuth2TokenRequest assembles the token-endpoint form values and the
-// endpoint URL for the configured oauth2 flow. It returns (nil, "", nil)
-// when a required credential is not in the store — callers treat that as
-// "skip auth", consistent with the other inject* methods.
+// endpoint URL for the configured oauth2 flow. It returns an
+// unsetCredentialError when a required credential is not in the store.
 func (a *RestAuth) buildOAuth2TokenRequest(ctx context.Context, tenant credentials.TenantInfo) (url.Values, string, error) {
 	tokenURL := a.config.TokenURL
 
@@ -1075,7 +1107,7 @@ func (a *RestAuth) buildOAuth2TokenRequest(ctx context.Context, tenant credentia
 		raw, err := a.creds.Get(ctx, a.config.ServiceAccountCredential, tenant)
 		if err != nil {
 			if errors.Is(err, credentials.ErrCredentialNotFound) {
-				return nil, "", nil
+				return nil, "", &unsetCredentialError{name: a.config.ServiceAccountCredential}
 			}
 			return nil, "", fmt.Errorf("get oauth2 service account: %w", err)
 		}
@@ -1103,7 +1135,7 @@ func (a *RestAuth) buildOAuth2TokenRequest(ctx context.Context, tenant credentia
 	clientID, err := a.creds.Get(ctx, a.config.ClientIDCredential, tenant)
 	if err != nil {
 		if errors.Is(err, credentials.ErrCredentialNotFound) {
-			return nil, "", nil
+			return nil, "", &unsetCredentialError{name: a.config.ClientIDCredential}
 		}
 		return nil, "", fmt.Errorf("get oauth2 client_id: %w", err)
 	}
@@ -1121,7 +1153,7 @@ func (a *RestAuth) buildOAuth2TokenRequest(ctx context.Context, tenant credentia
 					a.logger.InfoContext(ctx, "authorization_code refresh token not in store — run the setup flow to complete consent",
 						"credential", a.config.RefreshTokenCredential)
 				}
-				return nil, "", nil
+				return nil, "", &unsetCredentialError{name: a.config.RefreshTokenCredential}
 			}
 			return nil, "", fmt.Errorf("get oauth2 refresh_token: %w", err)
 		}
@@ -1134,7 +1166,7 @@ func (a *RestAuth) buildOAuth2TokenRequest(ctx context.Context, tenant credentia
 			clientSecret, err := a.creds.Get(ctx, a.config.ClientSecretCredential, tenant)
 			if err != nil {
 				if errors.Is(err, credentials.ErrCredentialNotFound) {
-					return nil, "", nil
+					return nil, "", &unsetCredentialError{name: a.config.ClientSecretCredential}
 				}
 				return nil, "", fmt.Errorf("get oauth2 client_secret: %w", err)
 			}
@@ -1144,7 +1176,7 @@ func (a *RestAuth) buildOAuth2TokenRequest(ctx context.Context, tenant credentia
 		clientSecret, err := a.creds.Get(ctx, a.config.ClientSecretCredential, tenant)
 		if err != nil {
 			if errors.Is(err, credentials.ErrCredentialNotFound) {
-				return nil, "", nil
+				return nil, "", &unsetCredentialError{name: a.config.ClientSecretCredential}
 			}
 			return nil, "", fmt.Errorf("get oauth2 client_secret: %w", err)
 		}

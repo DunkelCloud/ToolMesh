@@ -103,9 +103,9 @@ func inspectBackends(ctx context.Context, cfg *config.Config, store credentials.
 			Problems:  problems.of(entry.Name),
 		}
 		if !backend.KnownTransport(entry.Transport) {
-			// The server registers such an entry and never connects it.
-			state.Transport, state.Loaded = "unknown transport", false
-			state.Problems = append(state.Problems, "the transport is not one of rest, http, stdio and ssh")
+			// The loader refuses such an entry and says so. What stands
+			// there may be anything, so the report does not repeat it.
+			state.Transport = "unknown transport"
 		}
 		if entry.DADL != "" {
 			state.DADL = filepath.Base(entry.DADL)

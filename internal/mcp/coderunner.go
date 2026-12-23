@@ -83,8 +83,9 @@ const (
 	// failed with what. Successful entries do not carry it: the script
 	// chose those arguments and got what it asked for.
 	resultKeyParams = "params"
-	// resultKeyNotice carries a gateway-level note about the call (currently
-	// a backend's first-use hint). It sits beside the result rather than
+	// resultKeyNotice carries gateway-level notes about the call: a
+	// backend's first-use hint, and where to get help with the setup of a
+	// backend that has not worked yet. It sits beside the result rather than
 	// inside it — the script consumes the result as data, so a note folded
 	// into it would corrupt the value the script sees.
 	resultKeyNotice = "notice"

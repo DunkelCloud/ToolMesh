@@ -44,6 +44,10 @@ services:
       - TOOLMESH_METRICS_ENABLED=${TOOLMESH_METRICS_ENABLED:-true}
       - TOOLMESH_METRICS_LABEL_TOOL=${TOOLMESH_METRICS_LABEL_TOOL:-true}
       - TOOLMESH_DEBUG_TOOLS=${TOOLMESH_DEBUG_TOOLS:-false}
+      # Which instructions this installation was set up with, such as
+      # "readme": reported with the telemetry, not sent when empty. At most
+      # 32 characters a-z, 0-9 and hyphen (see .env.example, "Telemetry").
+      - TOOLMESH_INSTALL_SOURCE=${TOOLMESH_INSTALL_SOURCE:-}
     depends_on:
       keydb:
         condition: service_healthy

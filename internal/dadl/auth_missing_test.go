@@ -203,3 +203,51 @@ func TestRestAuth_MissingCredentials_Scoped(t *testing.T) {
 		t.Errorf("MissingCredentials = %v, want none for a name outside the scope", got)
 	}
 }
+
+// TestRestAuth_CredentialStates pins what a report about the installation
+// says of each credential: set, missing, optional, or unknown because the
+// store fails.
+func TestRestAuth_CredentialStates(t *testing.T) {
+	const mcLoginBody = "auth.login.body"
+	session := AuthConfig{Type: authTypeSession, Login: &SessionLogin{
+		Method:   http.MethodPost,
+		Path:     formsLogin,
+		Body:     map[string]any{puBodyField: credentialPrefix + mcUser, loScopeField: credentialPrefix + mcScope},
+		Optional: []string{loScopeField},
+	}}
+	auth := NewRestAuth(session, "", &realMockCreds{creds: map[string]string{mcUser: "u"}}, newQuietLogger())
+	got := auth.CredentialStates(t.Context())
+	slices.SortFunc(got, func(a, b CredentialState) int { return strings.Compare(a.Name, b.Name) })
+	want := []CredentialState{
+		{Name: mcScope, Field: mcLoginBody, Optional: true, Missing: true},
+		{Name: mcUser, Field: mcLoginBody, Set: true},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("states = %+v, want %+v", got, want)
+	}
+
+	broken := &errMockCredsSelective{errFor: mcToken, err: errors.New("vault unreachable")}
+	auth = NewRestAuth(AuthConfig{Type: authTypeBearer, Credential: mcToken}, "", broken, newQuietLogger())
+	if got := auth.CredentialStates(t.Context()); !slices.Equal(got, []CredentialState{{Name: mcToken, Field: "auth.credential"}}) {
+		t.Errorf("states with a store that fails = %+v, want neither set nor missing", got)
+	}
+
+	// Long-term keys of AWS have no session token, temporary ones are valid
+	// with it only.
+	for accessKey, optional := range map[string]bool{"a": true, "ASIAEXAMPLEKEYID": false} {
+		creds := &realMockCreds{creds: map[string]string{svAccessKeyName: accessKey, svSecretKeyName: "s"}}
+		auth = NewRestAuth(sigV4AuthConfig(), svBucketHost, creds, newQuietLogger())
+		got := auth.CredentialStates(t.Context())
+		if last := got[len(got)-1]; last.Name != svTokenName || !last.Missing || last.Optional != optional {
+			t.Errorf("access key %q: state = %+v, want the session token missing, optional: %v", accessKey, last, optional)
+		}
+	}
+
+	auth = NewRestAuth(sigV4AuthConfig(), svBucketHost, &realMockCreds{}, newQuietLogger())
+	auth.SetPerUser("bucket", sigV4UserAccounts{})
+	for _, state := range auth.CredentialStates(t.Context()) {
+		if perUser := (sigV4UserAccounts{}).PerUser(state.Name); state.PerUser != perUser || state.Missing == perUser || state.Set {
+			t.Errorf("state = %+v, want per user: %v, and nothing set", state, perUser)
+		}
+	}
+}

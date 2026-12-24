@@ -13,6 +13,12 @@ for the full narrative and details.
 
 ### Security
 
+- Output policies now cover everything a script gets from a call. The error
+  that `execute_code` throws repeated the API's message (`api_message`,
+  `provider_code`) as it was before a policy masked it, and the listing of a
+  composite's call held its console output. Both fields now say what the
+  policies left in the error text. With a policy loaded, the console output of
+  a composite and the list of its API calls are no longer handed out.
 - Policies and the audit log see the value a `tm-blob://` handle with
   `#base64` or `#dataurl` stands for, not the handle: ToolMesh puts it into
   the arguments before the argument check and the pre-execution gate. For a

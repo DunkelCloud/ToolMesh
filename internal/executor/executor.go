@@ -556,8 +556,9 @@ func (e *Executor) execute(ctx context.Context, req ExecuteToolRequest, builtin 
 	}
 
 	// Step 5: Post-execution gate — filter/mask response
-	if e.gate != nil {
+	if e.gate != nil && e.gate.HasPolicies() {
 		e.logger.DebugContext(ctx, "gate post-execution start", "tool", req.ToolName)
+		metadataAsChecked := backend.MetadataAsChecked(result)
 		gctx := gate.GateContext{
 			User:       *uc,
 			Tool:       req.ToolName,
@@ -581,6 +582,7 @@ func (e *Executor) execute(ctx context.Context, req ExecuteToolRequest, builtin 
 			return backend.RefusalResult(toolerr.CodeGateRejected, traceID,
 				fmt.Sprintf("Gate rejected (post-execution): %s", err)), nil
 		}
+		metadataAsChecked()
 		if len(post.Modifications) > 0 {
 			entry.Modifications = append(entry.Modifications, e.recordedModifications(post.Modifications, builtin)...)
 		}

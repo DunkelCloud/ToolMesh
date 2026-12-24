@@ -77,6 +77,37 @@ func ToolErrorOf(result *ToolResult) *toolerr.Error {
 	return e
 }
 
+// MetadataAsChecked returns what to call after the output policies have run
+// on result: it brings the metadata in line with the content they checked.
+// The policies change the content only, but a script reads the metadata too.
+//
+// The message and the code of the API are parts of the error text. They
+// become what the policies left between the text before and after them, or go
+// when that text changed. The console output of a composite and the list of
+// its API calls are no part of the content, so they go.
+func MetadataAsChecked(result *ToolResult) func() {
+	before := errorResultText(result)
+	return func() {
+		delete(result.Metadata, metadataKeyConsole)
+		delete(result.Metadata, metadataKeyEvents)
+		after := errorResultText(result)
+		for _, key := range []string{metadataKeyErrorMessage, metadataKeyProviderCode} {
+			value, _ := result.Metadata[key].(string)
+			if value == "" {
+				continue
+			}
+			start, end, found := strings.Cut(before, value)
+			rest, sameStart := strings.CutPrefix(after, start)
+			checked, sameEnd := strings.CutSuffix(rest, end)
+			if !found || !sameStart || !sameEnd {
+				delete(result.Metadata, key)
+				continue
+			}
+			result.Metadata[key] = checked
+		}
+	}
+}
+
 // failureCode returns the semantic code an error carries: that of a
 // dadl.APIError or of a structured error in its chain, or timeout for a
 // deadline that passed. It is "" for an error that says no more than that

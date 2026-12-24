@@ -3170,10 +3170,10 @@ func (a *RESTAdapter) executeComposite(ctx context.Context, name string, comp *d
 			Content: []any{textContent(fmt.Sprintf("Error: %s", err))},
 			IsError: true,
 			Metadata: map[string]any{
-				"backend":       a.spec.Backend.Name,
-				"transport":     "composite",
-				"consoleOutput": result.ConsoleOutput,
-				"auditEvents":   result.AuditEvents,
+				"backend":          a.spec.Backend.Name,
+				"transport":        "composite",
+				metadataKeyConsole: result.ConsoleOutput,
+				metadataKeyEvents:  result.AuditEvents,
 			},
 		}, err)
 		if failed.FailureClass == "" && lastMessage != "" && strings.Contains(err.Error(), lastMessage) {
@@ -3191,10 +3191,10 @@ func (a *RESTAdapter) executeComposite(ctx context.Context, name string, comp *d
 	return &ToolResult{
 		Content: []any{textContent(string(resultJSON))},
 		Metadata: map[string]any{
-			"backend":       a.spec.Backend.Name,
-			"transport":     "composite",
-			"consoleOutput": result.ConsoleOutput,
-			"auditEvents":   result.AuditEvents,
+			"backend":          a.spec.Backend.Name,
+			"transport":        "composite",
+			metadataKeyConsole: result.ConsoleOutput,
+			metadataKeyEvents:  result.AuditEvents,
 		},
 	}, nil
 }

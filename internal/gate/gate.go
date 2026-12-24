@@ -142,6 +142,9 @@ func (g *Gate) Name() string {
 	return "goja"
 }
 
+// HasPolicies reports whether a policy is loaded.
+func (g *Gate) HasPolicies() bool { return len(g.policies) > 0 }
+
 // Evaluate runs all policies against the given context.
 // Policies can modify the response or throw an error to reject the request.
 // Returned EvalResult.Modifications captures every before/after mutation

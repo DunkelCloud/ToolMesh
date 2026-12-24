@@ -141,3 +141,41 @@ func TestNotRetryable(t *testing.T) {
 		t.Error("an error without the flag must be passed through")
 	}
 }
+
+// TestMetadataAsChecked pins which part of the API's words the metadata of a
+// failed call keeps after a policy changed the error text.
+func TestMetadataAsChecked(t *testing.T) {
+	const message, code = "jane is taken", "taken"
+	result := func(text string) *ToolResult {
+		return &ToolResult{IsError: true, Content: []any{textContent(text)}, Metadata: map[string]any{
+			metadataKeyErrorMessage: message, metadataKeyProviderCode: code, metadataKeyStatusCode: 409,
+			metadataKeyConsole: []string{"jane"}, metadataKeyEvents: []string{"jane"},
+		}}
+	}
+	const text = "Error: [conflict] HTTP 409: jane is taken (provider_code=taken)"
+	for _, tc := range []struct {
+		name, before, after string
+		message, code       any
+	}{
+		{"unchanged", text, text, message, code},
+		{"masked", text, "Error: [conflict] HTTP 409: [NAME] is taken (provider_code=taken)", "[NAME] is taken", nil},
+		{"taken out", text, "Error: [conflict] HTTP 409:  (provider_code=taken)", "", nil},
+		{"rewritten", text, "no", nil, nil},
+		{"shorter than what stood around it", text, "Error: [conflict] HTTP 409: ", nil, nil},
+		{"never in the text", "Error: no", "Error: no", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := result(tc.before)
+			asChecked := MetadataAsChecked(r)
+			r.Content = []any{textContent(tc.after)}
+			asChecked()
+			if r.Metadata[metadataKeyErrorMessage] != tc.message || r.Metadata[metadataKeyProviderCode] != tc.code || r.Metadata[metadataKeyStatusCode] != 409 {
+				t.Errorf("metadata = %v, want message %v and code %v", r.Metadata, tc.message, tc.code)
+			}
+			if len(r.Metadata) > 3 {
+				t.Errorf("metadata = %v, want no console output and no events", r.Metadata)
+			}
+		})
+	}
+	MetadataAsChecked(&ToolResult{})()
+}

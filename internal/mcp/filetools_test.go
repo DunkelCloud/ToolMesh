@@ -254,11 +254,14 @@ func TestFileTools_CountedOnce(t *testing.T) {
 	}
 }
 
-// writeGate returns a gate pipeline with one policy of the given source.
+// writeGate returns a gate pipeline with one policy of the given source, or
+// with none for "".
 func writeGate(t *testing.T, policy string) *gate.Pipeline {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "policy.js"), []byte(policy), 0o600); err != nil {
+	if policy == "" {
+		dir = filepath.Join(dir, "missing")
+	} else if err := os.WriteFile(filepath.Join(dir, "policy.js"), []byte(policy), 0o600); err != nil { //nolint:gosec // G703: a file in the test's temporary directory
 		t.Fatal(err)
 	}
 	g, err := gate.New(dir, newQuietMCPLogger())

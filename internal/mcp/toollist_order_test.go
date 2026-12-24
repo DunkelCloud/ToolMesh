@@ -73,7 +73,7 @@ func (b *describedBackend) PromotedTools() []backend.Promotion {
 // it keeps a cache of its prompt: both are lost when backends merely come
 // out of a map in another order.
 func TestToolsList_SameBytesOnEveryRequest(t *testing.T) {
-	names := []string{"weather", "orders", "notes", "tasks", "billing", "wiki", "alerts", "zones", "mail", "index", "crm", "tickets"}
+	names := []string{"weather", "orders", "notes", "tasks", "billing", "wiki", "alerts", "zones", "mail", "index", testBackendCRM, "tickets"}
 	backends := make(map[string]backend.ToolBackend, len(names))
 	for _, name := range names {
 		backends[name] = &describedBackend{name: name}

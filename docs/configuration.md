@@ -1183,7 +1183,7 @@ A policy sees one object, `ctx`:
 | `ctx.toolAccess` | The tool's DADL `access` classification; `""` without one; `write` for `upload_file` and `create_upload_url` |
 | `ctx.params` | The parameters. Changes made in the pre-execution phase reach the backend, and the audit entry [says so](#audit) |
 | `ctx.user` | The caller: `userId`, `companyId`, `roles`, `plan`, `authenticated`, `callerId`, `callerName`, `callerClass` |
-| `ctx.response` | The result, in the post-execution phase; changes to `content` reach the caller and are recorded. `null` in the pre-execution phase |
+| `ctx.response` | The result, in the post-execution phase; changes to `content` reach the caller and are recorded. A failed call has its error text there, and a script gets `api_message` and `provider_code` of the error as the policies left them in it. Changes to the other fields have no effect. `null` in the pre-execution phase |
 | `ctx.kits` | The kits the caller holds, whole or in part, by name; an empty array without any |
 | `ctx.kitCovered` | `true` when one of them covers the tool |
 | `ctx.preflight` | `true` when ToolMesh asks whether a call would pass without making it: for the verdicts of `tell_me_my_rights`, where `ctx.params` is empty, and to name the kits that would lift a refusal. Nothing runs or is recorded, and changes to `ctx.params` are discarded. A policy that requires a parameter should not refuse a preflight for its absence |
@@ -2125,7 +2125,9 @@ A `ToolError` is an `Error` (`e instanceof ToolError` holds, and so does
 | `result` | The content of the error result, when the backend answered the failure with a JSON object or array: for a command over SSH that ended with an exit code, `e.result.exit_code` and `e.result.stdout`; for an MCP server, the JSON it sent with `isError`. Absent otherwise, and for the error status of a REST API, whose message is `api_message`. Not enumerable, so `JSON.stringify(e)` and a returned error leave it out |
 
 A URL in `message`, `api_message` or `provider_code` has lost its query,
-where a credential can sit.
+where a credential can sit. With [output policies](#gate-policies),
+`api_message` and `provider_code` say what the policies left of them in the
+error text, and are missing when a policy rewrote the text around them.
 
 | `code` | Failure |
 |--------|---------|

@@ -70,6 +70,9 @@ const (
 	metadataKeyErrorCode    = "error_code"
 	metadataKeyErrorMessage = "error_message"
 	metadataKeyProviderCode = "provider_code"
+	// What a composite wrote with console.log, and the API calls it made.
+	metadataKeyConsole = "consoleOutput"
+	metadataKeyEvents  = "auditEvents"
 	// metadataKeyRetryable is set, to true, on the result of a call that
 	// failed for a reason the API's description marks as temporary and that
 	// can be made again without doing anything twice.

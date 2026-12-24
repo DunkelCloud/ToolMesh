@@ -31,6 +31,17 @@ func NewPipeline(evaluators []Evaluator) *Pipeline {
 	return &Pipeline{evaluators: evaluators}
 }
 
+// HasPolicies reports whether any policy checks the calls. An evaluator that
+// does not tell counts as one.
+func (p *Pipeline) HasPolicies() bool {
+	for _, ev := range p.evaluators {
+		if c, ok := ev.(interface{ HasPolicies() bool }); !ok || c.HasPolicies() {
+			return true
+		}
+	}
+	return false
+}
+
 // Outcome is what a run of the pipeline reports when it allows the call.
 type Outcome struct {
 	// Modifications lists every (policy, target) pair whose JSON

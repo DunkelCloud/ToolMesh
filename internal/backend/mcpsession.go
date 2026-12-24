@@ -51,6 +51,9 @@ const (
 	mcpMethodListen = "subscriptions/listen"
 )
 
+// mcpMethodPing is the method that asks whether the other side answers.
+const mcpMethodPing = "ping"
+
 // sessionScope is the context of one connection to a backend.
 type sessionScope struct {
 	ctx    context.Context
@@ -173,7 +176,16 @@ type sessionTransport struct {
 	// asks for the stream and ends the session when a POST was refused.
 	status atomic.Int32
 	posted atomic.Bool
+	// answering counts the requests that are under way with an answer of
+	// ToolMesh to a request of the server.
+	answering atomic.Int32
 }
+
+// maxAnswersUnderWay is how many answers to requests of the server may be
+// under way at a time. ToolMesh answers a ping and refuses anything else, so
+// a server has no need for more, and one that takes none could otherwise
+// make ToolMesh hold any number of connections.
+const maxAnswersUnderWay = 16
 
 // note keeps the status req was answered with, 0 for no answer.
 func (t *sessionTransport) note(req *http.Request, status int) {
@@ -190,17 +202,27 @@ func (t *sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	var (
 		ctx    context.Context
 		cancel context.CancelFunc
+		first  = firstRequest(req)
 	)
-	if t.timeout > 0 && !isNotificationStream(firstRequest(req)) {
+	_, _, answer := messageOf(first)
+	if answer && t.answering.Add(1) > maxAnswersUnderWay {
+		t.answering.Add(-1)
+		_ = req.Body.Close()
+		return accepted(req), nil
+	}
+	if t.timeout > 0 && (isResume(first) || !isNotificationStream(first)) {
 		ctx, cancel = context.WithTimeout(req.Context(), t.timeout)
 	} else {
 		ctx, cancel = context.WithCancel(req.Context())
 	}
 	stop := context.AfterFunc(t.scope, cancel)
-	release := func() {
+	release := sync.OnceFunc(func() {
 		stop()
 		cancel()
-	}
+		if answer {
+			t.answering.Add(-1)
+		}
+	})
 
 	trace := traceOf(ctx)
 	if trace != nil {
@@ -209,7 +231,7 @@ func (t *sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	// The SDK ends the session when it has asked for the rest of an answer
 	// in vain too often. The call fails before that.
 	last := false
-	if first := firstRequest(req); isResume(first) {
+	if isResume(first) {
 		if first == req {
 			trace.countResume(req.Header.Get(lastEventHeader))
 		}
@@ -227,7 +249,7 @@ func (t *sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 			return noRest(req, trace), nil
 		}
 		release()
-		if t.eventsOnly && trace != nil {
+		if t.eventsOnly && (trace != nil || answer) {
 			// The other transport marks these errors itself.
 			err = fmt.Errorf("%w: %w", errCallCutOff, err)
 		}
@@ -247,6 +269,15 @@ func (t *sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	// part of it, and of what the timeout bounds.
 	resp.Body = &releasingBody{ReadCloser: resp.Body, release: release}
 	return resp, nil
+}
+
+// accepted is the answer to a message nobody waits for the answer to.
+func accepted(req *http.Request) *http.Response {
+	return &http.Response{
+		Status: "202 Accepted", StatusCode: http.StatusAccepted,
+		Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
+		Header: http.Header{}, Body: http.NoBody, Request: req,
+	}
 }
 
 // isNotificationStream reports whether a request opens a stream a server

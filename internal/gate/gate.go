@@ -33,6 +33,9 @@ import (
 
 	"github.com/DunkelCloud/ToolMesh/internal/audit"
 	"github.com/DunkelCloud/ToolMesh/internal/composite"
+	"github.com/DunkelCloud/ToolMesh/internal/jsonsize"
+	"github.com/DunkelCloud/ToolMesh/internal/userctx"
+	"github.com/DunkelCloud/ToolMesh/internal/userlimit"
 	"github.com/dop251/goja"
 	jsast "github.com/dop251/goja/ast"
 	"github.com/dop251/goja/file"
@@ -57,6 +60,7 @@ func init() {
 type Gate struct {
 	policies    []policy
 	rateLimiter *RateLimiter
+	room        *userlimit.Limit // memory of the policy runs, see roomFor
 	logger      *slog.Logger
 }
 
@@ -89,6 +93,7 @@ const (
 func New(policiesDir string, logger *slog.Logger) (*Gate, error) {
 	g := &Gate{
 		rateLimiter: NewRateLimiter(),
+		room:        userlimit.New(maxCtxBytes, 2*maxCtxBytes, 0),
 		logger:      logger,
 	}
 
@@ -319,21 +324,16 @@ func (g *Gate) evalPolicy(p policy, gctx GateContext) ([]audit.PolicyModificatio
 	// Defense-in-depth: lock down the runtime even though policies are from trusted files
 	composite.LockdownRuntime(vm)
 
-	// Set up timeout to prevent infinite loops in policies
-	ctx, cancel := context.WithTimeout(context.Background(), gatePolicyTimeout)
-	defer cancel()
-	go func() {
-		<-ctx.Done()
-		if ctx.Err() == context.DeadlineExceeded {
-			vm.Interrupt(fmt.Errorf("gate policy %s: execution timeout exceeded", p.name))
-		}
-	}()
-
 	// Marshal the context to a JS-friendly object
 	ctxJSON, err := json.Marshal(gctx)
 	if err != nil {
 		return nil, fmt.Errorf("marshal gate context: %w", err)
 	}
+	release, err := g.roomFor(ctxJSON, gctx.User)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 
 	var ctxObj map[string]any
 	if err := json.Unmarshal(ctxJSON, &ctxObj); err != nil {
@@ -373,6 +373,16 @@ func (g *Gate) evalPolicy(p policy, gctx GateContext) ([]audit.PolicyModificatio
 	if err := vm.Set("ctx", nativeValue(vm, ctxObj)); err != nil {
 		return nil, fmt.Errorf("set ctx: %w", err)
 	}
+
+	// Set up timeout to prevent infinite loops in policies
+	ctx, cancel := context.WithTimeout(context.Background(), gatePolicyTimeout)
+	defer cancel()
+	go func() {
+		<-ctx.Done()
+		if ctx.Err() == context.DeadlineExceeded {
+			vm.Interrupt(fmt.Errorf("gate policy %s: execution timeout exceeded", p.name))
+		}
+	}()
 
 	// A policy without a program is compiled here: one that does not
 	// compile refuses the call with its SyntaxError, as it always did, and
@@ -417,7 +427,9 @@ func (g *Gate) evalPolicy(p policy, gctx GateContext) ([]audit.PolicyModificatio
 		if bytes.Equal(beforeResponseContent, afterResponseContent) {
 			content, err = contentAfter(ctxObj)
 		} else {
-			err = json.Unmarshal(afterResponseContent, &content)
+			err = decodeChanged(afterResponseContent, &content)
+			// A block that was deleted leaves a hole, which is null in JSON.
+			content = slices.DeleteFunc(content, func(block any) bool { return block == nil })
 		}
 		if err != nil {
 			return nil, fmt.Errorf("read response.content after %s: %w", p.name, err)
@@ -441,10 +453,8 @@ func (g *Gate) evalPolicy(p policy, gctx GateContext) ([]audit.PolicyModificatio
 		if !ok {
 			return nil, errors.New("ctx.params is no object")
 		}
-		// From the JSON, so that a number is a float64, as in the arguments
-		// of every call, and not the int64 the runtime has for a whole one.
 		clear(newParams)
-		if err := json.Unmarshal(afterParams, &newParams); err != nil {
+		if err := decodeChanged(afterParams, &newParams); err != nil {
 			return nil, fmt.Errorf("read params after %s: %w", p.name, err)
 		}
 		for k := range gctx.Params {
@@ -481,6 +491,94 @@ func (g *Gate) evalPolicy(p policy, gctx GateContext) ([]audit.PolicyModificatio
 	}
 
 	return mods, nil
+}
+
+// A policy gets ctx as objects of its runtime, which take many times the
+// memory of their JSON. These are estimates of what they take, on the high
+// side: for a list or an object, and for each member.
+const (
+	ctxContainerBytes = 750
+	ctxMemberBytes    = 40
+)
+
+const (
+	// maxCtxBytes is what the ctx of one policy run may take by that
+	// estimate, and all runs of one user at a time. All runs together may
+	// take twice as much; a further one waits.
+	maxCtxBytes = 128 << 20
+	// freeCtxBytes is the estimate up to which a run does not count.
+	freeCtxBytes = 1 << 20
+)
+
+// roomFor waits for the memory that a policy run with ctxJSON takes, and
+// returns the function that gives it back. It refuses the call when that is
+// more than a run may take: skipping the policy is no choice.
+func (g *Gate) roomFor(ctxJSON []byte, user userctx.UserContext) (release func(), err error) {
+	containers, members := jsonsize.Count(ctxJSON)
+	size := int64(containers)*ctxContainerBytes + int64(members)*ctxMemberBytes
+	if size <= freeCtxBytes {
+		return func() {}, nil
+	}
+	if size > maxCtxBytes {
+		return nil, fmt.Errorf("the call has too many values for a policy to look at: %d lists and objects with %d members, about %d MB of memory, and at most %d MB are allowed", containers, members, size>>20, maxCtxBytes>>20)
+	}
+	ctx, cancel := context.WithTimeout(userctx.WithUserContext(context.Background(), &user), gatePolicyTimeout)
+	defer cancel()
+	release, err = g.room.Acquire(ctx, size)
+	if err != nil {
+		return nil, fmt.Errorf("other large calls left no room to look at this one: %w", err)
+	}
+	return release, nil
+}
+
+// decodeChanged decodes what a policy left, as JSON. A number becomes a
+// float64, as in the arguments of every call. One that cannot, such as a
+// BigInt beyond 2^53, is an error: the call would go out with another number.
+func decodeChanged(data []byte, into any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(into); err != nil {
+		return err
+	}
+	switch into := into.(type) {
+	case *map[string]any:
+		_, err := floatNumbers(*into)
+		return err
+	case *[]any:
+		_, err := floatNumbers(*into)
+		return err
+	default:
+		return fmt.Errorf("cannot decode into %T", into)
+	}
+}
+
+// floatNumbers replaces each json.Number in v by its float64, in place.
+func floatNumbers(v any) (any, error) {
+	var err error
+	switch v := v.(type) {
+	case map[string]any:
+		for key, elem := range v {
+			if v[key], err = floatNumbers(elem); err != nil {
+				return nil, err
+			}
+		}
+	case []any:
+		for i, elem := range v {
+			if v[i], err = floatNumbers(elem); err != nil {
+				return nil, err
+			}
+		}
+	case json.Number:
+		f, err := v.Float64()
+		if err != nil {
+			return nil, err
+		}
+		if again, err := json.Marshal(f); err != nil || string(again) != v.String() {
+			return nil, fmt.Errorf("the number %s is not exact; use a string", v)
+		}
+		return f, nil
+	}
+	return v, nil
 }
 
 // exportCtx returns the post-run ctx object as a map, or an empty map when

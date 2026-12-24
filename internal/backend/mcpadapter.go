@@ -38,6 +38,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/credentials"
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"gopkg.in/yaml.v3"
 )
@@ -1322,7 +1323,8 @@ func (a *MCPAdapter) Healthy(_ context.Context) error {
 // A call that the backend refused with an HTTP status, or answered with
 // something that is no MCP message, fails alone. The server may mean with it
 // that it takes no request over this session any more, so the watcher asks
-// the session soon, and replaces it when the server refuses that as well. A
+// the session soon, and replaces it when the server refuses that as well. It
+// does so too when the connection ended before the answer was there. A
 // server that says that it does not know the session is asked at once: if it
 // says so of a ping too, the call may be sent again.
 func (a *MCPAdapter) send(ctx context.Context, conn *backendConn, calls *sessionCalls, session *mcp.ClientSession, tool string, args map[string]any) (result *mcp.CallToolResult, taken bool, err error) {
@@ -1337,7 +1339,7 @@ func (a *MCPAdapter) send(ctx context.Context, conn *backendConn, calls *session
 	if trace.unknownSession.Load() && a.forgotten(ctx, session) {
 		return nil, false, err
 	}
-	if trace.badAnswer() {
+	if trace.badAnswer() || trace.sent.Load() && ctx.Err() == nil && !answeredByBackend(err) && !unanswered(err) {
 		a.wakeWatcher(conn)
 	}
 	if status := int(trace.refused.Load()); status != 0 && !answeredByBackend(err) {
@@ -1346,12 +1348,20 @@ func (a *MCPAdapter) send(ctx context.Context, conn *backendConn, calls *session
 	return nil, !trace.notTaken(err), err
 }
 
-// forgotten asks the server of a session whether it still knows the session,
-// and reports whether the session is over.
+// forgotten asks the server of a session, which answered a call with the 404
+// of a server that does not know the session, whether it still knows it. It
+// reports true when the server says the same of a ping, unless it says with
+// it that it has no pings, and when the session has ended since.
 func (a *MCPAdapter) forgotten(ctx context.Context, session *mcp.ClientSession) bool {
 	ctx, cancel := context.WithTimeout(ctx, cmp.Or(a.currentPace().ping, mcpPingTimeout))
 	defer cancel()
-	return sessionOver(session.Ping(ctx, nil))
+	var refused atomic.Int32
+	err := session.Ping(noteRefusal(ctx, &refused), nil)
+	if refused.Load() != http.StatusNotFound {
+		return errors.Is(err, mcp.ErrSessionMissing) || errors.Is(err, mcp.ErrConnectionClosed)
+	}
+	var failure *jsonrpc.Error
+	return !errors.As(err, &failure) || failure.Code != jsonrpc.CodeMethodNotFound
 }
 
 // reconnectBackend closes the session of a backend and establishes a new one.

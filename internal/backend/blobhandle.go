@@ -19,6 +19,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -53,6 +54,42 @@ const (
 )
 
 var inlineInFlight = userlimit.New(maxInlineTotalBytes, maxInlineInFlight, 0)
+
+// filesInFlight caps in the same way what the files of multipart requests
+// take, whose bodies are built in memory. It is a limit of its own: a call
+// may hold room for its handles while it waits for that of its files, and
+// never the other way round.
+var filesInFlight = userlimit.New(maxInlineTotalBytes, maxInlineInFlight, 0)
+
+type filesRoomKey struct{}
+
+// withFilesRoom returns the context for the requests of one call of a tool.
+// The room its multipart requests take is given back by release, after the
+// call has ended: until then the client may still send the body again.
+func withFilesRoom(ctx context.Context) (room context.Context, release func()) {
+	held := func() {}
+	return context.WithValue(ctx, filesRoomKey{}, &held), func() { held() }
+}
+
+// takeFilesRoom waits for room for the files of a request, n bytes. An
+// earlier request of the call gives its room back first.
+func takeFilesRoom(ctx context.Context, n int64) error {
+	held, ok := ctx.Value(filesRoomKey{}).(*func())
+	if !ok {
+		return errors.New("a multipart request outside a call of a tool")
+	}
+	(*held)()
+	*held = func() {}
+	if n <= freeInlineBytes {
+		return nil
+	}
+	release, err := filesInFlight.Acquire(ctx, n)
+	if err != nil {
+		return fmt.Errorf("the files of this call have %s, and other calls that send files left no room for them in time: %w", dadl.FormatByteSize(n), err)
+	}
+	*held = release
+	return nil
+}
 
 // maxShownBlobTotal is how much the values put in before the gate may take
 // together; the handles after that stay described ones.

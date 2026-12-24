@@ -414,35 +414,32 @@ func TestMCPAdapter_RefusalOverSSEFailsItsCallAlone(t *testing.T) {
 }
 
 // The notice that a caller gave up a call ends no session when the server
-// refuses it.
+// refuses it, nor when it names another session with its answer.
 func TestMCPAdapter_RefusedCancellationKeepsTheSession(t *testing.T) {
-	server := rfServer(rfSilent(), rfFirst)
-	var runs atomic.Int64
-	release := make(chan struct{})
-	defer close(release)
-	rfSlowTool(server, &runs, 10*time.Second, release)
-	host := newAnswerHost(t, newRFHost(t, false, server), "notifications/cancelled") //nolint:misspell // the name MCP gives the notice
-	host.set(always(http.StatusNotImplemented, testTextPlain, "no"))
-	tr := rfConnected(t, rfPace(), host.entry())
-	conn := tr.backends[rfLive]
-	session := tr.currentSession(conn)
-
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_, _ = tr.Execute(ctx, rfLiveSlow, map[string]any{})
-	}()
-	rfEventually(t, "the call runs", func() bool { return runs.Load() == 1 })
-	cancel()
-	<-done
-	rfEventually(t, "the server got the notice", func() bool { return host.asked.Load() == 1 })
-	time.Sleep(50 * time.Millisecond)
-	if _, err := tr.Execute(t.Context(), rfLiveFirst, map[string]any{}); err != nil {
-		t.Errorf("the next call: %v", err)
-	}
-	if tr.currentSession(conn) != session {
-		t.Error("the session was replaced")
+	for name, answer := range map[string]func(http.ResponseWriter, *http.Request, json.RawMessage){
+		"not implemented": always(http.StatusNotImplemented, testTextPlain, "no"),
+		"another session": func(w http.ResponseWriter, _ *http.Request, _ json.RawMessage) {
+			w.Header().Set(mcpSessionHeader, "another")
+			w.WriteHeader(http.StatusAccepted)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := rfServer(rfSilent(), rfFirst)
+			host := newAnswerHost(t, newRFHost(t, false, server), "notifications/cancelled") //nolint:misspell // the name MCP gives the notice
+			host.set(answer)
+			withOther(t, server, host.entry(), func(tr *rfTracked) {
+				ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+				defer cancel()
+				if _, err := tr.Execute(ctx, rfLiveSlow, map[string]any{}); err == nil {
+					t.Error("the call was not given up")
+				}
+				rfEventually(t, "the server got the notice", func() bool { return host.asked.Load() == 1 })
+				time.Sleep(50 * time.Millisecond)
+				if _, err := tr.Execute(t.Context(), rfLiveFirst, map[string]any{}); err != nil {
+					t.Errorf("the next call: %v", err)
+				}
+			})
+		})
 	}
 }
 
@@ -614,23 +611,23 @@ func callRequest(t *testing.T, ctx context.Context, method string) *http.Request
 
 func TestMessageOf(t *testing.T) {
 	for _, tc := range []struct {
-		body, want string
-		answer     bool
+		body, want, method string
+		answer             bool
 	}{
-		{`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{}}`, "7", false},
-		{`{"jsonrpc":"2.0","id":"a\"b","method":"ping"}`, `"a\"b"`, false},
-		{`{"jsonrpc":"2.0","method":"notifications/initialized","params":{"id":1}}`, "", false},
-		{`{"jsonrpc":"2.0","id":7,"result":{"method":"x"}}`, "", true},
-		{`{"jsonrpc":"2.0","id":7,"error":{"code":1,"message":"x"}}`, "", true},
-		{`[]`, "", false},
-		{``, "", false},
+		{`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{}}`, "7", testMethodToolsCall, false},
+		{`{"jsonrpc":"2.0","id":"a\"b","method":"ping"}`, `"a\"b"`, mcpMethodPing, false},
+		{`{"jsonrpc":"2.0","method":"notifications/initialized","params":{"id":1}}`, "", "notifications/initialized", false},
+		{`{"jsonrpc":"2.0","id":7,"result":{"method":"x"}}`, "", "", true},
+		{`{"jsonrpc":"2.0","id":7,"error":{"code":1,"message":"x"}}`, "", "", true},
+		{`[]`, "", "", false},
+		{``, "", "", false},
 	} {
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://backend.test", strings.NewReader(tc.body))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, answer := messageOf(req); string(got) != tc.want || answer != tc.answer {
-			t.Errorf("messageOf(%s) = %q, %v, want %q, %v", tc.body, got, answer, tc.want, tc.answer)
+		if got, method, answer := messageOf(req); string(got) != tc.want || method != tc.method || answer != tc.answer {
+			t.Errorf("messageOf(%s) = %q, %q, %v, want %q, %q, %v", tc.body, got, method, answer, tc.want, tc.method, tc.answer)
 		}
 	}
 }
@@ -642,6 +639,10 @@ func TestEventBody(t *testing.T) {
 		notice = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r\n"
 		result = "id: 4\ndata: {\"jsonrpc\":\"2.0\",\ndata: \"id\":7,\"result\":{}}\n\n"
 		other  = ": a comment\n\nevent: ping\ndata: no JSON\n\nretry: 100\ndata:\n\n"
+
+		ofCall     = "a call"
+		ofToolMesh = "a request of ToolMesh"
+		ofNobody   = "no request"
 	)
 	failed := func(failure *jsonrpc.Error) string {
 		return fmt.Sprintf("data: {\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":%d,\"message\":%q}}\n\n", failure.Code, failure.Message)
@@ -650,27 +651,38 @@ func TestEventBody(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		stream  io.Reader
-		ownCall bool
+		of      string
 		want    string
 		wantErr error
 	}{
-		{"events the SDK takes", strings.NewReader(notice + other + result), false, notice + other + result, nil},
-		{"no blank line at the end", strings.NewReader(notice + strings.TrimSpace(result)), false, notice + strings.TrimSpace(result), nil},
-		{"no JSON", strings.NewReader(notice + "data: oops\n\n" + result), false, notice + failed(errAnswerUnusable), nil},
-		{"two lines of data without any", strings.NewReader("data:\nid: 1\ndata:\n\n"), false, failed(errAnswerUnusable), nil},
-		{"many values", strings.NewReader(notice + "data: [" + strings.Repeat("[],", maxMCPAnswerValues/2) + "[]]\n\n"), true, notice + failed(errAnswerTooManyValues), nil},
-		{"no JSON at the end", strings.NewReader("data: oops"), false, failed(errAnswerUnusable), nil},
-		{"no JSON for a request of ToolMesh", strings.NewReader("data: oops\n\n"), true, "data: oops\n\n", nil},
-		{"too large", strings.NewReader(notice + "data: " + strings.Repeat("A", maxMCPAnswerBytes)), true, notice + failed(errAnswerTooLarge), nil},
-		{"cut off", io.MultiReader(strings.NewReader(notice+"data: {"), iotest.ErrReader(errCut)), false, notice, errCut},
+		{"events the SDK takes", strings.NewReader(notice + other + result), ofCall, notice + other + result, nil},
+		{"no blank line at the end", strings.NewReader(notice + strings.TrimSpace(result)), ofCall, notice + strings.TrimSpace(result), nil},
+		{"no JSON", strings.NewReader(notice + "data: oops\n\n" + result), ofCall, notice + failed(errAnswerUnusable), nil},
+		{"two lines of data without any", strings.NewReader("data:\nid: 1\ndata:\n\n"), ofCall, failed(errAnswerUnusable), nil},
+		{"many values", strings.NewReader(notice + "data: " + manyValues() + "\n\n"), ofToolMesh, notice + failed(errAnswerTooManyValues), nil},
+		{"many values after a quote", strings.NewReader(": \"\ndata: " + manyValues() + "\n\n"), ofCall, failed(errAnswerTooManyValues), nil},
+		{"many values in an event nobody reads", strings.NewReader("event: x\ndata: " + manyValues() + "\n\n"), ofCall, "event: x\ndata: " + manyValues() + "\n\n", nil},
+		{"many values in a notification", strings.NewReader("id: 3\ndata: " + manyValues() + "\n\ndata: " + manyValues() + "\n\n" + notice), ofNobody, "id: 3\n\n\n" + notice, nil},
+		{"many values in an answer among the notifications", strings.NewReader("id: 3\ndata: " + rpcAnswer(json.RawMessage("7"), "result", manyValues()) + "\n\n" + notice), ofNobody, "id: 3\n" + failed(errAnswerTooManyValues) + notice, nil},
+		{"no JSON among the notifications", strings.NewReader("data: oops\n\n" + notice), ofNobody, "data: oops\n\n" + notice, nil},
+		{"too large among the notifications", strings.NewReader(notice + "data: " + strings.Repeat("A", maxMCPAnswerBytes)), ofNobody, notice + errAnswerTooLarge.Message + "\n\n", nil},
+		{"no JSON at the end", strings.NewReader("data: oops"), ofCall, failed(errAnswerUnusable), nil},
+		{"no JSON for a request of ToolMesh", strings.NewReader("data: oops\n\n"), ofToolMesh, "data: oops\n\n", nil},
+		{"too large", strings.NewReader(notice + "data: " + strings.Repeat("A", maxMCPAnswerBytes)), ofToolMesh, notice + failed(errAnswerTooLarge), nil},
+		{"cut off", io.MultiReader(strings.NewReader(notice+"data: {"), iotest.ErrReader(errCut)), ofCall, notice, errCut},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			trace := &callTrace{}
-			if tc.ownCall {
-				trace = nil
+			var (
+				trace *callTrace
+				id    json.RawMessage
+			)
+			if tc.of == ofCall {
+				trace = &callTrace{}
 			}
-			body := newEventBody(io.NopCloser(tc.stream), trace, json.RawMessage("7"))
-			got, err := io.ReadAll(iotest.OneByteReader(body))
+			if tc.of != ofNobody {
+				id = json.RawMessage("7")
+			}
+			got, err := io.ReadAll(iotest.HalfReader(newEventBody(io.NopCloser(tc.stream), trace, id)))
 			if string(got) != tc.want || !errors.Is(err, tc.wantErr) {
 				t.Errorf("got %.300q, %v\nwant %.300q, %v", got, err, tc.want, tc.wantErr)
 			}
@@ -680,10 +692,10 @@ func TestEventBody(t *testing.T) {
 
 // An event with a line for every few bytes takes no longer than one with a
 // single line.
-func TestUsableEvent_ManyLines(t *testing.T) {
+func TestParseEvent_ManyLines(t *testing.T) {
 	event := bytes.Repeat([]byte("data:1\n"), maxMCPAnswerBytes/7)
 	start := time.Now()
-	if usableEvent(event) {
+	if e, ok := parseEvent(event); !ok || isMessage(e.data) {
 		t.Error("numbers in lines are no JSON-RPC message")
 	}
 	if took := time.Since(start); took > 10*time.Second {
@@ -697,7 +709,7 @@ func TestTakeAnswer_RestOfAStream(t *testing.T) {
 	trace := &callTrace{}
 	ctx := context.WithValue(t.Context(), callTraceKey{}, trace)
 	events := func(body string) *http.Response {
-		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {contentTypeEvents}}, Body: io.NopCloser(strings.NewReader(body))}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{testHeaderContentType: {contentTypeEvents}}, Body: io.NopCloser(strings.NewReader(body))}
 	}
 	for _, method := range []string{http.MethodPost, http.MethodGet} {
 		resp := events("data: oops\n\n")
@@ -708,6 +720,23 @@ func TestTakeAnswer_RestOfAStream(t *testing.T) {
 		_ = resp.Body.Close()
 		if !bytes.Contains(got, []byte(`"id":7,"error"`)) {
 			t.Errorf("%s: got %q, want an error for the call", method, got)
+		}
+	}
+}
+
+// The stream of notifications is looked at too, but not that of the older
+// transport: the answers to the calls come over it (see boundedConnection).
+func TestTakeAnswer_NotificationStream(t *testing.T) {
+	event := "id: 3\ndata: " + manyValues() + "\n\n"
+	for eventsOnly, want := range map[bool]string{false: "id: 3\n\n", true: event} {
+		resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{testHeaderContentType: {contentTypeEvents}}, Body: io.NopCloser(strings.NewReader(event))}
+		if err := (&sessionTransport{eventsOnly: eventsOnly}).takeAnswer(callRequest(t, t.Context(), http.MethodGet), resp); err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil || string(got) != want {
+			t.Errorf("eventsOnly = %v: got %.100q, %v, want %.100q", eventsOnly, got, err, want)
 		}
 	}
 }

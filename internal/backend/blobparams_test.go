@@ -492,16 +492,16 @@ func TestInlineInFlight(t *testing.T) {
 		}()
 		return done
 	}
-	for what, done := range map[string]chan bool{
-		"small file":   call(t.Context(), map[string]any{testParamModel: blob.Handle(small) + "#base64"}),
-		"another user": call(other, large),
-	} {
+	passes := func(what string, done chan bool) {
+		t.Helper()
 		<-arrived
 		release <- struct{}{}
 		if !<-done {
 			t.Errorf("%s: the call failed", what)
 		}
 	}
+	passes("small file", call(t.Context(), map[string]any{testParamModel: blob.Handle(small) + "#base64"}))
+	passes("another user", call(other, large))
 	give()
 	done := call(t.Context(), large)
 	<-arrived
@@ -516,6 +516,100 @@ func TestInlineInFlight(t *testing.T) {
 		t.Fatal("a call that ended still takes room")
 	}
 	give()
+}
+
+// TestFilesInFlight pins the same for the files of multipart requests, which
+// are in memory while the request is sent, and that the room is given back
+// when a request is sent again and when the call has ended.
+func TestFilesInFlight(t *testing.T) {
+	requests := make(chan chan int) // each takes the status of its answer
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		status := make(chan int)
+		requests <- status
+		w.WriteHeader(<-status)
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer srv.Close()
+	file := dadl.ParamDef{Type: dadl.ParamTypeFileURL, In: paramInBody}
+	a, err := NewRESTAdapter(&dadl.Spec{Spec: testDADLSpecURL, Backend: dadl.BackendDef{Name: testBackendNameTestAPI, Type: transportTypeREST, BaseURL: srv.URL,
+		Tools: map[string]dadl.ToolDef{upTool: {Method: http.MethodPut, Path: "/up", ContentType: dadl.ContentTypeMultipartForm, MaxBodySize: "50MB",
+			Params: map[string]dadl.ParamDef{"a": file, "b": file},
+			Errors: &dadl.ErrorConfig{RetryOn: []int{http.StatusServiceUnavailable}, RetryStrategy: &dadl.RetryStrategyConfig{MaxRetries: 1, InitialDelay: testDelay1ms}}}}}},
+		&testCredStore{}, slog.New(slog.DiscardHandler), testRESTOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := blob.NewStore(t.TempDir(), "http://broker.local", slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.SetBlobStore(store)
+	handle := func(size int64) string {
+		id, _, err := store.Put(io.LimitReader(zeros{}, size), contentTypeOctetStream, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return blob.Handle(id)
+	}
+	half := handle(maxInlineTotalBytes/2 + 1)
+	call := func(ctx context.Context, args map[string]any) chan *ToolResult {
+		done := make(chan *ToolResult, 1)
+		go func() {
+			res, err := a.Execute(ctx, upTool, args)
+			if err != nil {
+				res = errorToolResult(err)
+			}
+			done <- res
+		}()
+		return done
+	}
+	// Each file is within the limit of the tool, both together are not.
+	if res := <-call(t.Context(), map[string]any{"a": half, "b": half}); !res.IsError || !strings.Contains(fmt.Sprint(res.Content), "max_body_size") {
+		t.Errorf("two files over the limit together: %+v", res)
+	}
+	free := func() bool {
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		give, err := filesInFlight.Acquire(ctx, maxInlineTotalBytes)
+		if err == nil {
+			give()
+		}
+		return err == nil
+	}
+	if !free() {
+		t.Fatal("a refused call still takes room")
+	}
+	first := call(t.Context(), map[string]any{"a": half})
+	request := <-requests
+	short, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if res := <-call(short, map[string]any{"a": half}); !strings.Contains(fmt.Sprint(res.Content), "left no room") || res.FailureClass != toolerr.ClassTimeout {
+		t.Errorf("without room: %+v", res)
+	}
+	for what, args := range map[string]map[string]any{"small file": {"a": handle(10)}, "another user": {"a": half}} {
+		ctx := t.Context()
+		if what == "another user" {
+			ctx = userctx.WithUserContext(ctx, &userctx.UserContext{UserID: "somebody else"})
+		}
+		done := call(ctx, args)
+		<-requests <- http.StatusOK
+		if res := <-done; res.IsError {
+			t.Errorf("%s: %+v", what, res)
+		}
+	}
+	request <- http.StatusServiceUnavailable
+	request = <-requests // sent again
+	if free() {
+		t.Error("a call that waits for its API takes no room")
+	}
+	request <- http.StatusOK
+	if res := <-first; res.IsError {
+		t.Errorf("the call sent twice: %+v", res)
+	}
+	if !free() {
+		t.Error("a call that ended still takes room")
+	}
 }
 
 // zeros is an endless stream of zero bytes.

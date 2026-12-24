@@ -45,27 +45,38 @@ for the full narrative and details.
   alone, such as `413` for a large argument, or answers with something that
   is no MCP message, nor one whose answer breaks off and is not continued:
   only that call fails. ToolMesh then asks the backend itself, and connects
-  it again when the server refuses that too. A call whose HTTP connection
-  breaks is not sent again either, since the backend may have run it.
+  it again when the server refuses that too, but not when it refuses pings
+  alone. A call whose HTTP connection breaks is not sent again either, since
+  the backend may have run it. Of the answers to requests an HTTP backend
+  sends to ToolMesh, 16 are under way at a time.
 - Answers of MCP backends over HTTP are bounded at 16 MiB after unpacking, as
   JSON and as one event of a stream, like those over `stdio` were before, and
   a tool list at 5000 tools and 16 MiB, with at most 256 KiB for one tool. An
   answer and a tool list may have about a million JSON values, over every
-  transport.
+  transport, and a notification with more is ignored.
 - An `execute_code` run answers at most 10 MB: a larger return value fails
   the run, and of the calls it lists, those that no longer fit appear with
   the size of their result. The arguments of one call in a script have at
   most 10 MB as JSON. A client that does not read the answer of a tool call is
   disconnected after a minute, and a second more for each 64 KiB; an
   `execute_code` run keeps its slot until its answer has been sent. The
-  answers of one user that wait to be read may take 64 MB: beyond that a
-  call ends with an error which says that it ran and that its result is left
-  out.
+  answers of one user that wait to be read may take 64 MB, tool lists
+  included: beyond that a call ends with an error which says that it ran and
+  that its result is left out.
+- A gate policy looks only at a call or a result that takes about 128 MB as
+  objects of the policy at most, which is some 170,000 lists and objects.
+  Others are refused: ten megabytes of empty lists took more than 2 GB. Large
+  ones of one user wait for each other. The 5 seconds a policy may run begin
+  when it starts, no longer while its `ctx` is built.
+- The `id` of a request to the MCP endpoint is a number or a string of at most
+  1024 bytes, as the answer repeats it. Any other is refused with `-32600`.
 - **Behavior change:** a policy that sets `ctx.response.content` or
   `ctx.response` to `null`, or deletes it, withholds the result, and one that
   leaves something there that is no array refuses the call. A policy that
   leaves no object in `ctx.params` refuses the call too. Such a change had no
-  effect.
+  effect, nor had one that made a list in `ctx` longer in place, as `push`
+  does: it now counts like any other. A number a policy sets that is not exact
+  as a float, such as a `BigInt` above 2^53, refuses the call.
 - The approval page (`/approve/<id>`) answers for an id without a pending
   request with `404` and nothing else: no audit entry, and no hint whether
   an approver exists.
@@ -88,9 +99,10 @@ for the full narrative and details.
   now, a data URL carries the media type of the file without parameters, and
   the handles of one call together may expand to 50 MB or the tool's
   `max_body_size`, those of all calls at a time to 100 MB and those of one
-  user to 50 MB: a further call waits. The script of a composite or unit tool may send the files
-  its arguments name with a handle of their own, not those whose handle it
-  takes out of a longer text. See
+  user to 50 MB: a further call waits. The same holds for the files a
+  `multipart/form-data` request carries, counted for themselves. The script of a composite or unit tool
+  may send the files its arguments name with a handle of their own, not those
+  whose handle it takes out of a longer text. See
   [File handles in tool arguments](docs/configuration.md#file-handles-in-tool-arguments).
 - **Behavior change:** `upload_file` and `create_upload_url` go through
   authorization, the gate policies and the audit trail like the tools of a
@@ -278,8 +290,9 @@ for the full narrative and details.
 ### Fixed
 
 - The first call to an MCP server that keeps sessions failed after the
-  server had been restarted, because it no longer knew the session. Such a
-  call is now sent over a new one.
+  server had been restarted, because it no longer knew the session. When the
+  server says so with status `404`, as MCP has it, the call is now sent over a
+  new one.
 - A call of an OAuth2 backend with `user_credentials` that was refused
   because a credential is not set named the credential `oauth2`, which does
   not exist. The error now names the one to set, such as the client id; so

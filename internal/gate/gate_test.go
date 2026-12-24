@@ -22,6 +22,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/DunkelCloud/ToolMesh/internal/audit"
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
@@ -1309,6 +1310,8 @@ func TestGate_Evaluate_ListsThatGrowInPlace(t *testing.T) {
 		{`ctx.response.content.splice(0, 1, {type:"text", text:"masked"}, {type:"text", text:"note"});`, `[` + masked + `,` + note + `]`},
 		{`ctx.response.content.length = 0;`, `[]`},
 		{`ctx.response.content.splice(0);`, `[]`},
+		{`delete ctx.response.content[0];`, `[]`},
+		{`ctx.response.content[3] = {type:"text", text:"note"}; delete ctx.response.content[0];`, `[` + note + `]`},
 		{`ctx.response.content[0].tags.push("b", {c: 1}); delete ctx.response.content[0].text;`, `[{"tags":["a","b",{"c":1}],"type":"text"}]`},
 	} {
 		dir := t.TempDir()
@@ -1345,6 +1348,93 @@ func TestGate_Evaluate_ListsThatGrowInPlace(t *testing.T) {
 	if !reflect.DeepEqual(params, want) {
 		t.Errorf("got  %#v\nwant %#v", params, want)
 	}
+}
+
+// TestGate_Evaluate_NumbersStayExact pins that a number a policy sets goes
+// out as it is or not at all.
+func TestGate_Evaluate_NumbersStayExact(t *testing.T) {
+	for value, want := range map[string]any{
+		`7`: float64(7), `-0.5`: -0.5, `1e21`: 1e21, `9007199254740992`: float64(1 << 53), `7n`: float64(7), `9007199254740992n`: float64(1 << 53),
+		`9007199254740993n`: nil, `12345678901234567890n`: nil, `10n ** 400n`: nil,
+	} {
+		dir := t.TempDir()
+		writePolicy(t, dir, "id.js", `ctx.params.ids = [{id: `+value+`}];`)
+		g, err := New(dir, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		params := map[string]any{}
+		out, err := g.Evaluate(GateContext{User: userctx.UserContext{UserID: "u1", Authenticated: true}, Tool: testToolName, Phase: PhasePre, Params: params})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.Allowed != (want != nil) {
+			t.Errorf("%s: %+v", value, out)
+		} else if want != nil && !reflect.DeepEqual(params["ids"], []any{map[string]any{"id": want}}) {
+			t.Errorf("%s became %#v", value, params["ids"])
+		}
+	}
+}
+
+// TestGate_Evaluate_MemoryIsBounded pins that a call whose values would take
+// a lot of memory as objects of a policy is refused, in both phases, and that
+// smaller ones wait for each other, those of one user in nobody else's way.
+func TestGate_Evaluate_MemoryIsBounded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		writePolicy(t, dir, "any.js", `if (ctx.phase === "post") ctx.response.content.pop();`)
+		g, err := New(dir, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lists := func(n int) []any {
+			list := make([]any, n)
+			for i := range list {
+				list[i] = []any{}
+			}
+			return list
+		}
+		run := func(user string, phase Phase, n int) string {
+			gctx := GateContext{User: userctx.UserContext{UserID: user, Authenticated: true}, Tool: testToolName, Phase: phase, Params: map[string]any{}}
+			if phase == PhasePost {
+				gctx.Response = &backend.ToolResult{Content: lists(n)}
+			} else {
+				gctx.Params["lists"] = lists(n)
+			}
+			out, err := g.Evaluate(gctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return out.Reason
+		}
+		const many = maxCtxBytes / ctxContainerBytes
+		for _, phase := range []Phase{PhasePre, PhasePost} {
+			if reason := run("u1", phase, many); !strings.Contains(reason, "too many values") {
+				t.Errorf("%s: %d lists: %q", phase, many, reason)
+			}
+		}
+		if reason := run("u1", PhasePre, many/100); reason != "" {
+			t.Errorf("refused: %s", reason)
+		}
+		ctx := userctx.WithUserContext(t.Context(), &userctx.UserContext{UserID: "u1"})
+		release, err := g.room.Acquire(ctx, maxCtxBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reason := run("u1", PhasePre, many/100); !strings.Contains(reason, "left no room") {
+			t.Errorf("without room: %q", reason)
+		}
+		if reason := run("u1", PhasePre, 10); reason != "" {
+			t.Errorf("a small call: %s", reason)
+		}
+		if reason := run("u2", PhasePre, many/100); reason != "" {
+			t.Errorf("another user: %s", reason)
+		}
+		release()
+		if n := g.room.Users(); n != 0 {
+			t.Errorf("%d users still hold room", n)
+		}
+	})
 }
 
 // Reading what a policy left runs its code when it left a getter there. One

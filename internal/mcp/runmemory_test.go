@@ -33,6 +33,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/config"
 	"github.com/DunkelCloud/ToolMesh/internal/executor"
 	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
+	"github.com/DunkelCloud/ToolMesh/internal/userctx"
 	"github.com/DunkelCloud/ToolMesh/internal/userlimit"
 )
 
@@ -363,6 +364,89 @@ func TestToolsCall_UnreadAnswersAreBounded(t *testing.T) {
 	conn, err := callUnread(t, l, mimeJSON, body)
 	if err != nil || !full(conn) {
 		t.Errorf("with room again: %v", err)
+	}
+}
+
+// TestToolsList_NeedsRoomToo pins that a long tool list counts like the answer
+// of a call, and that the caller learns why there is none.
+func TestToolsList_NeedsRoomToo(t *testing.T) {
+	logger := newQuietMCPLogger()
+	mb := &promotingBackend{promoted: []backend.Promotion{{
+		Descriptor: backend.ToolDescriptor{Name: anToolLookup, Description: strings.Repeat("x", freeUnsentBytes), InputSchema: map[string]any{contentKeyType: jsonTypeObject}},
+		Canonical:  anBackend + "_" + anToolLookup,
+	}}}
+	s := NewServer(NewHandler(nil, mb, nil, "", nil, logger, false), &config.Config{APIKey: testAPIKey}, logger, nil, nil, nil, nil, nil, nil)
+	s.unsent = userlimit.New(1<<20, 0, 1)
+	mux := http.NewServeMux()
+	s.SetupRoutes(mux)
+	list := func() string {
+		return mcpPost(t, mux, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, nil).Body.String()
+	}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/mcp", http.NoBody)
+	authorize(req)
+	uc, err := s.authenticate(req)
+	if err != nil || !uc.Authenticated {
+		t.Fatalf("%+v, %v", uc, err)
+	}
+	release, err := s.unsent.Acquire(userctx.WithUserContext(t.Context(), uc), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := list(); !strings.Contains(got, "leave no room") || strings.Contains(got, anToolLookup) {
+		t.Errorf("without room: %.200s", got)
+	}
+	release()
+	if got := list(); !strings.Contains(got, anToolLookup) {
+		t.Errorf("with room: %.200s", got)
+	}
+	if n := s.unsent.Users(); n != 0 {
+		t.Errorf("%d users still hold room", n)
+	}
+}
+
+// TestRequestID pins which ids a request may have: the answer repeats it.
+func TestRequestID(t *testing.T) {
+	logger := newQuietMCPLogger()
+	mb := &codeRunnerTestBackend{}
+	mux := http.NewServeMux()
+	NewServer(NewHandler(nil, mb, nil, "", nil, logger, false), &config.Config{APIKey: testAPIKey}, logger, nil, nil, nil, nil, nil, nil).SetupRoutes(mux)
+	long := strings.Repeat("<", maxRequestIDBytes)
+	for _, tc := range []struct {
+		id string
+		ok bool
+	}{
+		{`7`, true}, {`-1.5`, true}, {`"a"`, true}, {`""`, true}, {`"` + long + `"`, true},
+		{`"` + long + `<"`, false}, {`true`, false}, {`["` + long + `"]`, false}, {`{"a":1}`, false},
+	} {
+		w := mcpPost(t, mux, `{"jsonrpc":"2.0","id":`+tc.id+`,"method":"ping"}`, nil)
+		var answer struct {
+			ID    any            `json:"id"`
+			Error map[string]any `json:"error"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &answer); err != nil {
+			t.Fatalf("%.40s: %v", tc.id, err)
+		}
+		var id any
+		_ = json.Unmarshal([]byte(tc.id), &id)
+		if ok := answer.Error == nil && answer.ID == id; tc.ok && !ok {
+			t.Errorf("%.40s: refused: %.200s", tc.id, w.Body)
+		}
+		if refused := answer.ID == nil && answer.Error["code"] == float64(codeInvalidRequest); !tc.ok && !refused {
+			t.Errorf("%.40s: not refused: %.200s", tc.id, w.Body)
+		}
+	}
+}
+
+// TestEscapedBytes compares with what json.Marshal makes.
+func TestEscapedBytes(t *testing.T) {
+	for _, text := range []string{"", "just text", "\"\\\n\r\t\b\f\x00\x1f\x7f", "<a href=x>&</a>", "Prüfung €😀", "\xfcber\xff", "\u2028\u2029\ufffd"} {
+		data, err := json.Marshal(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := len(text)+escapedBytes(text), len(data)-2; got != want {
+			t.Errorf("%q: %d bytes, want %d", text, got, want)
+		}
 	}
 }
 

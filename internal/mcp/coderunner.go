@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
 	"github.com/DunkelCloud/ToolMesh/internal/composite"
@@ -1267,17 +1268,19 @@ func listedBytes(tr *backend.ToolResult) int {
 	return total
 }
 
-// escapedBytes is how much longer json.Marshal makes text. What it escapes
-// besides these, invalid UTF-8 and two separators, is rare and not counted:
-// the listing is cut to its size in the end (see entryWithin).
+// escapedBytes is how much longer json.Marshal makes text.
 func escapedBytes(text string) int {
 	more := 0
-	for i := range len(text) {
-		switch c := text[i]; {
+	for i := 0; i < len(text); {
+		c, size := utf8.DecodeRuneInString(text[i:])
+		i += size
+		switch {
 		case c == '"', c == '\\', c == '\n', c == '\r', c == '\t', c == '\b', c == '\f':
 			more++
-		case c < ' ', c == '<', c == '>', c == '&':
-			more += len(`\u0000`) - 1
+		case c < ' ', c == '<', c == '>', c == '&', c == '\u2028', c == '\u2029':
+			more += len(`\u0000`) - size
+		case c == utf8.RuneError:
+			more += len("\ufffd") - size // for a byte that is no UTF-8
 		}
 	}
 	return more

@@ -950,8 +950,7 @@ func TestMCPLog_Bounded(t *testing.T) {
 	NewServer(handler, &config.Config{APIKey: testAPIKey}, logger, nil, nil, nil, nil, nil, nil).SetupRoutes(mux)
 	long := strings.Repeat("x", 100_000)
 	for name, body := range map[string]string{
-		"id":           `{"jsonrpc":"2.0","id":"` + long + `","method":"ping"}`,
-		"id, a list":   `{"jsonrpc":"2.0","id":["` + long + `"],"method":"ping"}`,
+		"id":           `{"jsonrpc":"2.0","id":"` + long[:maxRequestIDBytes] + `","method":"ping"}`,
 		"method":       `{"jsonrpc":"2.0","id":1,"method":"` + long + `"}`,
 		"notification": `{"jsonrpc":"2.0","method":"` + long + `"}`,
 		"a tool name":  `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + long + `"}}`,
@@ -960,10 +959,10 @@ func TestMCPLog_Bounded(t *testing.T) {
 	} {
 		logs.Reset()
 		answer := mcpPost(t, mux, body, nil).Body.String()
-		if logs.Len() == 0 || logs.Len() > 4096 {
+		if logs.Len() == 0 || logs.Len() > 4096 || strings.Contains(logs.String(), long[:maxRequestIDBytes]) {
 			t.Errorf("%s: %d bytes of log", name, logs.Len())
 		}
-		if strings.HasPrefix(name, "id") == (len(answer) < 50_000) {
+		if len(answer) > 50_000 {
 			t.Errorf("%s: an answer of %d bytes", name, len(answer))
 		}
 	}

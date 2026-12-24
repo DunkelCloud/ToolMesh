@@ -29,6 +29,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/DunkelCloud/ToolMesh/internal/jsonsize"
 )
 
 // All callers of a backend share one session, and the SDK ends the session
@@ -47,7 +49,9 @@ import (
 // reading of the tool list, is out of the callers' hands and decides about
 // the session. A server that was restarted may say with any status that it
 // does not know the session, and it has to be connected again then: ToolMesh
-// asks it after a call was refused (see MCPAdapter.send).
+// asks it after a call was refused (see MCPAdapter.send). A refused ping
+// decides nothing by itself, because a server may refuse pings and nothing
+// else: whoever sent it does (see MCPAdapter.forgotten and refusesSession).
 
 // callTrace is what the transport finds out about one attempt to call a
 // tool. It travels in the context of the call, which the SDK gives every
@@ -141,11 +145,25 @@ type boundedConnection struct{ mcp.Connection }
 
 // Read implements mcp.Connection.
 func (c *boundedConnection) Read(ctx context.Context) (jsonrpc.Message, error) {
-	msg, err := c.Connection.Read(ctx)
-	if answer, ok := msg.(*jsonrpc.Response); ok && err == nil && tooManyValues(answer.Result) {
-		return &jsonrpc.Response{ID: answer.ID, Error: errAnswerTooManyValues}, nil
+	for {
+		msg, err := c.Connection.Read(ctx)
+		if err != nil {
+			return msg, err
+		}
+		switch m := msg.(type) {
+		case *jsonrpc.Response:
+			if tooManyValues(m.Result) {
+				return &jsonrpc.Response{ID: m.ID, Error: errAnswerTooManyValues}, nil
+			}
+		case *jsonrpc.Request:
+			// A notification, or a request to ToolMesh, which has nothing
+			// to offer that takes as many.
+			if tooManyValues(m.Params) {
+				continue
+			}
+		}
+		return msg, nil
 	}
-	return msg, err
 }
 
 // tracedTransport is the transport of a backend that is not reached over
@@ -193,25 +211,10 @@ func tooManyValues(doc []byte) bool {
 	return len(doc) > maxMCPAnswerValues && jsonValues(doc) > maxMCPAnswerValues
 }
 
-// jsonValues counts the values of a JSON document by the characters that
-// come with one: the start of a list or an object, the comma before the next
-// member and the colon after a name. That is right up to a few, and more
-// than the values for a list of lists.
+// jsonValues counts the values of a JSON document (see jsonsize.Count).
 func jsonValues(doc []byte) int {
-	n := 0
-	for i := 0; i < len(doc); i++ {
-		switch doc[i] {
-		case '[', '{', ',', ':':
-			n++
-		case '"':
-			for i++; i < len(doc) && doc[i] != '"'; i++ {
-				if doc[i] == '\\' {
-					i++
-				}
-			}
-		}
-	}
-	return n
+	containers, separators := jsonsize.Count(doc)
+	return containers + separators
 }
 
 // errAnswerTooLarge is the error of a request whose answer is larger.
@@ -284,8 +287,10 @@ func (t *sessionTransport) takeAnswer(req *http.Request, resp *http.Response) er
 		return nil
 	case isNotificationStream(first):
 		switch {
+		case ok && t.eventsOnly:
+			// The SDK bounds the events, and boundedConnection their values.
 		case ok && mediaTypeOf(resp) == contentTypeEvents:
-			// The SDK bounds the events of a stream.
+			resp.Body = newEventBody(resp.Body, nil, nil)
 		case ok:
 			resp.Body = limitBody(resp.Body)
 		default:
@@ -296,7 +301,11 @@ func (t *sessionTransport) takeAnswer(req *http.Request, resp *http.Response) er
 		return nil
 	}
 
-	id, answer := messageOf(first)
+	id, method, answer := messageOf(first)
+	if trace != nil || answer {
+		// The SDK ends the session when an answer names another one.
+		resp.Header.Del(mcpSessionHeader)
+	}
 	if !ok && (answer || trace != nil && id == nil) {
 		// What ToolMesh answered to a request of the server, or the notice
 		// that a caller has given up a call. Nobody waits for what becomes
@@ -318,12 +327,10 @@ func (t *sessionTransport) takeAnswer(req *http.Request, resp *http.Response) er
 	}
 	if trace != nil && id != nil {
 		trace.id = id
-		// The SDK ends the session when an answer names another one.
-		resp.Header.Del(mcpSessionHeader)
 	}
 	switch {
 	case !ok:
-		takeRefusal(first, resp, trace, id)
+		takeRefusal(first, resp, trace, id, method)
 		return nil
 	case id == nil:
 		resp.Body = limitBody(resp.Body)
@@ -367,23 +374,26 @@ func takeDocument(resp *http.Response, trace *callTrace, id json.RawMessage) err
 
 // takeRefusal is takeAnswer for an answer with another status than a 2xx to
 // the request first.
-func takeRefusal(first *http.Request, resp *http.Response, trace *callTrace, id json.RawMessage) {
+func takeRefusal(first *http.Request, resp *http.Response, trace *callTrace, id json.RawMessage, method string) {
 	// The status that says that the server does not know the session. What
 	// comes with it, such as a JSON-RPC error, changes nothing about that,
 	// but the SDK would take it for an answer to the request.
 	unknownSession := resp.StatusCode == http.StatusNotFound && first.Header.Get(mcpSessionHeader) != ""
-	if trace == nil && unknownSession {
+	ping := trace == nil && method == mcpMethodPing
+	if trace == nil && unknownSession && !ping {
 		emptyBody(resp)
 		return
 	}
 	body, _ := readBody(resp)
 	body = body[:min(len(body), maxMCPAnswerBytes)]
-	if trace == nil {
+	if trace == nil && !ping {
 		resp.Body = io.NopCloser(bytes.NewReader(body))
 		return
 	}
-	trace.unknownSession.Store(unknownSession)
-	trace.refuse(resp.StatusCode)
+	if trace != nil {
+		trace.unknownSession.Store(unknownSession)
+		trace.refuse(resp.StatusCode)
+	}
 	answerWith(resp, id, cmp.Or(errorIn(body), refusal(resp.StatusCode)))
 }
 
@@ -517,45 +527,46 @@ func errorIn(data []byte) *jsonrpc.Error {
 }
 
 // messageOf says what JSON-RPC message a request carries: the ID of a call,
-// nil for anything else, and whether it is the answer to a request of the
-// server. It reads the beginning of the body only: the SDK writes the ID and
-// the method before the params.
-func messageOf(req *http.Request) (call json.RawMessage, answer bool) {
+// nil for anything else, its method, and whether it is the answer to a
+// request of the server. It reads the beginning of the body only: the SDK
+// writes the ID and the method before the params.
+func messageOf(req *http.Request) (call json.RawMessage, method string, answer bool) {
 	if req.GetBody == nil {
-		return nil, false
+		return nil, "", false
 	}
 	body, err := req.GetBody()
 	if err != nil {
-		return nil, false
+		return nil, "", false
 	}
 	defer func() { _ = body.Close() }()
 	dec := json.NewDecoder(body)
 	if start, err := dec.Token(); err != nil || start != json.Delim('{') {
-		return nil, false
+		return nil, "", false
 	}
 	var id json.RawMessage
 	for dec.More() {
 		key, err := dec.Token()
 		if err != nil {
-			return nil, false
+			return nil, "", false
 		}
 		switch key {
 		case "method":
-			return id, false
+			_ = dec.Decode(&method)
+			return id, method, false
 		case "result", "error":
-			return nil, true
+			return nil, "", true
 		case "id":
 			err = dec.Decode(&id)
 		case "jsonrpc":
 			err = dec.Decode(new(json.RawMessage))
 		default:
-			return nil, false
+			return nil, "", false
 		}
 		if err != nil {
-			return nil, false
+			return nil, "", false
 		}
 	}
-	return nil, false
+	return nil, "", false
 }
 
 // firstRequest returns the request that led to req over redirects, req
@@ -580,15 +591,17 @@ func isRedirect(resp *http.Response) bool {
 	return false
 }
 
-// eventBody is the event stream a backend answers a request with. It hands
-// the events on one at a time, and in place of one that would end the
-// session it hands on an error for the request, and ends.
+// eventBody is an event stream of a backend: the answer to a request, or the
+// stream it sends notifications on. It hands the events on one at a time, and
+// in place of one that would end the session it hands on an error for the
+// request, and ends. The stream of notifications goes on without an event
+// that has too many values, and ends its session with one that is too large.
 type eventBody struct {
 	body  io.ReadCloser
 	lines *bufio.Reader
-	// id is the ID of the request, and trace that of the call it is, nil
-	// for a request of ToolMesh's own: an event that is no JSON-RPC message
-	// is replaced for a call only.
+	// id is the ID of the request, nil for the stream of notifications, and
+	// trace that of the call it is, nil for a request of ToolMesh's own: an
+	// event that is no JSON-RPC message is replaced for a call only.
 	id    json.RawMessage
 	trace *callTrace
 	// event holds the event last read, and ready what is left to hand on.
@@ -642,10 +655,13 @@ func (b *eventBody) next() {
 		}
 		line = len(b.event)
 	}
+	event, ok := parseEvent(b.event)
 	switch {
-	case tooManyValues(b.event):
+	case tooManyValues(event.data) && b.id == nil:
+		b.ready = event.withoutValues()
+	case tooManyValues(event.data):
 		b.fail(errAnswerTooManyValues)
-	case b.trace != nil && !usableEvent(b.event):
+	case b.trace != nil && (!ok || len(event.data) > 0 && !isMessage(event.data)):
 		b.trace.unusable.Store(true)
 		b.fail(errAnswerUnusable)
 	default:
@@ -653,16 +669,47 @@ func (b *eventBody) next() {
 	}
 }
 
-// fail ends the stream with failure as the answer to the request.
+// fail ends the stream with failure as the answer to the request. On the
+// stream of notifications there is none, and the SDK gets a line that is part
+// of no event, over which it ends the session.
 func (b *eventBody) fail(failure *jsonrpc.Error) {
-	b.ready = errorEvent(b.id, failure)
 	b.err = io.EOF
+	if b.id == nil {
+		b.ready = []byte(failure.Message + "\n\n")
+		return
+	}
+	b.ready = errorEvent(b.id, failure)
 }
 
-// usableEvent reports whether the SDK takes an event of a stream. It reads
-// an event the way the SDK does: every line needs a colon, and an event with
-// data that has no name, or the name "message", is a JSON-RPC message.
-func usableEvent(event []byte) bool {
+// streamEvent is an event of a stream as the SDK reads it.
+type streamEvent struct {
+	// id is the ID the event has, "" for none.
+	id string
+	// data is the JSON-RPC message the event brings, empty for none.
+	data []byte
+}
+
+// withoutValues returns the event in place of one with too many values that
+// answers no request of its stream. The place in the stream is kept. A server
+// may send the answer to a call there all the same, which then fails.
+func (e streamEvent) withoutValues() []byte {
+	var out []byte
+	if e.id != "" {
+		out = fmt.Appendf(out, "id: %s\n", e.id)
+	}
+	msg, err := jsonrpc.DecodeMessage(e.data)
+	if answer, ok := msg.(*jsonrpc.Response); err == nil && ok {
+		if id, err := json.Marshal(answer.ID.Raw()); err == nil {
+			return append(out, errorEvent(id, errAnswerTooManyValues)...)
+		}
+	}
+	return append(out, '\n')
+}
+
+// parseEvent reads an event the way the SDK does. ok is false for one that
+// the SDK does not take: every line needs a colon. An event with data that
+// has no name, or the name "message", brings a JSON-RPC message.
+func parseEvent(event []byte) (e streamEvent, ok bool) {
 	var (
 		name   string
 		data   []byte
@@ -676,12 +723,14 @@ func usableEvent(event []byte) bool {
 		}
 		key, value, found := bytes.Cut(line, []byte{':'})
 		if !found {
-			return false
+			return streamEvent{}, false
 		}
 		value = bytes.TrimSpace(value)
 		switch string(key) {
 		case "event":
 			name = string(value)
+		case "id":
+			e.id = string(value)
 		case "data":
 			lines++
 			if lines == 1 {
@@ -694,5 +743,8 @@ func usableEvent(event []byte) bool {
 			data = append(append(data, '\n'), value...)
 		}
 	}
-	return len(data) == 0 || (name != "" && name != "message") || isMessage(data)
+	if name == "" || name == "message" {
+		e.data = data
+	}
+	return e, true
 }

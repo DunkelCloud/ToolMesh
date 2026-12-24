@@ -19,9 +19,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
-	"mime/multipart"
 	"net/http"
-	"net/textproto"
 	"net/url"
 	"os"
 	"path"
@@ -103,29 +101,6 @@ func (a *RESTAdapter) buildRawFileBody(ctx context.Context, tool *dadl.ToolDef, 
 		contentType = fetched.ContentType
 	}
 	return fetched.Body, contentType, fetched.Size, nil
-}
-
-// writeFileURLPart fetches a file_url parameter and writes it as a
-// multipart/form-data file part (DADL spec §6.2.1, multipart mode — e.g.
-// DeepL's POST /v2/document).
-func (a *RESTAdapter) writeFileURLPart(ctx context.Context, writer *multipart.Writer, name, rawURL string, maxBody int64) error {
-	fetched, err := a.fetchFileURL(ctx, name, rawURL, maxBody)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = fetched.Body.Close() }()
-
-	h := make(textproto.MIMEHeader)
-	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name=%q; filename=%q`, name, fetched.Filename))
-	h.Set("Content-Type", fetched.ContentType)
-	part, err := writer.CreatePart(h)
-	if err != nil {
-		return fmt.Errorf("create multipart part for %q: %w", name, err)
-	}
-	if _, err := io.Copy(part, fetched.Body); err != nil {
-		return fmt.Errorf("copy file for parameter %q: %w", name, err)
-	}
-	return nil
 }
 
 // fetchFileURL resolves a caller-provided file URL into a byte stream.
@@ -261,8 +236,13 @@ func (a *RESTAdapter) openLocalFileURL(paramName string, u *url.URL, maxBody int
 	if err != nil {
 		return nil, err
 	}
+	return openLocalFile(paramName, cleanPath, maxBody)
+}
 
-	f, err := os.Open(cleanPath) //nolint:gosec // validated against allowedUploadDir above
+// openLocalFile opens a file of the upload directory; cleanPath comes from
+// validateUploadPath.
+func openLocalFile(paramName, cleanPath string, maxBody int64) (*fetchedFile, error) {
+	f, err := os.Open(cleanPath) //nolint:gosec // validated against allowedUploadDir by the caller
 	if err != nil {
 		return nil, fmt.Errorf("file parameter %q: open %s: %w", paramName, cleanPath, err)
 	}

@@ -81,8 +81,8 @@ type Server struct {
 	bearerThrottle *auth.LoginThrottle
 	callerClasses  *config.CallerClasses
 	metrics        *metrics.Registry
-	// unsent bounds the answers of tool calls that wait for clients to read
-	// them (see toolAnswer).
+	// unsent bounds the answers that wait for clients to read them (see
+	// roomForAnswer).
 	unsent       *userlimit.Limit
 	blobStore    *blob.Store
 	uploadLimits blob.UploadLimits
@@ -454,6 +454,10 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		s.writeJSONRPCError(w, nil, -32700, "Parse error")
 		return
 	}
+	if !validRequestID(req.ID) {
+		s.writeJSONRPCError(w, nil, codeInvalidRequest, fmt.Sprintf("the id of a request has to be a number or a string of at most %d bytes", maxRequestIDBytes))
+		return
+	}
 
 	s.logger.DebugContext(ctx, "mcp request payload", "method", req.Method, "id", req.ID, "params", redactedForLog{req.Params})
 
@@ -503,6 +507,24 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		s.writeResult(w, &req, map[string]any{})
 	default:
 		s.writeError(w, &req, codeMethodNotFound, methodNotFoundMessage(&req))
+	}
+}
+
+// maxRequestIDBytes is how long the id of a request may be. The answer repeats
+// it, also one that says nothing else, where it would get around the bound on
+// unread answers (see roomForAnswer).
+const maxRequestIDBytes = 1024
+
+// validRequestID reports whether id is one that JSON-RPC and MCP allow, or
+// nil, which is that of a notification.
+func validRequestID(id any) bool {
+	switch v := id.(type) {
+	case nil, float64:
+		return true
+	case string:
+		return len(v) <= maxRequestIDBytes
+	default:
+		return false
 	}
 }
 
@@ -647,7 +669,15 @@ func (s *Server) handleToolsList(w http.ResponseWriter, ctx context.Context, req
 		// The list is the caller's own: it holds only what they may use.
 		cacheable(result)
 	}
-	s.writeResult(w, req, result)
+	body := s.marshalResult(ctx, req, result)
+	release, err := s.roomForAnswer(ctx, len(body))
+	if err != nil {
+		s.logger.WarnContext(ctx, "tool list not sent: the client does not read its answers", "bytes", len(body), outcomeError, err)
+		s.writeError(w, req, -32603, "the answers to your other requests that have not been read yet leave no room for this one")
+		return
+	}
+	defer release()
+	writeJSONBody(w, http.StatusOK, body)
 }
 
 func (s *Server) handleToolsCall(w http.ResponseWriter, ctx context.Context, req *jsonRPCRequest, name string, arguments map[string]any) {
@@ -797,9 +827,8 @@ func writeSSEMessage(w http.ResponseWriter, flusher http.Flusher, data []byte) e
 }
 
 const (
-	// maxUnsentBytes is what the answers of tool calls of one user may take
-	// while they wait for the client to read them. As much again may wait
-	// for that room.
+	// maxUnsentBytes is what the answers to one user may take while they wait
+	// for the client to read them. As much again may wait for that room.
 	maxUnsentBytes = 64 << 20
 	// freeUnsentBytes is the size up to which an answer does not count.
 	freeUnsentBytes = 64 << 10
@@ -812,32 +841,42 @@ const (
 // answers makes the server keep them: when those of a user take
 // maxUnsentBytes, the answer says instead that the result was left out.
 func (s *Server) toolAnswer(ctx context.Context, req *jsonRPCRequest, name string, result *backend.ToolResult) (body []byte, release func()) {
-	answer := func(result *backend.ToolResult) []byte {
-		mcpResult := finishResult(req, toolResultToMCP(result))
-		s.logger.Debug("mcp response", "id", req.ID, "result", redactedForLog{mcpResult})
-		body, err := json.Marshal(jsonRPCResultEnvelope(req.ID, mcpResult))
-		if err != nil {
-			s.logger.ErrorContext(ctx, "tool result has no JSON form", logKeyTool, name, outcomeError, err)
-			body, _ = json.Marshal(jsonRPCErrorEnvelope(req.ID, -32603, msgInternalError))
-		}
-		return body
-	}
-	body = answer(result)
+	body = s.marshalResult(ctx, req, toolResultToMCP(result))
 	size := len(body)
+	release, err := s.roomForAnswer(ctx, size)
+	if err != nil {
+		s.logger.WarnContext(ctx, "tool result left out: the client does not read its answers", logKeyTool, name, "bytes", size, outcomeError, err)
+		return s.marshalResult(ctx, req, toolResultToMCP(&backend.ToolResult{IsError: true, Content: []any{map[string]any{
+			contentKeyType: contentKeyText,
+			contentKeyText: fmt.Sprintf("The call ran, but its result of %s is left out: the answers to your other calls that have not been read yet take %s. Read them first, or make fewer calls at a time.", dadl.FormatByteSize(int64(size)), dadl.FormatByteSize(maxUnsentBytes)),
+		}}})), func() {}
+	}
+	return body, release
+}
+
+// marshalResult returns the answer to a request with a result, in the form
+// the protocol revision of the request asks for.
+func (s *Server) marshalResult(ctx context.Context, req *jsonRPCRequest, result map[string]any) []byte {
+	result = finishResult(req, result)
+	s.logger.DebugContext(ctx, "mcp response", "id", req.ID, "result", redactedForLog{result})
+	body, err := json.Marshal(jsonRPCResultEnvelope(req.ID, result))
+	if err != nil {
+		s.logger.ErrorContext(ctx, "result has no JSON form", "method", truncateForLog(req.Method), outcomeError, err)
+		body, _ = json.Marshal(jsonRPCErrorEnvelope(req.ID, -32603, msgInternalError))
+	}
+	return body
+}
+
+// roomForAnswer waits for room for an answer of size bytes, which release gives
+// back once the answer has been sent. The answers that do not ask for it are
+// small.
+func (s *Server) roomForAnswer(ctx context.Context, size int) (release func(), err error) {
 	if size <= freeUnsentBytes {
-		return body, func() {}
+		return func() {}, nil
 	}
 	wait, cancel := context.WithTimeout(ctx, unsentWait)
 	defer cancel()
-	release, err := s.unsent.Acquire(wait, int64(size))
-	if err != nil {
-		s.logger.WarnContext(ctx, "tool result left out: the client does not read its answers", logKeyTool, name, "bytes", size, outcomeError, err)
-		return answer(&backend.ToolResult{IsError: true, Content: []any{map[string]any{
-			contentKeyType: contentKeyText,
-			contentKeyText: fmt.Sprintf("The call ran, but its result of %s is left out: the answers to your other calls that have not been read yet take %s. Read them first, or make fewer calls at a time.", dadl.FormatByteSize(int64(size)), dadl.FormatByteSize(maxUnsentBytes)),
-		}}}), func() {}
-	}
-	return body, release
+	return s.unsent.Acquire(wait, int64(size))
 }
 
 // boundWrite gives the client time to take the next size bytes of the answer:

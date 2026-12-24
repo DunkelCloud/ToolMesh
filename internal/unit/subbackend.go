@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
+	"github.com/DunkelCloud/ToolMesh/internal/blob"
 )
 
 // mcpSubBackend is a ToolBackend view over a single backend inside a
@@ -27,12 +28,18 @@ import (
 type mcpSubBackend struct {
 	adapter *backend.MCPAdapter
 	subName string
+	blobs   *blob.Store // resolves tm-blob:// handles in the arguments; nil without a file broker
 }
 
 // Execute forwards the call to the underlying MCPAdapter with the unit-local
 // prefix re-applied. The unit's sandbox calls Execute with the bare tool
-// name (e.g. "flip"); the MCPAdapter is reached as "randombit_flip".
+// name (e.g. "flip"); the MCPAdapter is reached as "randombit_flip". An MCP
+// server knows no tm-blob:// handles, so their content is put in here.
 func (s *mcpSubBackend) Execute(ctx context.Context, toolName string, params map[string]any) (*backend.ToolResult, error) {
+	params, err := backend.SendBlobParams(ctx, s.blobs, params)
+	if err != nil {
+		return backend.ParamErrorResult(err), nil
+	}
 	return s.adapter.Execute(ctx, s.subName+"_"+toolName, params)
 }
 

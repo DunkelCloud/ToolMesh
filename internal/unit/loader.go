@@ -186,7 +186,7 @@ func LoadUnit(ctx context.Context, dir, dadlDir string, creds credentials.Creden
 		}
 		switch e.Transport {
 		case transportMCPStdio, transportMCPHTTP:
-			subBackends[e.Name] = &mcpSubBackend{adapter: adapter, subName: e.Name}
+			subBackends[e.Name] = &mcpSubBackend{adapter: adapter, subName: e.Name, blobs: blobStore}
 		case transportREST:
 			rest, err := loadRESTSubBackend(dir, dadlDir, e, creds, owners, blobStore, logger)
 			if err != nil {

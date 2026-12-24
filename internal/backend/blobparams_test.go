@@ -16,12 +16,16 @@ package backend
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -48,7 +52,7 @@ func putBlobValue(t *testing.T, store *blob.Store, value string) string {
 // TestValidateToolParams_BlobValueShown pins that the arguments the
 // pre-execution gate and the audit trail get hold what a tm-blob handle
 // stands for: the value itself up to 4 KiB, a handle with size and digest
-// above that, and the broker URL for #url.
+// above that and for #url, behind which the API finds more than the URL.
 func TestValidateToolParams_BlobValueShown(t *testing.T) {
 	var got map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -89,8 +93,12 @@ func TestValidateToolParams_BlobValueShown(t *testing.T) {
 	if described.Size != int64(len(long)/4*3) || described.SHA256 != digest || !strings.HasPrefix(list[1].(string), longHandle+";") {
 		t.Errorf("described handle = %v, want size and digest of the blob after %q", list[1], longHandle)
 	}
-	if input["link"] != store.URL(id) {
-		t.Errorf("link = %v, want the broker URL", input["link"])
+	linkDigest, err := store.Digest(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (blob.HandleRef{ID: id, Fragment: blob.FragmentURL, Size: int64(len(jpegContent)), SHA256: linkDigest}).String(); input["link"] != want {
+		t.Errorf("link = %v, want %v", input["link"], want)
 	}
 	if args[testParamModel] == short {
 		t.Error("the arguments of the caller were changed in place")
@@ -170,8 +178,7 @@ func TestBlobParams_ContentOnlyInBody(t *testing.T) {
 }
 
 // TestBlobParams_TotalIsBounded pins that the handles of one call are
-// counted by occurrence against one limit, and that the call is refused by
-// their sizes, before any of them is read.
+// counted by occurrence against one limit.
 func TestBlobParams_TotalIsBounded(t *testing.T) {
 	a, store, _ := newBlobTestAdapter(t, testBaseURLExample)
 	id, _, err := store.Put(io.LimitReader(zeros{}, maxInlineBlobBytes), "application/octet-stream", time.Hour)
@@ -207,6 +214,158 @@ func TestBlobParams_TotalIsBounded(t *testing.T) {
 	a.maxBodySizes = map[string]int64{"1MB": 1 << 20}
 	if _, err := a.substituteBlobHandles(t.Context(), &tool, args(1)); err == nil || !strings.Contains(err.Error(), refusal) {
 		t.Errorf("one handle over max_body_size: err = %v, want the refusal", err)
+	}
+}
+
+// TestBlobParams_RefusedBeforeReading pins that a call with too many bytes is
+// refused by the sizes: its files are gone from the disk, and nobody notices.
+func TestBlobParams_RefusedBeforeReading(t *testing.T) {
+	dir := t.TempDir()
+	store, err := blob.NewStore(dir, "http://broker.local", slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := make([]any, 0, 5)
+	for range 5 {
+		id, _, err := store.Put(io.LimitReader(zeros{}, maxInlineBlobBytes), "application/octet-stream", time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		list = append(list, blob.Handle(id)+"#base64")
+	}
+	files, err := filepath.Glob(filepath.Join(dir, "*"))
+	if err != nil || len(files) != 5 {
+		t.Fatalf("files = %v, %v", files, err)
+	}
+	for _, f := range files {
+		if err := os.Remove(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, resolve := range []func(context.Context, *blob.Store, map[string]any) (map[string]any, error){ResolveBlobParams, SendBlobParams} {
+		if _, err := resolve(t.Context(), store, map[string]any{testParamInput: list}); err == nil || !strings.Contains(err.Error(), "expand to more than") {
+			t.Errorf("err = %v, want the refusal by size", err)
+		}
+	}
+}
+
+// TestBlobParams_ReadOnce pins that a file named many times is read once, and
+// that the values shown before the gate are bounded together: the rest stay
+// described handles.
+func TestBlobParams_ReadOnce(t *testing.T) {
+	dir := t.TempDir()
+	store, err := blob.NewStore(dir, "http://broker.local", slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := strings.Repeat("QUJD", 1000)
+	handle := putBlobValue(t, store, value)
+	const n = 100
+	list := make([]any, n)
+	for i := range list {
+		list[i] = handle
+	}
+	seen, err := ResolveBlobParams(t.Context(), store, map[string]any{testParamInput: list})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shown := 0
+	for _, v := range seen[testParamInput].([]any) {
+		if v == value {
+			shown++
+		} else if ref, err := blob.ParseHandleRef(v.(string)); err != nil || ref.SHA256 == "" {
+			t.Fatalf("value = %.80v, want a described handle", v)
+		}
+	}
+	if want := maxShownBlobTotal / len(value); shown != want {
+		t.Errorf("%d of %d values shown, want %d", shown, n, want)
+	}
+
+	// The value is known after the first use: the file may be gone.
+	bp := newBlobParams(store, false, maxInlineTotalBytes)
+	if _, err := bp.handle(t.Context(), handle, blobUse{inline: true}); err != nil {
+		t.Fatal(err)
+	}
+	files, _ := filepath.Glob(filepath.Join(dir, "*"))
+	for _, f := range files {
+		if err := os.Remove(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := bp.handle(t.Context(), handle, blobUse{inline: true}); err != nil || got != value {
+		t.Errorf("the second use: %.40q, %v, want the value read before", got, err)
+	}
+}
+
+// TestBlobParams_DataURLType pins that a data URL carries the media type of
+// the file and nothing else of the content type, which the caller wrote, and
+// that a described handle names it.
+func TestBlobParams_DataURLType(t *testing.T) {
+	a, store, _ := newBlobTestAdapter(t, testBaseURLExample)
+	for contentType, want := range map[string]string{"image/gif; name=secret": "image/gif", "a text of the caller": "application/octet-stream"} {
+		for _, size := range []int{3, 2 * maxShownBlobValue} {
+			id, _, err := store.Put(strings.NewReader(strings.Repeat("A", size)), contentType, time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seen, err := a.ValidateToolParams(t.Context(), "describe_image", map[string]any{testParamModel: blob.Handle(id) + "#dataurl"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := seen[testParamModel].(string)
+			if short := strings.HasPrefix(got, "data:"+want+";base64,QUFB"); short != (size == 3) || !short && !strings.HasSuffix(got, ";type="+want) {
+				t.Errorf("%q, %d bytes: the gate sees %.200s", contentType, size, got)
+			}
+			tool := a.spec.Backend.Tools["describe_image"]
+			if sent, err := a.substituteBlobHandles(t.Context(), &tool, seen); err != nil || !strings.HasPrefix(sent[testParamModel].(string), "data:"+want+";base64,QUFB") {
+				t.Errorf("%q, %d bytes: sent %.80v, %v", contentType, size, sent, err)
+			}
+		}
+	}
+}
+
+// TestWithScriptBlobs pins which files the script of a composite or unit
+// tool may send: those named by an argument as a whole, and those stored
+// while it ran, but none whose handle was hidden in a text.
+func TestWithScriptBlobs(t *testing.T) {
+	a, store, named := newBlobTestAdapter(t, testBaseURLExample)
+	hidden := putBlobValue(t, store, "main")
+	hiddenID := strings.TrimSuffix(strings.TrimPrefix(hidden, "tm-blob://"), "#base64")
+	time.Sleep(20 * time.Millisecond) // the clock of Windows is coarse
+	ctx := WithScriptBlobs(t.Context(), map[string]any{"a": " " + hidden, "b": []any{map[string]any{"c": blob.Handle(named)}}})
+	made := putBlobValue(t, store, "work")
+	tool := a.spec.Backend.Tools["describe_image"]
+	for handle, ok := range map[string]bool{hidden: false, blob.Handle(hiddenID) + "#url": false, made: true, blob.Handle(named) + "#base64": true} {
+		args := map[string]any{testParamModel: handle}
+		_, sendErr := a.substituteBlobHandles(ctx, &tool, args)
+		_, checkErr := a.ValidateToolParams(ctx, "describe_image", args)
+		if (sendErr == nil) != ok || (checkErr == nil) != ok {
+			t.Errorf("%s: %v, %v, want allowed = %v", handle, sendErr, checkErr, ok)
+		}
+	}
+	for id, ok := range map[string]bool{hiddenID: false, named: true} {
+		file, err := a.fetchFileURL(ctx, paramTypeFile, blob.Handle(id), maxUploadBytes)
+		if (err == nil) != ok {
+			t.Errorf("file %s: %v, want allowed = %v", id, err, ok)
+		}
+		if err == nil {
+			_ = file.Body.Close()
+		}
+	}
+	// The script of a composite works under this limit.
+	a.SetChildGuard(AllowAllChildGuard{})
+	a.spec.Backend.Composites = map[string]dadl.CompositeDef{"trim": {
+		Params: map[string]dadl.ParamDef{testParamModel: {Type: schemaTypeString}},
+		Code:   "await api.describe_image({model: params.model.trim()});", Timeout: "5s",
+	}}
+	res, err := a.Execute(t.Context(), "trim", map[string]any{testParamModel: " " + hidden})
+	if err != nil || !res.IsError || !strings.Contains(fmt.Sprint(res.Content), "not among the arguments") {
+		t.Errorf("a composite that trims a text to a handle: %+v, %v, want a refusal", res, err)
+	}
+	// A tool of a tool: what the outer one named stays allowed.
+	inner := WithScriptBlobs(ctx, map[string]any{})
+	if _, err := a.substituteBlobHandles(inner, &tool, map[string]any{testParamModel: blob.Handle(named) + "#base64"}); err != nil {
+		t.Errorf("a file the outer tool was given: %v", err)
 	}
 }
 

@@ -65,6 +65,7 @@ type blobEntry struct {
 	Size        int64
 	Filename    string // original upload filename; empty when none was provided
 	Owner       string // user the blob counts against in the quota; empty for none
+	StoredAt    time.Time
 	ExpiresAt   time.Time
 
 	sha256 string // hex digest of the content, set by the first Digest; guarded by Store.mu
@@ -76,6 +77,7 @@ type BlobInfo struct {
 	ContentType string
 	Size        int64
 	Filename    string // never empty: falls back to the on-disk name (<id>.<ext>)
+	StoredAt    time.Time
 	ExpiresAt   time.Time
 }
 
@@ -89,6 +91,7 @@ func (e *blobEntry) info(id string) *BlobInfo {
 		ContentType: e.ContentType,
 		Size:        e.Size,
 		Filename:    filename,
+		StoredAt:    e.StoredAt,
 		ExpiresAt:   e.ExpiresAt,
 	}
 }
@@ -196,6 +199,7 @@ func (s *Store) PutOwned(body io.Reader, contentType, filename, owner string, tt
 		Size:        n,
 		Filename:    filename,
 		Owner:       owner,
+		StoredAt:    time.Now(),
 		ExpiresAt:   time.Now().Add(ttl),
 	}
 	s.mu.Unlock()
@@ -252,7 +256,10 @@ func (s *Store) Digest(ctx context.Context, id string) (string, error) {
 		known = entry.sha256
 	}
 	s.mu.RUnlock()
-	if ok && known != "" && !time.Now().After(entry.ExpiresAt) {
+	if !ok || time.Now().After(entry.ExpiresAt) {
+		return "", fmt.Errorf("blob %q not found or expired", id)
+	}
+	if known != "" {
 		return known, nil
 	}
 	f, _, err := s.Open(id)

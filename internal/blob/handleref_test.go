@@ -35,6 +35,7 @@ func TestHandleRef_RoundTrip(t *testing.T) {
 		{HandleRef{ID: "0011"}, "tm-blob://0011"},
 		{HandleRef{ID: "0011", Fragment: FragmentURL}, "tm-blob://0011#url"},
 		{HandleRef{ID: "0011", Fragment: FragmentBase64, Size: 12, SHA256: digest}, "tm-blob://0011#base64;size=12;sha256=" + digest},
+		{HandleRef{ID: "0011", Fragment: FragmentDataURL, Size: 12, SHA256: digest, Type: "image/svg+xml"}, "tm-blob://0011#dataurl;size=12;sha256=" + digest + ";type=image/svg+xml"},
 	} {
 		if got := tc.ref.String(); got != tc.want {
 			t.Errorf("String() = %q, want %q", got, tc.want)
@@ -60,6 +61,9 @@ func TestParseHandleRef_Malformed(t *testing.T) {
 		"tm-blob://0011#base64;size=x;sha256=" + digest,
 		"tm-blob://0011#base64;size=1;sha256=" + digest[2:],
 		"tm-blob://0011#base64;size=1;sha256=" + digest + "zz",
+		"tm-blob://0011#base64;size=1;sha256=" + digest + ";type=image/gif",
+		"tm-blob://0011#dataurl;size=1;sha256=" + digest,
+		"tm-blob://0011#dataurl;size=1;sha256=" + digest + ";type=some text",
 	} {
 		if ref, err := ParseHandleRef(s); err == nil {
 			t.Errorf("ParseHandleRef(%q) = %+v, want an error", s, ref)
@@ -94,5 +98,24 @@ func TestStore_Digest(t *testing.T) {
 	}
 	if got, err := s.Digest(t.Context(), id); err == nil {
 		t.Errorf("Digest of a deleted blob = %q, want an error", got)
+	}
+}
+
+// TestMediaType pins that a content type, which whoever stores a file writes,
+// is taken for a request without parameters and only in its usual form.
+func TestMediaType(t *testing.T) {
+	for in, want := range map[string]string{
+		"image/gif":                 "image/gif",
+		"Text/Plain; charset=utf-8": "text/plain",
+		"application/vnd.openxmlformats-officedocument.wordprocessingml.document": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+		"":                                 defaultContentType,
+		"any text":                         defaultContentType,
+		"a/b c":                            defaultContentType,
+		"text/plain,x":                     defaultContentType,
+		"text/" + strings.Repeat("a", 200): defaultContentType,
+	} {
+		if got := MediaType(in); got != want {
+			t.Errorf("MediaType(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

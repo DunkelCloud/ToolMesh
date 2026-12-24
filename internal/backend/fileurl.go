@@ -134,7 +134,7 @@ func (a *RESTAdapter) writeFileURLPart(ctx context.Context, writer *multipart.Wr
 // same-host paths inside the allowed upload directory.
 func (a *RESTAdapter) fetchFileURL(ctx context.Context, paramName, rawURL string, maxBody int64) (*fetchedFile, error) {
 	if blob.IsHandle(rawURL) {
-		return a.openBlobHandle(paramName, rawURL, maxBody)
+		return a.openBlobHandle(ctx, paramName, rawURL, maxBody)
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil {

@@ -16,10 +16,14 @@ for the full narrative and details.
 - Policies and the audit log see the value a `tm-blob://` handle with
   `#base64` or `#dataurl` stands for, not the handle: ToolMesh puts it into
   the arguments before the argument check and the pre-execution gate. For a
-  value longer than 4 KiB they see the handle with the size and SHA-256 of
-  the file, and the request carries exactly that file. In path, query and
-  header parameters these two formats are refused now, and the handles of
-  one call together may expand to 50 MB or the tool's `max_body_size`. See
+  value longer than 4 KiB, and for `#url`, they see the handle with the size
+  and SHA-256 of the file, and the request carries exactly that file. In
+  path, query and header parameters `#base64` and `#dataurl` are refused
+  now, a data URL carries the media type of the file without parameters, and
+  the handles of one call together may expand to 50 MB or the tool's
+  `max_body_size`. The script of a composite or unit tool may send the files
+  its arguments name with a handle of their own, not those whose handle it
+  takes out of a longer text. See
   [File handles in tool arguments](docs/configuration.md#file-handles-in-tool-arguments).
 - **Behavior change:** `upload_file` and `create_upload_url` go through
   authorization, the gate policies and the audit trail like the tools of a

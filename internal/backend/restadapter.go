@@ -3148,7 +3148,7 @@ func (a *RESTAdapter) executeComposite(ctx context.Context, name string, comp *d
 		return value, nil
 	}
 
-	result, err := composite.Execute(ctx, comp, name, toolNames, executor, params)
+	result, err := composite.Execute(WithScriptBlobs(ctx, params), comp, name, toolNames, executor, params)
 	if err != nil {
 		a.logger.WarnContext(ctx, "composite execution failed",
 			"backend", a.spec.Backend.Name,

@@ -125,6 +125,13 @@ Buckets are tuned to typical REST-backend latencies:
 | `backend` | See above.                                                          |
 | `tool`    | See above.                                                          |
 
+### `toolmesh_audit_write_failures_total` (counter)
+
+Audit entries a store could not record. It has no labels and exists from the
+start, at zero. A call is answered all the same when its entry cannot be
+written, and the log names the entry (`failed to record audit entry`), so any
+increase deserves an alert.
+
 ### `toolmesh_codemode_scripts_total` (counter)
 
 `execute_code` scripts by how they ended. All three series exist from the
@@ -281,6 +288,9 @@ sum by (backend, reason) (increase(toolmesh_codemode_swallowed_errors_total[14d]
 
 # Scripts by outcome over the same range, the base for the counts above
 sum by (outcome) (increase(toolmesh_codemode_scripts_total[14d]))
+
+# Audit entries lost in the last hour
+increase(toolmesh_audit_write_failures_total[1h]) > 0
 
 # Credential store refresh overdue: last success more than two intervals back
 # (here an interval of one hour)

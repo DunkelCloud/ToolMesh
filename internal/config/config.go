@@ -121,6 +121,10 @@ type Config struct {
 	// Audit
 	AuditStore         string // "log" (default) | "sqlite" | both, comma-separated: "log,sqlite"
 	AuditRetentionDays int    // AUDIT_RETENTION_DAYS, default 90, sqlite only
+	// AuditPolicySnapshots makes audit entries hold a response that a policy
+	// changed before and after the change, unmasked. AUDIT_POLICY_SNAPSHOTS, default
+	// false.
+	AuditPolicySnapshots bool
 
 	// Execution timeout (seconds)
 	ExecTimeout int // TOOLMESH_EXEC_TIMEOUT, default 120
@@ -381,6 +385,7 @@ func Load() (*Config, error) {
 		RootRedirect:            envStr("TOOLMESH_ROOT_REDIRECT", ""),
 		AuditStore:              envStr("AUDIT_STORE", auditStoreLog),
 		AuditRetentionDays:      envInt("AUDIT_RETENTION_DAYS", 90),
+		AuditPolicySnapshots:    envBool("AUDIT_POLICY_SNAPSHOTS", false),
 		ExecTimeout:             envInt("TOOLMESH_EXEC_TIMEOUT", envInt("TOOLMESH_ACTIVITY_TIMEOUT", 120)),
 		CodeTimeout:             envInt("TOOLMESH_CODE_TIMEOUT", 120),
 		OpenFGAAPIURL:           envStr("OPENFGA_API_URL", "http://localhost:8080"),

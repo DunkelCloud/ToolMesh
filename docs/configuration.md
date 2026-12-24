@@ -456,6 +456,7 @@ A registration is refused with `400` when its `client_name` is longer than 256 b
 |----------|---------|-------------|
 | `AUDIT_STORE` | `log` | Audit store: `log` (structured slog output, write-only), `sqlite` (append-only SQLite database in `data/audit.db`, queryable), or both, comma-separated: `log,sqlite` |
 | `AUDIT_RETENTION_DAYS` | `90` | Retention period in days for the sqlite store — entries older than this are automatically deleted |
+| `AUDIT_POLICY_SNAPSHOTS` | `false` | Record a response that a policy changed before and after the change, in full |
 
 With `log,sqlite` every entry goes to both: the log line keeps reaching a
 log pipeline such as Graylog, and the database answers queries, such as
@@ -470,6 +471,34 @@ cannot: for kit grants the approver, the grant id and the kit, and for a
 request the reason and the duration asked for (`ttl_requested`); for a call
 the kits the caller held (`held_kits`), and for a denial the kits that would
 have allowed it (`remedy_kits`).
+
+**What an entry holds.** Only the `sqlite` store keeps the parameters of a
+call. The value of a parameter whose name says that it is a secret
+(`password`, `client_secret`, `x-api-key`, `access_token` and the like) is
+`[REDACTED]`, also inside objects and lists. A text over 4 KiB is cut to its
+start, its size and its SHA-256 digest, and an entry keeps at most 64 KiB of
+parameters; of a call that authorization denied, 512 bytes of a text and
+4 KiB in all.
+
+**When it is written.** The entry of a call is written when the call has
+ended, also when the caller has closed the connection by then or the
+`execute_code` run it belongs to is over. At a shutdown, calls in flight have
+10 seconds to end. The lines of the `log` store have the level `INFO` and are
+written at every `LOG_LEVEL`. When a store cannot write an entry, the call is
+answered all the same: ToolMesh logs the failure and counts it in
+`toolmesh_audit_write_failures_total` (see [metrics.md](metrics.md)).
+
+**Changes by policies.** When a [policy](#gate-policies) changes the
+parameters or the response, the entry names the policy, the phase and what it
+changed (`params` or `response.content`). The `log` store writes this as a
+line `audit.policy_modification`. Changed parameters are recorded before and
+after the change, redacted and cut as above. Of a changed response the entry
+has the size before and after the change and the SHA-256 digest of what the
+policy left. What stood there before is not recorded, since it is what a
+masking policy keeps from being passed on. To check a new policy, set
+`AUDIT_POLICY_SNAPSHOTS=true`: entries then hold both texts of a changed
+response in full (`before` and `after`). The security posture summary at
+startup lists the setting while it is on.
 
 ## Authorization
 
@@ -1145,7 +1174,7 @@ A policy sees one object, `ctx`:
 | `ctx.phase` | `"pre"` or `"post"` |
 | `ctx.tool` | The tool's full name, `<backend>_<tool>`, or `upload_file` or `create_upload_url` |
 | `ctx.toolAccess` | The tool's DADL `access` classification; `""` without one; `write` for `upload_file` and `create_upload_url` |
-| `ctx.params` | The parameters. Changes made in the pre-execution phase reach the backend and are recorded in the audit entry |
+| `ctx.params` | The parameters. Changes made in the pre-execution phase reach the backend, and the audit entry [says so](#audit) |
 | `ctx.user` | The caller: `userId`, `companyId`, `roles`, `plan`, `authenticated`, `callerId`, `callerName`, `callerClass` |
 | `ctx.response` | The result, in the post-execution phase; changes to `content` reach the caller and are recorded. `null` in the pre-execution phase |
 | `ctx.kits` | The kits the caller holds, whole or in part, by name; an empty array without any |
@@ -2902,7 +2931,7 @@ When troubleshooting a specific backend, set `DEBUG_BACKENDS` and `DEBUG_FILE` t
 ```bash
 DEBUG_BACKENDS=github
 DEBUG_FILE=debug.log
-LOG_LEVEL=error          # keep stdout quiet, debug goes to the file
+LOG_LEVEL=error          # keep stdout quiet but for the audit lines, debug goes to the file
 ```
 
 The `./data` directory is typically volume-mounted to the host, so the debug file is directly accessible without `docker cp`.

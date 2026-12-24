@@ -22,8 +22,8 @@ import (
 	"math"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
+	"github.com/DunkelCloud/ToolMesh/internal/audit"
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 	"github.com/DunkelCloud/ToolMesh/internal/executor"
@@ -292,7 +292,7 @@ func (c *codeRun) backendTool(sn, cn string, toolParams map[string]any) codeRepl
 				map[string]any{
 					logKeyTool:      cn,
 					outcomeError:    text,
-					resultKeyParams: listedParams(toolParams),
+					resultKeyParams: audit.ShownParams(toolParams, listedParams),
 				},
 				r.toolError(sn, cn, toolerr.New(dadl.ErrCodeInvalidInput, text)),
 				failedCall{r.backendLabel(cn), metrics.SwallowedCoercion},
@@ -316,7 +316,7 @@ func (c *codeRun) backendTool(sn, cn string, toolParams map[string]any) codeRepl
 		entry := map[string]any{
 			logKeyTool:      cn,
 			outcomeError:    err.Error(),
-			resultKeyParams: listedParams(toolParams),
+			resultKeyParams: audit.ShownParams(toolParams, listedParams),
 		}
 		addNotice(entry, te.SetupHelp)
 		return c.failCall(
@@ -348,7 +348,7 @@ func (c *codeRun) backendTool(sn, cn string, toolParams map[string]any) codeRepl
 		c.results = append(c.results, map[string]any{
 			logKeyTool:      cn,
 			outcomeError:    "not executed: hint proof for " + hintBackend + " missing or expired",
-			resultKeyParams: listedParams(toolParams),
+			resultKeyParams: audit.ShownParams(toolParams, listedParams),
 		})
 		// An interrupt, not an exception: a script cannot catch it, so the
 		// run ends here whatever the script does with errors, and the
@@ -377,7 +377,7 @@ func (c *codeRun) backendTool(sn, cn string, toolParams map[string]any) codeRepl
 	}
 	if result.IsError {
 		addNotice(entry, result.SetupHelp)
-		entry[resultKeyParams] = listedParams(toolParams)
+		entry[resultKeyParams] = audit.ShownParams(toolParams, listedParams)
 		te := r.toolError(sn, cn, backend.ToolErrorOf(result))
 		te.Result = errorResultObject(result)
 		return c.failCall(
@@ -412,7 +412,7 @@ func (c *codeRun) metaTool(mn string, mfn metaTool, params map[string]any) codeR
 	result := mfn(c.ctx, params)
 	entry := map[string]any{logKeyTool: mn, resultKeyResult: result}
 	if result == nil || result.IsError {
-		entry[resultKeyParams] = listedParams(params)
+		entry[resultKeyParams] = audit.ShownParams(params, listedParams)
 		te := backend.ToolErrorOf(result)
 		if te == nil {
 			te = toolerr.New(toolerr.CodeToolError, "the tool gave no result")
@@ -608,82 +608,6 @@ func plainValue(v any) any {
 	return plainValue(generic)
 }
 
-// maxListedText is how much of a text argument the listing of a failed call
-// keeps, in bytes.
-const maxListedText = 4096
-
-// maxListedValues is how many values the listing of a failed call keeps of
-// its arguments.
-const maxListedValues = 10000
-
-// listedParams is the arguments of a failed call as its listing shows them:
-// secrets redacted, a long text cut to its start and its length, and no more
-// than maxListedValues values, the rest replaced by a note.
-func listedParams(params map[string]any) map[string]any {
-	sanitized := executor.SanitizeParams(params)
-	if sanitized == nil {
-		return nil
-	}
-	c := &clipper{left: maxListedValues}
-	out := make(map[string]any, min(len(sanitized), maxListedValues))
-	for _, k := range slices.Sorted(maps.Keys(sanitized)) {
-		if c.left <= 0 {
-			out[elidedKey] = c.elided(len(sanitized) - len(out))
-			break
-		}
-		out[k] = c.clip(sanitized[k])
-	}
-	return out
-}
-
-// elidedKey is the member of a listed object that stands for the members
-// the listing leaves out.
-const elidedKey = "…"
-
-// clipper clips listed values and counts how many may still be kept.
-type clipper struct {
-	left int
-}
-
-// elided is the note for n values left out.
-func (c *clipper) elided(n int) string {
-	return fmt.Sprintf("… (%d more not listed)", n)
-}
-
-// clip is v with a text longer than maxListedText cut short, and with values
-// past the clipper's count left out.
-func (c *clipper) clip(v any) any {
-	c.left--
-	switch x := v.(type) {
-	case string:
-		if len(x) <= maxListedText {
-			return x
-		}
-		cut := maxListedText
-		for cut > 0 && !utf8.RuneStart(x[cut]) {
-			cut--
-		}
-		return x[:cut] + fmt.Sprintf("… (%d bytes)", len(x))
-	case map[string]any:
-		out := make(map[string]any, min(len(x), max(c.left, 0)+1))
-		for _, k := range slices.Sorted(maps.Keys(x)) {
-			if c.left <= 0 {
-				out[elidedKey] = c.elided(len(x) - len(out))
-				break
-			}
-			out[k] = c.clip(x[k])
-		}
-		return out
-	case []any:
-		out := make([]any, 0, min(len(x), max(c.left, 0)+1))
-		for _, item := range x {
-			if c.left <= 0 {
-				out = append(out, c.elided(len(x)-len(out)))
-				break
-			}
-			out = append(out, c.clip(item))
-		}
-		return out
-	}
-	return v
-}
+// listedParams bounds the arguments of a call that the listing of a run
+// shows.
+var listedParams = audit.ParamLimit{Text: 4 << 10, Total: 128 << 10, Values: 10000}

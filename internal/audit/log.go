@@ -16,7 +16,10 @@ package audit
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
+	"time"
 )
 
 func init() {
@@ -33,8 +36,14 @@ const (
 	ConfigDataDir = "data_dir"
 )
 
-// LogStore implements AuditStore by writing structured log entries via slog.
-// It is the default store — zero dependencies, write-only.
+// logKeyTool is the attribute of a log line that names the tool.
+const logKeyTool = "tool"
+
+// LogStore implements AuditStore by writing structured log entries to the
+// handler of the default logger. It is the default store — zero
+// dependencies, write-only. The lines have the level INFO and are written at
+// every LOG_LEVEL: the level chooses what the program says about itself, not
+// whether calls are recorded.
 type LogStore struct{}
 
 // NewLogStore creates a new LogStore.
@@ -42,8 +51,10 @@ func NewLogStore() *LogStore {
 	return &LogStore{}
 }
 
-// Record writes an audit entry as a structured slog.Info message.
-func (s *LogStore) Record(_ context.Context, entry AuditEntry) error {
+// Record writes an audit entry as structured log lines.
+func (s *LogStore) Record(ctx context.Context, entry AuditEntry) error {
+	entry = entry.bounded()
+	w := lineWriter{ctx: ctx, handler: slog.Default().Handler()}
 	attrs := []any{
 		"trace_id", entry.TraceID,
 		"timestamp", entry.Timestamp,
@@ -52,7 +63,7 @@ func (s *LogStore) Record(_ context.Context, entry AuditEntry) error {
 		"caller_id", entry.CallerID,
 		"caller_name", entry.CallerName,
 		"caller_class", entry.CallerClass,
-		"tool", entry.Tool,
+		logKeyTool, entry.Tool,
 		"duration_ms", entry.DurationMs,
 		"status", entry.Status,
 		"backend", entry.Backend,
@@ -77,42 +88,63 @@ func (s *LogStore) Record(_ context.Context, entry AuditEntry) error {
 		attrs = append(attrs, "metadata", entry.Metadata)
 	}
 
-	slog.Info("audit", attrs...)
+	w.write("audit", attrs...)
 
 	// Log child events for composite tools.
 	for _, child := range entry.ChildEvents {
 		childAttrs := []any{
 			"parent_trace_id", entry.TraceID,
-			"tool", child.Tool,
+			logKeyTool, child.Tool,
 			"duration_ms", child.DurationMs,
 			"status", child.Status,
 		}
 		if child.Error != "" {
 			childAttrs = append(childAttrs, "error", child.Error)
 		}
-		slog.Info("audit.child", childAttrs...)
+		w.write("audit.child", childAttrs...)
 	}
 
 	// Emit one dedicated audit.policy_modification line per recorded
-	// before/after pair. Done only when the policy actually changed the
+	// modification. Done only when the policy actually changed the
 	// data — an unchanged tool call produces zero modification events,
 	// so the presence of "audit.policy_modification" in the log stream
 	// is itself the proof that a mutation occurred.
 	for _, mod := range entry.Modifications {
-		slog.Info("audit.policy_modification",
+		modAttrs := []any{
 			"trace_id", entry.TraceID,
-			"tool", entry.Tool,
+			logKeyTool, entry.Tool,
 			"user_id", entry.UserID,
 			"caller_id", entry.CallerID,
 			"policy", mod.Policy,
 			"phase", mod.Phase,
 			"target", mod.Target,
-			"before", string(mod.Before),
-			"after", string(mod.After),
-		)
+		}
+		if mod.AfterSHA256 != "" {
+			modAttrs = append(modAttrs, "before_bytes", mod.BeforeBytes, "after_bytes", mod.AfterBytes, "after_sha256", mod.AfterSHA256)
+		}
+		if len(mod.Before) > 0 || len(mod.After) > 0 {
+			modAttrs = append(modAttrs, "before", string(mod.Before), "after", string(mod.After))
+		}
+		w.write("audit.policy_modification", modAttrs...)
 	}
 
-	return nil
+	return errors.Join(w.errs...)
+}
+
+// lineWriter hands log lines to a handler without asking it for the level.
+type lineWriter struct {
+	ctx     context.Context
+	handler slog.Handler
+	errs    []error
+}
+
+// write writes one line and keeps the error of a line that was not written.
+func (w *lineWriter) write(msg string, attrs ...any) {
+	rec := slog.NewRecord(time.Now(), slog.LevelInfo, msg, 0)
+	rec.Add(attrs...)
+	if err := w.handler.Handle(w.ctx, rec); err != nil {
+		w.errs = append(w.errs, fmt.Errorf("audit log: write the line %q: %w", msg, err))
+	}
 }
 
 // Query is not supported by the log store — it is write-only.

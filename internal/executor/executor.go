@@ -71,6 +71,9 @@ type Executor struct {
 	kitHolder KitHolder
 	// watcher follows how calls end; nil when nobody does.
 	watcher CallWatcher
+	// policySnapshots makes audit entries hold what a policy changed, see
+	// RecordPolicySnapshots.
+	policySnapshots bool
 	// now dates hint proofs; nil means the wall clock (see SetClock).
 	now func() time.Time
 }
@@ -95,6 +98,20 @@ type CallWatcher interface {
 
 // SetCallWatcher makes the executor report how calls end to w.
 func (e *Executor) SetCallWatcher(w CallWatcher) { e.watcher = w }
+
+// RecordPolicySnapshots makes audit entries hold a response that a policy
+// changed before and after the change, and not only that it did.
+// Call it before the executor serves calls.
+func (e *Executor) RecordPolicySnapshots() { e.policySnapshots = true }
+
+// recordedModifications is the modifications as an audit entry holds them.
+func (e *Executor) recordedModifications(mods []audit.PolicyModification) []audit.PolicyModification {
+	out := make([]audit.PolicyModification, len(mods))
+	for i, mod := range mods {
+		out[i] = mod.Recorded(e.policySnapshots)
+	}
+	return out
+}
 
 // setupHelp returns the note of the call watcher for a failed call.
 func (e *Executor) setupHelp(backendName string, class toolerr.Class) string {
@@ -303,7 +320,7 @@ func (e *Executor) execute(ctx context.Context, req ExecuteToolRequest, builtin 
 		ToolAccess:  toolAccess,
 		Backend:     audited,
 	}
-	auditParams(&entry, builtin, req.Params)
+	auditParams(&entry, builtin, req.Params, audit.EntryParams)
 	e.logger.DebugContext(ctx, "executor pipeline start",
 		"tool", req.ToolName,
 		"params", entry.Params,
@@ -342,6 +359,9 @@ func (e *Executor) execute(ctx context.Context, req ExecuteToolRequest, builtin 
 			)
 			entry.DurationMs = time.Since(start).Milliseconds()
 			entry.Status = statusDenied
+			// The caller has no right to the tool, so what it sent does not
+			// fill the audit trail.
+			auditParams(&entry, builtin, req.Params, audit.DeniedParams)
 			if len(kits) > 0 {
 				addMetadata(&entry, metaRemedyKits, strings.Join(kits, ","))
 			}
@@ -409,7 +429,7 @@ func (e *Executor) execute(ctx context.Context, req ExecuteToolRequest, builtin 
 		// The audit entry records them too; a policy's change to them is
 		// recorded in its modifications.
 		req.Params = effective
-		auditParams(&entry, nil, effective)
+		auditParams(&entry, nil, effective, audit.EntryParams)
 	}
 
 	// Step 3: Pre-execution gate — validate tool + params before calling backend
@@ -449,12 +469,12 @@ func (e *Executor) execute(ctx context.Context, req ExecuteToolRequest, builtin 
 			return backend.RefusalResult(toolerr.CodeGateRejected, traceID, msg), nil
 		}
 		if len(pre.Modifications) > 0 {
-			entry.Modifications = append(entry.Modifications, pre.Modifications...)
+			entry.Modifications = append(entry.Modifications, e.recordedModifications(pre.Modifications)...)
 			if builtin != nil {
 				// What the entry says about the call holds for the
 				// arguments the tool gets.
 				shown := entry.Params
-				auditParams(&entry, builtin, req.Params)
+				auditParams(&entry, builtin, req.Params, audit.EntryParams)
 				entry.Params = shown
 			}
 		}
@@ -552,7 +572,7 @@ func (e *Executor) execute(ctx context.Context, req ExecuteToolRequest, builtin 
 				fmt.Sprintf("Gate rejected (post-execution): %s", err)), nil
 		}
 		if len(post.Modifications) > 0 {
-			entry.Modifications = append(entry.Modifications, post.Modifications...)
+			entry.Modifications = append(entry.Modifications, e.recordedModifications(post.Modifications)...)
 		}
 		e.logger.DebugContext(ctx, "gate post-execution passed", "tool", req.ToolName)
 	}
@@ -669,9 +689,8 @@ func (e *Executor) CheckChild(ctx context.Context, toolName string, params map[s
 // success or a failure that fits none. A call of a built-in tool is counted
 // as such: it says nothing about a backend.
 // By design, audit recording failures do not block the tool response — availability
-// is prioritized over auditability. The error is logged so operators can detect
-// audit store issues. For strict audit requirements, configure an external audit
-// pipeline or monitor for these log entries.
+// is prioritized over auditability. The error is logged, and main counts it as
+// a metric (audit.CountFailures), so operators can alert on audit store issues.
 func (e *Executor) recordCall(ctx context.Context, entry audit.AuditEntry, class toolerr.Class, builtin bool) {
 	if e.audit != nil {
 		if err := e.audit.Record(ctx, entry); err != nil {
@@ -741,40 +760,6 @@ func redactErrorResult(result *backend.ToolResult) {
 			result.Metadata[key] = urlredact.Text(text)
 		}
 	}
-}
-
-// sensitiveParamNames is the set of parameter name patterns that should be redacted in audit logs.
-var sensitiveParamNames = map[string]bool{
-	paramPassword:   true,
-	"secret":        true,
-	"token":         true,
-	"api_key":       true,
-	"apikey":        true,
-	"access_token":  true,
-	"refresh_token": true,
-	"authorization": true,
-	"credential":    true,
-	"private_key":   true,
-}
-
-// SanitizeParams returns a copy of params with the values of secret-looking
-// names (password, token, api_key, ...) replaced by "[REDACTED]". It serves
-// the audit trail and every other place a call's arguments are shown. The
-// copy is a map of its own also when params is empty: a policy that changes
-// the call's arguments in place does not change the copy.
-func SanitizeParams(params map[string]any) map[string]any {
-	if params == nil {
-		return nil
-	}
-	sanitized := make(map[string]any, len(params))
-	for k, v := range params {
-		if sensitiveParamNames[strings.ToLower(k)] {
-			sanitized[k] = "[REDACTED]"
-		} else {
-			sanitized[k] = v
-		}
-	}
-	return sanitized
 }
 
 // FilterAuthorizedTools filters a list of tools to only those the caller is

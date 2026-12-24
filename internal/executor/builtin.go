@@ -59,15 +59,15 @@ func (e *Executor) ExecuteBuiltin(ctx context.Context, tool *BuiltinTool, params
 	return e.execute(ctx, ExecuteToolRequest{ToolName: tool.Name, Params: params}, tool)
 }
 
-// auditParams sets the arguments of the audit entry, and for a built-in
-// tool the metadata that describes them.
-func auditParams(entry *audit.AuditEntry, builtin *BuiltinTool, params map[string]any) {
+// auditParams sets the arguments of the audit entry within limit, and for a
+// built-in tool the metadata that describes them.
+func auditParams(entry *audit.AuditEntry, builtin *BuiltinTool, params map[string]any, limit audit.ParamLimit) {
 	if builtin == nil || builtin.Audit == nil {
-		entry.Params = SanitizeParams(params)
+		entry.Params = audit.ShownParams(params, limit)
 		return
 	}
 	shown, metadata := builtin.Audit(params)
-	entry.Params = SanitizeParams(shown)
+	entry.Params = audit.ShownParams(shown, limit)
 	for key, value := range metadata {
 		addMetadata(entry, key, value)
 	}

@@ -31,6 +31,9 @@ import (
 const (
 	defaultRetentionDays = 90
 	cleanupInterval      = 24 * time.Hour
+	// recordTimeout bounds the write of one entry, the wait for the entries
+	// before it included.
+	recordTimeout = 10 * time.Second
 )
 
 func init() {
@@ -57,6 +60,10 @@ type SQLiteStore struct {
 	db            *sql.DB
 	retentionDays int
 	done          chan struct{}
+	// writing holds one token: SQLite takes one writer at a time, and
+	// writers that wait in the database instead of here give up with
+	// "database is locked" when there are many.
+	writing chan struct{}
 }
 
 // NewSQLiteStore creates a new SQLiteStore, initializes the schema, and starts
@@ -77,6 +84,7 @@ func NewSQLiteStore(dataDir string, retentionDays int) (*SQLiteStore, error) {
 		db:            db,
 		retentionDays: retentionDays,
 		done:          make(chan struct{}),
+		writing:       make(chan struct{}, 1),
 	}
 
 	// Run initial cleanup and start background goroutine.
@@ -153,7 +161,14 @@ func ensureColumn(db *sql.DB, column, definition string) error {
 // Record persists a single audit entry to SQLite. A field without a JSON
 // encoding as it stands, such as a NaN number among the parameters, is
 // written lossy (see lossyJSON) instead of failing the entry.
+//
+// The entry is written also when ctx has ended: a caller that closes the
+// connection after its call reached the API does not keep the call out of
+// the audit trail. recordTimeout bounds the write instead.
 func (s *SQLiteStore) Record(ctx context.Context, entry AuditEntry) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+	defer cancel()
+	entry = entry.bounded()
 	var paramsJSON, childJSON, metaJSON, modsJSON []byte
 
 	if len(entry.Params) > 0 {
@@ -169,6 +184,12 @@ func (s *SQLiteStore) Record(ctx context.Context, entry AuditEntry) error {
 		modsJSON = lossyJSON(entry.Modifications)
 	}
 
+	select {
+	case s.writing <- struct{}{}:
+		defer func() { <-s.writing }()
+	case <-ctx.Done():
+		return fmt.Errorf("audit sqlite: insert: waiting for the entries before it: %w", ctx.Err())
+	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO audit_events (
 			trace_id, timestamp, user_id, company_id, caller_id, caller_name, caller_class,
@@ -291,6 +312,8 @@ func (s *SQLiteStore) Healthy(ctx context.Context) error {
 }
 
 func (s *SQLiteStore) cleanup(ctx context.Context) error {
+	s.writing <- struct{}{}
+	defer func() { <-s.writing }()
 	cutoff := time.Now().AddDate(0, 0, -s.retentionDays).UTC().Format(time.RFC3339Nano)
 	_, err := s.db.ExecContext(ctx, "DELETE FROM audit_events WHERE timestamp < ?", cutoff)
 	if err != nil {

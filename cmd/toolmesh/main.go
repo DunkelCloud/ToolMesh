@@ -418,6 +418,7 @@ func main() {
 		logger.Error("failed to create audit store", "type", cfg.AuditStore, "error", err)
 		os.Exit(1)
 	}
+	auditStore = audit.CountFailures(auditStore, metricsReg.RecordAuditFailure)
 	logger.Info("audit store initialized", "type", cfg.AuditStore)
 	if authzEngine.authorizer == nil {
 		recordAuthzDisabled(ctx, auditStore, cfg, logger)
@@ -426,6 +427,9 @@ func main() {
 	// Initialize executor
 	execTimeout := time.Duration(cfg.ExecTimeout) * time.Second
 	exec := executor.New(authzEngine.authorizer, credStore, compositeBackend, gatePipeline, auditStore, execTimeout, logger, tc, metricsReg)
+	if cfg.AuditPolicySnapshots {
+		exec.RecordPolicySnapshots()
+	}
 
 	exec.SetCallWatcher(calls)
 
@@ -707,8 +711,11 @@ func main() {
 	go tc.Run(ctx)
 	go calls.Run(ctx)
 
-	// Graceful shutdown
+	// Graceful shutdown. drained is closed when the calls in flight are done
+	// or their time is up.
+	drained := make(chan struct{})
 	go func() {
+		defer close(drained)
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 		<-sigCh
@@ -766,6 +773,9 @@ func main() {
 		logger.Error("credentials page listener shutdown error", "error", err)
 	}
 	pageCancel()
+	// Calls in flight get their time as well: a process that ends here cuts
+	// them off, and leaves no audit entry of what they did.
+	<-drained
 	calls.Save()
 
 	logger.Info("ToolMesh stopped")

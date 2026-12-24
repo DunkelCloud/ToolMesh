@@ -35,6 +35,24 @@ for the full narrative and details.
   not only a `sigv4` session token in an error answer. Downloaded files stay
   as sent. See
   [Requests to REST backends](docs/configuration.md#requests-to-rest-backends).
+- The audit trail records more of what happened and less of what it must not
+  hold:
+  - A call is recorded also when the caller closed the connection before it
+    ended, or when the `execute_code` run it belongs to was over. Calls that
+    end at the same time no longer push each other's entries out of the
+    `sqlite` store, and a shutdown gives the calls in flight their 10 seconds.
+  - The lines of the `log` store are written at every `LOG_LEVEL`. Until now
+    `LOG_LEVEL=warn` and `error` switched the audit log off.
+  - An entry about a response that a policy changed has the sizes before and
+    after the change and a digest of the result instead of both texts. A masking policy no longer
+    puts what it masks into the audit trail. `AUDIT_POLICY_SNAPSHOTS=true`
+    records both texts, for checking a new policy.
+  - Secrets among the parameters are redacted by the last words of their name
+    (`client_secret`, `new_password`, `x-api-key`) and also inside objects and
+    lists. Long parameters are cut to their start, size and digest, and those
+    of a denied call are kept in short form.
+  - Entries that could not be written are counted in the new metric
+    `toolmesh_audit_write_failures_total`.
 - When patterns of two classes in `caller-classes.yaml` match a caller, the
   most exact one decides: an exact match before a wildcard, and the longest
   wildcard before a shorter one. Until now the class could differ from request

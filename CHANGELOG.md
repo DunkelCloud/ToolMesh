@@ -35,6 +35,13 @@ for the full narrative and details.
   not only a `sigv4` session token in an error answer. Downloaded files stay
   as sent. See
   [Requests to REST backends](docs/configuration.md#requests-to-rest-backends).
+- What a caller can make ToolMesh keep and search is bounded: a tool name in
+  `tools/call` has the form the MCP specification gives it (at most 128
+  characters of `A-Z a-z 0-9 _ - .`) or is refused, a name no backend lists
+  is counted in the metrics under `tool="unlisted"`, and a discovery query
+  has at most 500 bytes. An `execute_code` script may call
+  `toolmesh.discover()` and `toolmesh.describe()` 100 times together, and a
+  search ends with the run.
 - An installation counts as upgraded from a version without authorization,
   and gets the preset `open`, only when the data directory holds
   `oauth-state.json` or `audit.db` of an earlier run (or

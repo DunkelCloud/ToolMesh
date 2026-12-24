@@ -36,6 +36,12 @@ import (
 // either configuration.
 const AnyTool = "*"
 
+// UnlistedTool is the "tool" label of a call whose tool name no backend
+// lists. The caller chooses that name, and a series is never removed: a
+// label of its own for each would let a caller fill the memory of the
+// process and the metrics endpoint.
+const UnlistedTool = "unlisted"
+
 // Values of the "outcome" label on toolmesh_codemode_scripts_total: how an
 // execute_code script ended.
 const (

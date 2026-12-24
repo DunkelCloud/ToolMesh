@@ -185,6 +185,18 @@ func (h *Handler) codeOnError() string {
 	return h.codeRunner.OnError()
 }
 
+// listsTool reports whether a backend has a tool with this name. The name of
+// an MCP server's tool may have characters the MCP specification does not
+// allow.
+func (h *Handler) listsTool(name string) bool {
+	lookup, ok := h.backend.(backend.ToolMetadataLookup)
+	if !ok {
+		return false
+	}
+	_, listed := lookup.LookupTool(name)
+	return listed
+}
+
 // isBuiltinTool reports whether a tool name is dispatched directly by the
 // handler instead of through the executor.
 func (h *Handler) isBuiltinTool(name string) bool {
@@ -375,6 +387,12 @@ func (h *Handler) handleDiscoverTools(ctx context.Context, params map[string]any
 	}
 
 	queryStr, _ := params[argNameQuery].(string)
+	if len(patternStr) > maxDiscoverPatternBytes {
+		return discoverErrorResult(fmt.Sprintf("The pattern has %d bytes, at most %d are allowed", len(patternStr), maxDiscoverPatternBytes)), nil
+	}
+	if len(queryStr) > maxDiscoverQueryBytes {
+		return discoverErrorResult(fmt.Sprintf("The query has %d bytes, at most %d are allowed: a few words that describe the tool are enough", len(queryStr), maxDiscoverQueryBytes)), nil
+	}
 
 	detail, _ := params[argNameDetail].(string)
 	if detail == "" {
@@ -433,7 +451,7 @@ func (h *Handler) handleDiscoverTools(ctx context.Context, params map[string]any
 	// hot-reload, so the index is built per call — a few milliseconds for
 	// a few thousand short docs.
 	if queryStr != "" {
-		filtered = rankByQuery(filtered, queryStr)
+		filtered = rankByQuery(ctx, filtered, queryStr)
 		if limit == 0 {
 			limit = discoverQueryLimit
 		}
@@ -562,7 +580,7 @@ func discoverLimitParam(params map[string]any) int {
 // rankByQuery orders descriptors by BM25 relevance to the free-text query.
 // Descriptors that match no query term are dropped, and so are unranked ones
 // (see backend.ToolDescriptor.Unranked).
-func rankByQuery(descs []backend.ToolDescriptor, query string) []backend.ToolDescriptor {
+func rankByQuery(ctx context.Context, descs []backend.ToolDescriptor, query string) []backend.ToolDescriptor {
 	docs := make([]toolindex.Doc, 0, len(descs))
 	byName := make(map[string]backend.ToolDescriptor, len(descs))
 	for _, d := range descs {
@@ -573,7 +591,7 @@ func rankByQuery(descs []backend.ToolDescriptor, query string) []backend.ToolDes
 		byName[d.Name] = d
 	}
 
-	ranked := toolindex.Build(docs).Search(query, 0)
+	ranked := toolindex.Build(docs).Search(ctx, query, 0)
 	out := make([]backend.ToolDescriptor, 0, len(ranked))
 	for _, r := range ranked {
 		if d, ok := byName[r.Doc.Name]; ok {

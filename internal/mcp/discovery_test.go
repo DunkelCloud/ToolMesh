@@ -394,6 +394,38 @@ func TestCodeRunner_SandboxDiscover(t *testing.T) {
 		}
 	})
 
+	t.Run("a long query is refused", func(t *testing.T) {
+		for _, n := range []int{maxDiscoverQueryBytes + 1, 1 << 20} {
+			_, err := runner.Execute(testCtx(), fmt.Sprintf(`return toolmesh.discover("x".repeat(%d));`, n))
+			if err == nil || !strings.Contains(err.Error(), "at most 500") {
+				t.Errorf("query of %d bytes: err = %v, want a refusal", n, err)
+			}
+		}
+		if _, err := runner.Execute(testCtx(), fmt.Sprintf(`return toolmesh.discover("ä".repeat(%d));`, maxDiscoverQueryBytes/2)); err != nil {
+			t.Errorf("a query of the largest size: %v", err)
+		}
+	})
+
+	t.Run("a long name is refused, not repeated", func(t *testing.T) {
+		_, err := runner.Execute(testCtx(), `return toolmesh.describe("x".repeat(1 << 20));`)
+		if err == nil || len(err.Error()) > 500 {
+			t.Errorf("err = %.200v, want a short refusal", err)
+		}
+	})
+
+	t.Run("discover and describe are counted", func(t *testing.T) {
+		result, err := runner.Execute(testCtx(), `
+			let n = 0;
+			try { while (n < 500) { toolmesh.discover("test"); n++; try { toolmesh.describe("nope"); } catch (e) { if (String(e).includes("times together")) throw e; } n++; } }
+			catch (e) { return n + " " + e; }`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if text := extractText(t, result); !strings.Contains(text, fmt.Sprintf("%d ", maxCodeLookups)) || !strings.Contains(text, "times together") {
+			t.Errorf("the script made more lookups than it may: %s", text)
+		}
+	})
+
 	t.Run("discover does not count toward call budget", func(t *testing.T) {
 		mb2 := &codeRunnerTestBackend{}
 		runner2 := newTestCodeRunner(t, mb2)

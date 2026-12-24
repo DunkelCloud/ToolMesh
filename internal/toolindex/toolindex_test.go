@@ -15,8 +15,10 @@
 package toolindex
 
 import (
+	"context"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 )
 
@@ -160,7 +162,7 @@ func TestSearchRanking(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := ix.Search(tt.query, tt.topK)
+			got := ix.Search(t.Context(), tt.query, tt.topK)
 			if len(got) == 0 {
 				t.Fatalf("Search(%q) returned no results", tt.query)
 			}
@@ -187,25 +189,25 @@ func TestSearchEdgeCases(t *testing.T) {
 	ix := buildTestIndex()
 
 	t.Run("empty query returns nil", func(t *testing.T) {
-		if got := ix.Search("", 10); got != nil {
+		if got := ix.Search(t.Context(), "", 10); got != nil {
 			t.Errorf("Search(\"\") = %v, want nil", got)
 		}
 	})
 
 	t.Run("stopword only query returns nil", func(t *testing.T) {
-		if got := ix.Search("the all of", 10); got != nil {
+		if got := ix.Search(t.Context(), "the all of", 10); got != nil {
 			t.Errorf("Search(stopwords) = %v, want nil", got)
 		}
 	})
 
 	t.Run("no match returns empty", func(t *testing.T) {
-		if got := ix.Search("kubernetes", 10); len(got) != 0 {
+		if got := ix.Search(t.Context(), "kubernetes", 10); len(got) != 0 {
 			t.Errorf("Search(no match) = %v, want empty", got)
 		}
 	})
 
 	t.Run("topK limits results", func(t *testing.T) {
-		got := ix.Search("list", 2)
+		got := ix.Search(t.Context(), "list", 2)
 		if len(got) != 2 {
 			t.Errorf("Search topK=2 returned %d results", len(got))
 		}
@@ -216,7 +218,7 @@ func TestSearchEdgeCases(t *testing.T) {
 		if empty.Len() != 0 {
 			t.Errorf("empty index Len() = %d", empty.Len())
 		}
-		if got := empty.Search(testTokenDNS, 5); got != nil {
+		if got := empty.Search(t.Context(), testTokenDNS, 5); got != nil {
 			t.Errorf("empty index Search = %v, want nil", got)
 		}
 	})
@@ -226,9 +228,24 @@ func TestSearchEdgeCases(t *testing.T) {
 			{Name: "b_tool", Description: "frobnicate widgets"},
 			{Name: "a_tool", Description: "frobnicate widgets"},
 		})
-		got := ix2.Search("frobnicate", 0)
+		got := ix2.Search(t.Context(), "frobnicate", 0)
 		if len(got) != 2 || got[0].Doc.Name != "a_tool" {
 			t.Errorf("tie break order = %v", got)
 		}
 	})
+}
+
+// TestSearch_Bounded pins what bounds a search: a repeated word costs and
+// counts once, and the search ends with its context.
+func TestSearch_Bounded(t *testing.T) {
+	ix := Build([]Doc{{Name: "dns_list", Description: "list dns records"}, {Name: "dns_zone", Description: "zone"}})
+	once, often := ix.Search(t.Context(), "dns list", 0), ix.Search(t.Context(), "dns "+strings.Repeat("list ", 1000), 0)
+	if len(once) != 2 || len(often) != 2 || once[0].Score != often[0].Score {
+		t.Errorf("repeated word: %+v, want %+v", often, once)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if got := ix.Search(ctx, "dns list", 0); got != nil {
+		t.Errorf("ended context: %+v, want no result", got)
+	}
 }

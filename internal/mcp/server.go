@@ -29,6 +29,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -533,6 +534,12 @@ func (s *Server) serveToolsCall(w http.ResponseWriter, r *http.Request, ctx cont
 		s.writeError(w, req, codeInvalidParams, "Invalid params")
 		return
 	}
+	if !validToolName(name) && !s.handler.listsTool(name) {
+		// No tool has the name, and it would go into the audit trail and
+		// the log as it is.
+		s.writeError(w, req, codeInvalidParams, fmt.Sprintf("Invalid tool name: it has up to %d characters of A-Z, a-z, 0-9, _, - and .", maxToolNameBytes))
+		return
+	}
 
 	// A tool call can run far longer than the default WriteTimeout — a
 	// reasoning model, a slow upstream, or a committee of backend calls
@@ -552,6 +559,18 @@ func (s *Server) serveToolsCall(w http.ResponseWriter, r *http.Request, ctx cont
 	} else {
 		s.handleToolsCall(w, ctx, req, name, arguments)
 	}
+}
+
+// maxToolNameBytes is the length of a tool name the MCP specification
+// allows.
+const maxToolNameBytes = 128
+
+var toolNameForm = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+// validToolName reports whether name has the form the MCP specification
+// gives tool names.
+func validToolName(name string) bool {
+	return len(name) <= maxToolNameBytes && toolNameForm.MatchString(name)
 }
 
 // toolCallParams reads the tool name and the arguments from the params of a

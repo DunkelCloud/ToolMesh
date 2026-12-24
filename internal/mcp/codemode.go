@@ -46,7 +46,13 @@ const (
 	discoverNamesMax   = 2000
 	discoverMaxBytes   = 50_000
 	discoverQueryLimit = 25
-	summaryDescMax     = 140
+
+	// The search compares every word of the query, and the pattern, with
+	// every tool.
+	maxDiscoverQueryBytes   = 500
+	maxDiscoverPatternBytes = 4096
+
+	summaryDescMax = 140
 )
 
 // autoDetail maps a result count to the output tier used when the caller

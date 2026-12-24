@@ -702,11 +702,13 @@ func (e *Executor) recordCall(ctx context.Context, entry audit.AuditEntry, class
 	if e.metrics != nil {
 		backendLabel := entry.Backend
 		toolLabel := strings.TrimPrefix(entry.Tool, entry.Backend+"_")
-		switch {
-		case builtin:
+		if builtin {
 			backendLabel, toolLabel = MetricsBackendBuiltin, entry.Tool
-		case backendLabel == "":
-			backendLabel, toolLabel = "unknown", entry.Tool
+		} else if _, listed := e.lookupTool(entry.Tool); !listed {
+			toolLabel = metrics.UnlistedTool
+		}
+		if backendLabel == "" {
+			backendLabel = "unknown"
 		}
 		e.metrics.RecordToolCall(
 			backendLabel,
@@ -832,13 +834,16 @@ func authzRequest(uc *userctx.UserContext, toolName, backendName, toolAccess str
 // does not own the tool — gate policies and audit entries treat empty as
 // unclassified.
 func (e *Executor) lookupToolAccess(toolName string) string {
+	desc, _ := e.lookupTool(toolName)
+	return desc.Access
+}
+
+// lookupTool returns the descriptor of a tool, and whether a backend lists
+// one with this name.
+func (e *Executor) lookupTool(toolName string) (backend.ToolDescriptor, bool) {
 	lookup, ok := e.backend.(backend.ToolMetadataLookup)
 	if !ok {
-		return ""
+		return backend.ToolDescriptor{}, false
 	}
-	desc, found := lookup.LookupTool(toolName)
-	if !found {
-		return ""
-	}
-	return desc.Access
+	return lookup.LookupTool(toolName)
 }

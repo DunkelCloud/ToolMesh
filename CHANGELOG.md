@@ -21,6 +21,17 @@ for the full narrative and details.
   header parameters these two formats are refused now, and the handles of
   one call together may expand to 50 MB or the tool's `max_body_size`. See
   [File handles in tool arguments](docs/configuration.md#file-handles-in-tool-arguments).
+- An installation counts as upgraded from a version without authorization,
+  and gets the preset `open`, only when the data directory holds
+  `oauth-state.json` or `audit.db` of an earlier run (or
+  `OPENFGA_MODE=bypass` is set). Until now any file there counted, also one
+  that a first start left which ended early by a mistake in the
+  configuration. If ToolMesh reports at the start that authorization keeps
+  every tool open and the installation was never upgraded, set
+  `TOOLMESH_AUTHZ_PRESET`. An upgraded installation with neither file (API
+  keys only, audit trail in the log) starts with the default preset now;
+  `TOOLMESH_AUTHZ_PRESET=open` keeps every tool open to every caller. See
+  [Upgrading](docs/configuration.md#upgrading-an-installation-that-ran-without-authorization).
 - The embedded OpenFGA is v1.23.1 (was v1.22.0), with the fixes of the five
   OpenFGA advisories that v1.23.0 resolves. One of them concerns the
   embedded engine:

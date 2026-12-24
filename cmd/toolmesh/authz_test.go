@@ -25,7 +25,9 @@ import (
 	"time"
 
 	"github.com/DunkelCloud/ToolMesh/internal/audit"
+	"github.com/DunkelCloud/ToolMesh/internal/auth"
 	"github.com/DunkelCloud/ToolMesh/internal/authz"
+	"github.com/DunkelCloud/ToolMesh/internal/blob"
 	"github.com/DunkelCloud/ToolMesh/internal/config"
 )
 
@@ -334,5 +336,52 @@ func TestWatchAuthzConfig_Denies(t *testing.T) {
 			t.Fatalf("deny still in effect after it was removed from the file; the log:\n%s", logs.String())
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestRanBefore pins what counts as an earlier run: the token store or the
+// audit database, which only a start that got past authorization writes.
+func TestRanBefore(t *testing.T) {
+	dir := t.TempDir()
+	if ranBefore(dir) || ranBefore(filepath.Join(dir, "missing")) {
+		t.Error("an empty or missing directory counts as an earlier run")
+	}
+	// What a start that ended early, the engine or the host leaves.
+	for _, name := range []string{authz.DBFileName, authz.DBFileName + "-wal", "diagnostics.json", "telemetry-state.json", audit.DBFileName + "-wal"} {
+		writeFile(t, filepath.Join(dir, name), "")
+	}
+	for _, name := range []string{"blobs", "lost+found", auth.StateFileName} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ranBefore(dir) {
+		t.Error("files that do not show an earlier run count as one")
+	}
+	for _, name := range []string{auth.StateFileName, audit.DBFileName} {
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, name), "")
+		if !ranBefore(dir) {
+			t.Errorf("%s does not count as an earlier run", name)
+		}
+	}
+}
+
+// TestSetupAuthz_AfterFirstStartThatEndedEarly pins that a first start that
+// ended after the file broker had made its directory, by a mistake in
+// users.yaml for example, does not make the next one an upgrade: the
+// restrictive default applies, not the preset open.
+func TestSetupAuthz_AfterFirstStartThatEndedEarly(t *testing.T) {
+	cfg := authzTestConfig(t)
+	writeFile(t, cfg.UsersConfigPath, "users: []\n")
+	if _, err := blob.NewStore(filepath.Join(cfg.DataDir, "blobs"), "http://localhost", quietLogger()); err != nil {
+		t.Fatal(err)
+	}
+	s := mustSetup(t, cfg, ranBefore(cfg.DataDir))
+	if s.policy.Preset != authz.PresetTeam || s.openToEveryone() {
+		t.Errorf("preset = %s, want %s", s.policy.Preset, authz.PresetTeam)
+	}
+	if allowed(t, s, authz.Request{UserID: "guest", Plan: "free", Tool: "stripe_create_refund", Backend: "stripe", Access: "dangerous"}) {
+		t.Error("a user on plan free may call a tool classified dangerous")
 	}
 }

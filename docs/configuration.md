@@ -1005,11 +1005,20 @@ append and prepend.
 Up to version 0.4, authorization was off unless `OPENFGA_MODE=restrict` was
 set. So that an upgrade does not lock anybody out, ToolMesh treats the first
 start of the embedded engine as an upgrade when `TOOLMESH_AUTHZ_MODE` is not
-set and either `OPENFGA_MODE=bypass` is set or the data directory already holds
-state from an earlier run. It then records the preset `open`, logs a warning,
+set and either `OPENFGA_MODE=bypass` is set or the data directory holds
+`oauth-state.json` (OAuth clients and tokens) or `audit.db` (the audit trail
+with `AUDIT_STORE=sqlite`) of an earlier run. Other files in the directory do
+not count: a first start that ended early, by a mistake in `backends.yaml` for
+example, leaves some too. ToolMesh then records the preset `open`, logs a warning,
 and reports it in the security-posture summary on every start: every
 authenticated caller may still call every tool. The record stays until you set
 `TOOLMESH_AUTHZ_PRESET` or write a grants file.
+
+An installation whose callers only ever used API keys and whose audit trail
+goes to the log has neither file. It starts with the
+[default preset](#presets), so callers from `apikeys.yaml` get the rights of
+their plan. To keep every tool open to them for now, set
+`TOOLMESH_AUTHZ_PRESET=open`.
 
 To have an upgraded installation start with the restrictive defaults instead,
 set `TOOLMESH_AUTHZ_MODE=embedded` before the first start of the new version,
@@ -2177,15 +2186,6 @@ The two quota limits must be plain integers of bytes, `0` or more, and the file 
 - **A file that does not fit is refused.** `/files/upload` answers `507 Insufficient Storage`; `upload_file` and a tool with a binary response return an error. The message names the limit, the bytes already in use, and how to make room. A file of unknown length stops as soon as it reaches the limit, and nothing of it stays on disk. Each refusal is logged at `WARN` as `blob refused: file broker quota exceeded` with the `owner`.
 - **Lowering a limit** keeps the files already stored; it only keeps new ones out until enough of them are gone.
 
-### Upload URLs
-
-An agent that holds a file itself, rendered or downloaded with a local shell, gets it into the file broker without a credential of its own. The built-in tool `create_upload_url` returns a one-time URL; the agent sends the file there with a plain `PUT` and passes the returned `tm-blob://` handle on like one from `upload_file`.
-
-```bash
-# upload_url comes from create_upload_url
-curl -fsS -T short.mp4 -H 'Content-Type: video/mp4' "$UPLOAD_URL"
-```
-
 ### File handles in tool arguments
 
 A file in the broker is named by its handle, `tm-blob://<id>`. A `file_url` parameter takes the bare handle and gets the file streamed. Any other string of an argument that is as a whole a handle with a format is replaced: `#base64` by the Base64 text of the file, `#dataurl` by a `data:` URL, `#url` by the download URL.
@@ -2194,6 +2194,15 @@ A file in the broker is named by its handle, `tm-blob://<id>`. A `file_url` para
 - **Composites and units.** Their arguments are resolved the same way before their own gate check, except that a bare handle stays, since the script may pass it on to a `file_url` parameter.
 - **Only in the request body.** `#base64` and `#dataurl` are for body parameters. In a path, query or header parameter they fail the call; pass the value itself there. `#url` works in any parameter.
 - **Limits.** A file put in with `#base64` or `#dataurl` may have up to 10 MB. All handles of one call together may expand to 50 MB, or to the tool's `max_body_size` if that is smaller; a handle that occurs several times counts each time. The call is refused by the sizes, before a file is read.
+
+### Upload URLs
+
+An agent that holds a file itself, rendered or downloaded with a local shell, gets it into the file broker without a credential of its own. The built-in tool `create_upload_url` returns a one-time URL; the agent sends the file there with a plain `PUT` and passes the returned `tm-blob://` handle on like one from `upload_file`.
+
+```bash
+# upload_url comes from create_upload_url
+curl -fsS -T short.mp4 -H 'Content-Type: video/mp4' "$UPLOAD_URL"
+```
 
 - **One file, one hour.** The URL takes one file and accepts requests for one hour after it was created. The handle is part of the answer of `create_upload_url` and works once the file is complete; a `PUT` after that gets the same answer again and stores nothing. The file counts against the quota of the caller who created the URL, and its TTL (`ttl`, 1 hour by default, 24 hours at most) starts when it is complete.
 - **Size and parts.** The file may be as large as the file broker's limit for one file (`max_bytes` in the answer of `create_upload_url`, 100 MiB by default). A proxy may cap a request below that, Cloudflare at 100 MB on its free and pro plans; then the file goes in parts: one `PUT` per part, in order, each with `Content-Range: bytes FIRST-LAST/TOTAL`. `create_upload_url` suggests 32 MiB per part (`part_bytes`). A part is stored completely or not at all, which also lets an interrupted upload continue: `GET` on the URL answers with the bytes stored (`received`), and the client sends the part that starts there. A part sent again because its answer got lost is answered `409` with `received`, and the client goes on with the next one.

@@ -848,20 +848,3 @@ func (e *Embedded) readTuples(ctx context.Context) (map[tupleKey]bool, error) {
 		}
 	}
 }
-
-// HasPriorState reports whether dataDir holds state of an earlier ToolMesh
-// run, apart from the embedded authz database itself. Called before anything
-// else writes to the directory, it tells an upgraded installation from a
-// fresh one.
-func HasPriorState(dataDir string) bool {
-	entries, err := os.ReadDir(dataDir)
-	if err != nil {
-		return false
-	}
-	for _, e := range entries {
-		if !strings.HasPrefix(e.Name(), DBFileName) {
-			return true
-		}
-	}
-	return false
-}

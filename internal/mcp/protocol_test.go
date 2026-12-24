@@ -1016,3 +1016,27 @@ func TestDiscoverTools_ExpensivePattern(t *testing.T) {
 		t.Errorf("a search for a caller that is gone: failed = %v: %.200s", failed, text)
 	}
 }
+
+// The tool of a call is the one the key "name" gives, spelled like that. A
+// call that names it another way names none, for the check of the headers and
+// for the call alike.
+func TestToolsCall_KeysAsSpelled(t *testing.T) {
+	for _, params := range []string{
+		`{"Name":"` + testCountedTool + `","arguments":{}}`,
+		`{"NAME":"` + testCountedTool + `"}`,
+		`{"name":7}`,
+		`{"name":"` + testCountedTool + `","arguments":[]}`,
+		`["` + testCountedTool + `"]`,
+	} {
+		mux, cb, _ := newProtocolTestServer(t, &config.Config{APIKey: testAPIKey})
+		w := mcpPost(t, mux, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":`+params+`}`, nil)
+		if _, rpcErr := decodeRPC(t, w); rpcErr["code"] != float64(codeInvalidParams) || cb.calls.Load() != 0 {
+			t.Errorf("params %s: %d calls, answer %s", params, cb.calls.Load(), w.Body)
+		}
+	}
+	// "Arguments" are no arguments either.
+	name, args, ok := toolCallParams(&jsonRPCRequest{Params: map[string]any{jsonKeyName: testCountedTool, "Arguments": map[string]any{"a": 1}}})
+	if !ok || name != testCountedTool || args != nil {
+		t.Errorf("toolCallParams = %q, %v, %v", name, args, ok)
+	}
+}

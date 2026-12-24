@@ -529,7 +529,7 @@ func (a *MCPAdapter) connectLocked(ctx context.Context, name string, conn *backe
 	a.logger.Debug("connecting to backend",
 		"name", name,
 		"transport", conn.entry.Transport,
-		"url", loggableEndpoint(conn.entry.URL),
+		"url", LoggableEndpoint(conn.entry.URL),
 		"command", conn.entry.Command,
 	)
 

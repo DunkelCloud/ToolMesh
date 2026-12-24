@@ -95,7 +95,7 @@ func (h *Handler) handleCreateUploadURL(ctx context.Context, params map[string]a
 	// blob it leads to, never the URL itself.
 	h.logger.InfoContext(ctx, "upload URL created",
 		"owner", blobOwner(ctx),
-		"blob_id", u.BlobID,
+		"blob_id", blob.LogID(u.BlobID),
 		"size_bytes", size,
 		"content_type", contentType,
 		"expires", u.ExpiresAt,

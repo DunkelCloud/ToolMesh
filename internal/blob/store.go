@@ -71,6 +71,9 @@ type blobEntry struct {
 	sha256 string // hex digest of the content, set by the first Digest; guarded by Store.mu
 }
 
+// PathPrefix is the path below which blobs are served, by their ID.
+const PathPrefix = "/blobs/"
+
 // BlobInfo describes a stored blob.
 type BlobInfo struct {
 	ID          string
@@ -205,7 +208,7 @@ func (s *Store) PutOwned(body io.Reader, contentType, filename, owner string, tt
 	s.mu.Unlock()
 
 	s.logger.Info("blob stored",
-		"blob_id", id,
+		"blob_id", LogID(id),
 		"content_type", contentType,
 		"size_bytes", n,
 		"ttl", ttl.String(),
@@ -216,7 +219,7 @@ func (s *Store) PutOwned(body io.Reader, contentType, filename, owner string, tt
 
 // URL returns the download URL for a blob.
 func (s *Store) URL(id string) string {
-	return s.baseURL + "/blobs/" + id
+	return s.baseURL + PathPrefix + id
 }
 
 // Stat returns metadata for a non-expired blob.
@@ -308,7 +311,7 @@ func (s *Store) Delete(id string) error {
 	if err := os.Remove(entry.FilePath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove blob file for %q: %w", id, err)
 	}
-	s.logger.Info("blob deleted", "blob_id", id)
+	s.logger.Info("blob deleted", "blob_id", LogID(id))
 	return nil
 }
 
@@ -354,7 +357,7 @@ func (s *Store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id := strings.TrimPrefix(r.URL.Path, "/blobs/")
+	id := strings.TrimPrefix(r.URL.Path, PathPrefix)
 	if id == "" || strings.Contains(id, "/") {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
@@ -412,13 +415,24 @@ func (s *Store) removeExpired(now time.Time) {
 	for id, entry := range s.blobs {
 		if now.After(entry.ExpiresAt) {
 			if err := os.Remove(entry.FilePath); err != nil && !os.IsNotExist(err) {
-				s.logger.Warn("failed to remove expired blob", "blob_id", id, "error", err)
+				s.logger.Warn("failed to remove expired blob", "blob_id", LogID(id), "error", err)
 			}
 			delete(s.blobs, id)
 			s.addLocked(entry.Owner, -entry.Size)
-			s.logger.Debug("expired blob removed", "blob_id", id)
+			s.logger.Debug("expired blob removed", "blob_id", LogID(id))
 		}
 	}
+}
+
+// LogID returns the ID of a blob as it goes into the log: its first eight
+// characters, enough to follow a blob through the lines. The whole ID is all
+// it takes to download the blob, and more people read a log than may do that.
+func LogID(id string) string {
+	const shown = 8
+	if len(id) <= shown {
+		return id
+	}
+	return strings.ToValidUTF8(id[:shown], "") + "…"
 }
 
 func generateID() (string, error) {

@@ -233,7 +233,7 @@ func (s *Server) SetupRoutes(mux *http.ServeMux) {
 	if s.blobStore != nil {
 		mux.HandleFunc("/files/upload", s.cors(s.handleFileUpload))
 		mux.HandleFunc(blob.UploadURLPathPrefix, s.handleUploadURL)
-		mux.HandleFunc("/blobs/", s.handleBlobs)
+		mux.HandleFunc(blob.PathPrefix, s.handleBlobs)
 	}
 	// Registered last: "/" is the catch-all, so every pattern above still wins.
 	mux.HandleFunc("/", s.cors(s.handleRoot))
@@ -575,20 +575,24 @@ func validToolName(name string) bool {
 }
 
 // toolCallParams reads the tool name and the arguments from the params of a
-// tools/call. It reports false when the params do not have that form.
+// tools/call. It reports false when the params do not have that form. The
+// keys count only as they are written: decoding into a struct would take
+// "Name" for "name", and the check of the Mcp-Name header, or a proxy that
+// reads the body, would have seen a call without a name.
 func toolCallParams(req *jsonRPCRequest) (name string, arguments map[string]any, ok bool) {
-	var params struct {
-		Name      string         `json:"name"`
-		Arguments map[string]any `json:"arguments"`
-	}
-	paramsJSON, err := json.Marshal(req.Params)
-	if err != nil {
+	params, isObject := req.Params.(map[string]any)
+	if req.Params != nil && !isObject {
 		return "", nil, false
 	}
-	if err := json.Unmarshal(paramsJSON, &params); err != nil {
+	name, isString := params[jsonKeyName].(string)
+	if params[jsonKeyName] != nil && !isString {
 		return "", nil, false
 	}
-	return params.Name, params.Arguments, true
+	arguments, isObject = params[jsonKeyArguments].(map[string]any)
+	if params[jsonKeyArguments] != nil && !isObject {
+		return "", nil, false
+	}
+	return name, arguments, true
 }
 
 // credentialConfigured reports whether any credential is configured: a

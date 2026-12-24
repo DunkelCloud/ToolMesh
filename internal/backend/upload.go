@@ -719,7 +719,7 @@ func (u *uploadRun) openSession(retryer *dadl.Retryer) *ToolResult {
 				a.logger.InfoContext(u.ctx, "resumable upload session opened",
 					"backend", a.spec.Backend.Name, "tool", u.toolName,
 					"size", sess.size, "content_type", mediaType,
-					"endpoint", loggableEndpoint(sessionURI.String()))
+					"endpoint", LoggableEndpoint(sessionURI.String()))
 				return nil
 			}
 			if resp.StatusCode == http.StatusUnauthorized && !reauthed {
@@ -822,7 +822,7 @@ func sessionLocation(requestURL *url.URL, location string) (*url.URL, error) {
 		// Only the origin of the other address: its path can be the
 		// session's capability.
 		return nil, fmt.Errorf("the API answered with an upload session on %s that is not the address of the session request (%s); refused",
-			urlredact.Origin(loc.String()), loggableEndpoint(requestURL.String()))
+			urlredact.Origin(loc.String()), LoggableEndpoint(requestURL.String()))
 	}
 	loc.Fragment = ""
 	return loc, nil

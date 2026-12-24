@@ -668,6 +668,9 @@ func main() {
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 60 * time.Second,
 		IdleTimeout:  120 * time.Second,
+		// No client of ToolMesh comes near it: a bearer token, a cookie and
+		// the headers proxies add take a few KiB.
+		MaxHeaderBytes: 64 << 10,
 	}
 
 	// TLS on the main listener is optional. Without a certificate it speaks
@@ -1223,7 +1226,7 @@ func loadRESTBackendsInto(named map[string]backend.ToolBackend, cfg *backend.Bac
 		logger.Info("REST proxy backend loaded",
 			"name", spec.Backend.Name,
 			"tools", len(spec.Backend.Tools),
-			"baseURL", spec.Backend.BaseURL,
+			"baseURL", backend.LoggableEndpoint(spec.Backend.BaseURL),
 			"content_hash", spec.ContentHash,
 			"health_check", adapter.HasHealthCheck() && healthSettings.Enabled && len(adapter.UserCredentials()) == 0,
 			"user_credentials", len(adapter.UserCredentials()),

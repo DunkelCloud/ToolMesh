@@ -435,6 +435,13 @@ func TestRESTAdapter_SyntheticHealthTool(t *testing.T) {
 		observed = append(observed, r)
 	})
 
+	// A caller that gives up its check says nothing about the backend.
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := a.Execute(gone, dadl.HealthToolName, map[string]any{}); err != nil || len(observed) != 0 {
+		t.Errorf("canceled check: %v, observed %+v", err, observed)
+	}
+
 	result, err := a.Execute(context.Background(), dadl.HealthToolName, map[string]any{})
 	if err != nil {
 		t.Fatalf("Execute: %v", err)

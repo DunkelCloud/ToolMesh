@@ -102,3 +102,16 @@ func TestValidateBaseURL_LocalForms(t *testing.T) {
 		}
 	}
 }
+
+// A base URL can hold a password, and the error about it goes into the log.
+func TestValidateBaseURL_ErrorWithoutPassword(t *testing.T) {
+	for _, raw := range []string{
+		"http://user:hunter2@127.0.0.1/?key=hunter2",
+		"http://user:hunter2@exa mple.com/",
+		"ftp://user:hunter2@example.com/",
+	} {
+		if err := ValidateBaseURL(raw); err == nil || strings.Contains(err.Error(), "hunter2") {
+			t.Errorf("ValidateBaseURL(%q): %v", raw, err)
+		}
+	}
+}

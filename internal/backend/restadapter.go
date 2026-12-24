@@ -235,7 +235,7 @@ func NewRESTAdapter(spec *dadl.Spec, creds credentials.CredentialStore, logger *
 	// Skipped when the admin explicitly allows private URLs (default for local config).
 	if !opts.AllowPrivateURL {
 		if err := ValidateBaseURL(spec.Backend.BaseURL); err != nil {
-			return nil, fmt.Errorf("SSRF: base_url validation failed for backend %q (%s): %w", spec.Backend.Name, spec.Backend.BaseURL, err)
+			return nil, fmt.Errorf("SSRF: base_url validation failed for backend %q: %w", spec.Backend.Name, err)
 		}
 	}
 
@@ -2572,8 +2572,7 @@ func (a *RESTAdapter) handleBinaryResponse(ctx context.Context, toolName string,
 
 		blobURL := a.blobStore.URL(blobID)
 		a.logger.InfoContext(ctx, "binary response stored as blob",
-			"blob_id", blobID,
-			"url", blobURL,
+			"blob_id", blob.LogID(blobID),
 			"size_bytes", sizeBytes,
 		)
 

@@ -13,6 +13,13 @@ for the full narrative and details.
 
 ### Security
 
+- The log no longer holds the whole ID of a stored file, which is all it
+  takes to download the file, nor a password in the `url` of a REST backend.
+  Long request paths are cut off in it.
+- A `tools/call` names its tool and its arguments with the keys `name` and
+  `arguments`, spelled like that. `Name` was taken for `name`, but not by the
+  check of the `Mcp-Name` header.
+- Request headers may have 64 KiB in total, 1 MiB before.
 - With several instances on one Redis, a token revoked, or a refresh token or
   authorization code used, at one instance is refused at all of them, also at
   the one that issued it. An instance that cannot reach Redis does not learn

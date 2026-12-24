@@ -42,10 +42,10 @@ The following are out of scope:
 
 ToolMesh follows a security-by-default design:
 
-- **Fail-Closed:** Credential lookup failures abort the request
+- **Fail-Closed:** An authorization check, a policy or a credential lookup that fails ends the call. A credential that is not set is no failure: the call goes out without authentication, as public endpoints of an API need it, and ToolMesh reports the missing credential when it loads the backend. Backends that log in for a session or use the credentials of their users make no call without them.
 - **Output Gate:** Every tool result passes through the policy engine
 - **Credential Isolation:** Secrets are injected at runtime, never exposed in prompts
-- **Audit Trail:** Every tool execution is recorded via Temporal workflow history
+- **Audit Trail:** Every call of a tool of a backend, and of `upload_file` and `create_upload_url`, is recorded, a refused one too: as a log line, in a SQLite database or in both (`AUDIT_STORE`). Values a policy masks and parameters named like a secret are recorded as `[REDACTED]`. The calls a composite makes are not recorded one by one. An entry that cannot be written does not stop the call; it is logged and counted.
 - **Authorization on by default:** Every tool call is checked by OpenFGA, built into ToolMesh (user, role, plan or company -> tool). Switching it off takes `TOOLMESH_AUTHZ_MODE=disabled`, which is reported at every start and recorded in the audit trail.
 - **Authentication required:** With no `TOOLMESH_AUTH_PASSWORD`/`TOOLMESH_API_KEY` (or `users.yaml`/`apikeys.yaml`), every request is rejected — the server is never open by default.
 - **Login throttling:** Failed password logins are limited per account and per client address, logged, and counted; an unknown username costs the same work and gets the same answer as a wrong password.

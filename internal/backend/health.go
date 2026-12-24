@@ -383,7 +383,9 @@ func (a *RESTAdapter) executeHealthTool(ctx context.Context, params map[string]a
 	res := a.CheckHealth(ctx)
 	// With per-user credentials the result is about the caller's own
 	// credential, not about the backend: monitoring does not get it.
-	if o := a.healthObserver.Load(); o != nil && !a.auth.PerUser() {
+	// Neither does it get the result of a check its caller gave up: that
+	// one says nothing about the backend.
+	if o := a.healthObserver.Load(); o != nil && !a.auth.PerUser() && ctx.Err() == nil {
 		(*o)(a.spec.Backend.Name, res)
 	}
 	payload, err := json.Marshal(res)

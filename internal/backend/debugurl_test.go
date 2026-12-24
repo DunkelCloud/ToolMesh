@@ -140,8 +140,8 @@ func TestLoggableEndpoint(t *testing.T) {
 		"https://user:s3cr3t@mcp.example.com/mcp": "https://user@mcp.example.com/mcp",
 	}
 	for raw, want := range cases {
-		if got := loggableEndpoint(raw); got != want {
-			t.Errorf("loggableEndpoint(%q) = %q, want %q", raw, got, want)
+		if got := LoggableEndpoint(raw); got != want {
+			t.Errorf("LoggableEndpoint(%q) = %q, want %q", raw, got, want)
 		}
 	}
 }

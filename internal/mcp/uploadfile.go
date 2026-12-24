@@ -306,7 +306,7 @@ func (h *Handler) storeFetched(ctx context.Context, resp *http.Response, u *url.
 	}
 
 	h.logger.InfoContext(ctx, "upload_file stored blob",
-		"blob_id", id,
+		"blob_id", blob.LogID(id),
 		"source", urlredact.Origin(u.String()),
 		"size_bytes", size,
 		"content_type", contentType,

@@ -49,8 +49,15 @@ for the full narrative and details.
   5000 tools and 16 MiB, with at most 256 KiB for one tool.
 - An `execute_code` run answers at most 10 MB: a larger return value fails
   the run, and of the calls it lists, those that no longer fit appear with
-  the size of their result. A client that does not read the answer of a tool
-  call is disconnected after a minute, and a second more for each 64 KiB.
+  the size of their result. The arguments of one call in a script have at
+  most 10 MB. A client that does not read the answer of a tool call is
+  disconnected after a minute, and a second more for each 64 KiB; an
+  `execute_code` run keeps its slot until its answer has been sent.
+- **Behavior change:** a policy that sets `ctx.response.content` or
+  `ctx.response` to `null`, or deletes it, withholds the result, and one that
+  leaves something there that is no array refuses the call. A policy that
+  leaves no object in `ctx.params` refuses the call too. Such a change had no
+  effect.
 - The approval page (`/approve/<id>`) answers for an id without a pending
   request with `404` and nothing else: no audit entry, and no hint whether
   an approver exists.
@@ -134,8 +141,9 @@ for the full narrative and details.
   `pattern` of `discover_tools` have at most 500 bytes each, and a pattern
   with large repeat counts is refused. An `execute_code` script may call
   `toolmesh.discover()` and `toolmesh.describe()` 100 times together, and a
-  search ends with the run. The log shows long request IDs, method names and
-  script errors cut.
+  search ends with the run. A user runs two searches of `discover_tools` at a
+  time; a further one waits. The log shows long request IDs, method names,
+  script errors and names of unknown arguments cut.
 - An installation counts as upgraded from a version without authorization,
   and gets the preset `open`, only when the data directory holds
   `oauth-state.json` or `audit.db` of an earlier run (or

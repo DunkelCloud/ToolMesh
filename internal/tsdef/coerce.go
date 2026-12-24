@@ -22,6 +22,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 )
 
 const (
@@ -110,12 +112,16 @@ func (c *Coercer) Coerce(toolName string, params map[string]any) (map[string]any
 			declared = append(declared, p.Name)
 		}
 		sort.Strings(declared)
+		shown, more := dadl.ShownParamNames(unknown)
+		if more > 0 {
+			shown = append(shown, fmt.Sprintf("and %d more", more))
+		}
 		c.logger.Warn("tool call rejected: undeclared parameters",
 			"tool", toolName,
-			"params", unknown,
+			"params", shown,
 		)
 		return nil, fmt.Errorf("unknown parameter(s) %s for tool %q; declared parameters: %s",
-			strings.Join(quoteAll(unknown), ", "), toolName, strings.Join(quoteAll(declared), ", "))
+			strings.Join(shown, ", "), toolName, strings.Join(quoteAll(declared), ", "))
 	}
 
 	return result, nil

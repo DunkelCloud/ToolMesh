@@ -185,8 +185,8 @@ func TestCodeRunner_ArgumentsAreBounded(t *testing.T) {
 	runner := NewCodeRunner(tools, nil, exec, nil, logger)
 
 	result, err := runner.ExecuteWithOptions(testCtx(), `
-		const text = "x".repeat(40000000);
-		for (let i = 0; i < 3; i++) {
+		const text = "x".repeat(10000000);
+		for (let i = 0; i < 8; i++) {
 			try { await toolmesh.test_foo({text}); } catch (e) { if (!e.code) throw e; }
 		}
 		return "done";`, ExecuteOptions{OnError: OnErrorThrow})
@@ -194,7 +194,7 @@ func TestCodeRunner_ArgumentsAreBounded(t *testing.T) {
 		t.Fatalf("err = %v, want the bound of the arguments", err)
 	}
 	text := extractText(t, result)
-	if !strings.Contains(text, "… (40000000 bytes, sha256 ") {
+	if !strings.Contains(text, "… (10000000 bytes, sha256 ") {
 		t.Errorf("the listing does not cut the long argument short: %.300s", text)
 	}
 	if len(text) > 1<<20 {

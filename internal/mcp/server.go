@@ -552,6 +552,8 @@ func (s *Server) serveToolsCall(w http.ResponseWriter, r *http.Request, ctx cont
 	if derr := http.NewResponseController(w).SetWriteDeadline(time.Time{}); derr != nil && !errors.Is(derr, http.ErrNotSupported) {
 		s.logger.DebugContext(ctx, "could not clear write deadline for tool call", outcomeError, derr)
 	}
+	ctx, answer := withPendingAnswer(ctx)
+	defer answer.done()
 	// When the client advertises SSE (every MCP Streamable HTTP client
 	// does), stream the response and emit keepalives so the client's idle
 	// timer cannot fire mid-call. Otherwise fall back to buffered JSON.

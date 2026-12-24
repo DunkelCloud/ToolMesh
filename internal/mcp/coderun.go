@@ -57,6 +57,9 @@ type codeRun struct {
 	// scanned: the process has reported the static analysis, so the script
 	// parsed.
 	scanned bool
+	// heldFailed, heldRead and heldOther are the bytes of the results kept
+	// for the listing (see list).
+	heldFailed, heldRead, heldOther int
 	// refusal is the result of a script refused after its scan.
 	refusal *backend.ToolResult
 }
@@ -255,7 +258,8 @@ func callParams(data json.RawMessage) (map[string]any, error) {
 }
 
 // failCall hands a failed call to the script and lists it in the response.
-// The entry carries what such an entry has always carried, plus the failure
+// The entry carries what such an entry has always carried, with a long error
+// text cut, plus the failure
 // in structured form. With on_error "throw" the call rejects with that
 // failure as a ToolError; with "return" it resolves to returned, the value
 // it resolved to before the ToolError existed, and the failure counts as
@@ -263,12 +267,39 @@ func callParams(data json.RawMessage) (map[string]any, error) {
 func (c *codeRun) failCall(entry map[string]any, te *toolerr.Error, swallowed failedCall, returned codeReply) codeReply {
 	fields := te.Fields()
 	entry[resultKeyToolError] = fields
-	c.results = append(c.results, entry)
+	if text, ok := entry[outcomeError].(string); ok {
+		entry[outcomeError] = cutText(text, toolerr.MaxMessageLen)
+	}
+	c.list(entry)
 	if !c.throws {
 		c.failed[swallowed] = struct{}{}
 		return returned
 	}
 	return codeReply{Kind: replyThrow, Fields: fields, Result: te.Result}
+}
+
+// list adds the entry of a call to the listing of the run. The results the
+// server keeps for it are bounded: those of failed calls together, those of
+// read tools and those of all other calls, each by what a run may answer. A
+// result beyond that goes to the script, and its size into the listing. The
+// three are counted apart, since a run that returns a value lists only the
+// failed calls in full, and one that stops for a hint also the calls that
+// changed something (see backendTool).
+func (c *codeRun) list(entry map[string]any) {
+	if size, failed, ok := callResult(entry); ok {
+		held := &c.heldOther
+		if name, _ := entry[logKeyTool].(string); failed {
+			held = &c.heldFailed
+		} else if c.view.isReadTool(name) {
+			held = &c.heldRead
+		}
+		if *held+size > maxRunResultBytes {
+			entry[resultKeyResult] = leftOutResult{size: size, failed: failed}
+		} else {
+			*held += size
+		}
+	}
+	c.results = append(c.results, entry)
 }
 
 // backendTool runs a call of the backend tool cn, which the script made as
@@ -386,7 +417,7 @@ func (c *codeRun) backendTool(sn, cn string, toolParams map[string]any) codeRepl
 			codeReply{Kind: replyValue, Value: resultValue(result)},
 		)
 	}
-	c.results = append(c.results, entry)
+	c.list(entry)
 
 	// The actual API response content for the script, not the ToolMesh
 	// wrapper: the script uses result.field directly instead of
@@ -427,7 +458,7 @@ func (c *codeRun) metaTool(mn string, mfn metaTool, params map[string]any) codeR
 			codeReply{Kind: replyValue, Value: resultValue(result)},
 		)
 	}
-	c.results = append(c.results, entry)
+	c.list(entry)
 	return codeReply{Kind: replyValue, Value: resultValue(result)}
 }
 
@@ -468,12 +499,12 @@ func (c *codeRun) discover(args json.RawMessage) codeReply {
 	if refused := c.lookup("discover", args, &req); refused != nil {
 		return *refused
 	}
-	query := strings.TrimSpace(req.Query)
+	if problem := req.Query.tooLong("query"); problem != "" {
+		return errorReply("toolmesh.discover: " + problem + ": a few words that describe the tool are enough")
+	}
+	query := strings.TrimSpace(req.Query.Text)
 	if query == "" || query == "undefined" {
 		return errorReply("toolmesh.discover: pass a non-empty free-text query, e.g. toolmesh.discover(\"dns record\")")
-	}
-	if len(query) > maxDiscoverQueryBytes {
-		return errorReply(fmt.Sprintf("toolmesh.discover: the query has %d bytes, at most %d are allowed: a few words that describe the tool are enough", len(query), maxDiscoverQueryBytes))
 	}
 	limit := int64(discoverQueryLimit)
 	if req.Limit > 0 {
@@ -509,7 +540,10 @@ func (c *codeRun) describe(args json.RawMessage) codeReply {
 	if refused := c.lookup("describe", args, &req); refused != nil {
 		return *refused
 	}
-	name := req.Name
+	if problem := req.Name.tooLong("name"); problem != "" {
+		return errorReply("toolmesh.describe: " + problem)
+	}
+	name := req.Name.Text
 	d, ok := c.view.descBySanitized[name]
 	if !ok {
 		d, ok = c.view.descBySanitized[sanitizeName(name)]

@@ -757,6 +757,65 @@ func TestGate_evalPolicy_PolicyModifiesResponseContent(t *testing.T) {
 	}
 }
 
+// TestGate_WithheldContent pins what becomes of a result whose content a
+// policy takes away: the caller does not get it, whichever way the policy
+// chose.
+func TestGate_WithheldContent(t *testing.T) {
+	for policy, wantErr := range map[string]string{
+		`ctx.response.content = [];`:             "",
+		`ctx.response.content = null;`:           "",
+		`ctx.response.content = undefined;`:      "",
+		`delete ctx.response.content;`:           "",
+		`ctx.response = null;`:                   "",
+		`delete ctx.response;`:                   "",
+		`ctx.response.content = "withheld";`:     "ctx.response.content is no array",
+		`ctx.response.content = {type: "text"};`: "ctx.response.content is no array",
+		`ctx.response = "withheld";`:             "ctx.response is no object",
+	} {
+		dir := t.TempDir()
+		writePolicy(t, dir, "withhold.js", policy)
+		g, err := New(dir, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := &backend.ToolResult{Content: []any{map[string]any{testContentKeyType: testContentText, testContentText: "sensitive data"}}}
+		out, err := g.Evaluate(GateContext{User: userctx.UserContext{UserID: "u1", Authenticated: true}, Tool: testToolName, Response: result})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.Allowed != (wantErr == "") || !strings.Contains(out.Reason, wantErr) {
+			t.Errorf("%s: allowed = %v, %q, want the reason %q", policy, out.Allowed, out.Reason, wantErr)
+		}
+		if wantErr != "" {
+			continue
+		}
+		if result.Content == nil || len(result.Content) != 0 || len(out.Modifications) != 1 {
+			t.Errorf("%s: content %v, modifications %v", policy, result.Content, out.Modifications)
+		}
+	}
+}
+
+// TestGate_ParamsTakenAway pins that a policy which leaves no parameters
+// refuses the call instead of letting it pass as it was.
+func TestGate_ParamsTakenAway(t *testing.T) {
+	for _, policy := range []string{`ctx.params = null;`, `delete ctx.params;`, `ctx.params = [1];`, `ctx.params = "none";`} {
+		dir := t.TempDir()
+		writePolicy(t, dir, "params.js", policy)
+		g, err := New(dir, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		gctx := GateContext{User: userctx.UserContext{UserID: "u1", Authenticated: true}, Tool: testToolName, Phase: PhasePre, Params: map[string]any{"a": "b"}}
+		out, err := g.Evaluate(gctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.Allowed || !strings.Contains(out.Reason, "ctx.params is no object") {
+			t.Errorf("%s: allowed = %v, %q", policy, out.Allowed, out.Reason)
+		}
+	}
+}
+
 func TestGate_evalPolicy_NilResponse(t *testing.T) {
 	dir := t.TempDir()
 	writePolicy(t, dir, "check_nil.js", `

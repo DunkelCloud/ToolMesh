@@ -252,3 +252,24 @@ func TestEditDistance(t *testing.T) {
 		})
 	}
 }
+
+// TestParamError_LongNames pins that the names a caller chose do not make the
+// error, which goes into the log, as long as they like.
+func TestParamError_LongNames(t *testing.T) {
+	params := map[string]any{strings.Repeat("x", 1<<20): 1}
+	for i := range 1000 {
+		params[fmt.Sprintf("a%03d", i)] = 1
+	}
+	err := ValidateParams("crm_get", map[string]ParamDef{"a": {Type: jsTypeString}}, params)
+	if err == nil {
+		t.Fatal("accepted")
+	}
+	text := err.Error()
+	if len(text) > 8<<10 || !strings.Contains(text, `unknown parameter "a000" (did you mean "a"?)`) || !strings.Contains(text, "961 more unknown parameters") {
+		t.Errorf("%d bytes: %.300s", len(text), text)
+	}
+	err = ValidateParams("crm_get", nil, map[string]any{strings.Repeat("ä", 1000): 1})
+	if text := err.Error(); len(text) > 300 || !strings.Contains(text, `ä…"`) {
+		t.Errorf("one long name: %q", text)
+	}
+}

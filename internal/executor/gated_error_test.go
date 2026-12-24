@@ -34,13 +34,36 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 	"github.com/DunkelCloud/ToolMesh/internal/gate"
 	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
+	"github.com/DunkelCloud/ToolMesh/internal/unit"
 	"github.com/DunkelCloud/ToolMesh/internal/userctx"
 )
 
 const (
 	gatedNumber     = "4111 1111"
+	gatedMasked     = "no contract for card [CARD]"
 	gatedMaskPolicy = `if (ctx.phase === "post") { ctx.response.content.forEach(function (c) { c.text = c.text.replace(/4111 1111/g, "[CARD]"); }); }`
 )
+
+// throwingUnit is a backend with a unit whose tool find throws.
+func throwingUnit(t *testing.T) backend.ToolBackend {
+	t.Helper()
+	dir := t.TempDir()
+	for name, text := range map[string]string{
+		"notes.dadl": "spec: \"https://dadl.ai/spec/dadl-spec-v0.1.md\"\nbackend:\n  name: notesapi\n  type: rest\n  base_url: \"https://api.example.com\"\n  tools:\n    get: {method: GET, path: /notes}\n",
+		"unit.yaml":  "unit: notes\nimplementation: ./notes.js\nbackends:\n  - name: notesapi\n    transport: rest\n    dadl: ./notes.dadl\n    url: \"https://api.example.com\"\n",
+		"notes.js":   `function describe() { return { tools: [{ name: "find" }] }; } async function find() { throw new Error("no contract for card ` + gatedNumber + `"); }`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := unit.LoadUnit(t.Context(), dir, "", credentials.NewEmbeddedStore(), dadl.NewCredentialOwners(unit.EntryNames(dir)...), nil, newTestLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(res.Adapter.Close)
+	return backend.NewCompositeBackend(map[string]backend.ToolBackend{"notes": res.Backend})
+}
 
 // gatedPipeline is a gate with one policy.
 func gatedPipeline(t *testing.T, policy string) *gate.Pipeline {
@@ -79,8 +102,9 @@ func TestExecuteTool_PoliciesSeeErrors(t *testing.T) {
 		backend            backend.ToolBackend
 		want               string
 	}{
-		{"MCP server, masked", "crm_find", gatedMaskPolicy, adapter, "no contract for card [CARD]"},
-		{"API, masked", testGitHubCreateRepo, gatedMaskPolicy, failing, "no contract for card [CARD]"},
+		{"MCP server, masked", "crm_find", gatedMaskPolicy, adapter, gatedMasked},
+		{"unit, masked", "notes_find", gatedMaskPolicy, throwingUnit(t), gatedMasked},
+		{"API, masked", testGitHubCreateRepo, gatedMaskPolicy, failing, gatedMasked},
 		{"API, text taken out", testGitHubCreateRepo, `if (ctx.phase === "post") { ctx.response.content = []; }`, failing, "backend execution failed"},
 		{"API, refused", testGitHubCreateRepo, `if (ctx.phase === "post") { throw "not for you"; }`, failing, "not for you"},
 		{"API, unchanged", testGitHubCreateRepo, `if (ctx.phase === "pre") { ctx.params.a = 1; }`, failing, "no contract for card " + gatedNumber},

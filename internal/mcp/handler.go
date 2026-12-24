@@ -57,8 +57,13 @@ type Handler struct {
 	rawTS         string // raw TypeScript content for built-in tools
 	metrics       *metrics.Registry
 	logger        *slog.Logger
-	debugTools    bool          // when true, expose debug_echo and debug_generate
-	hints         *hintNotifier // first-use backend hint delivery; nil = disabled
+	// searches bounds the searches of discover_tools of each user, and
+	// matchTime how long the pattern of one is matched; 0 is
+	// maxDiscoverMatchTime.
+	searches   searchLimit
+	matchTime  time.Duration
+	debugTools bool          // when true, expose debug_echo and debug_generate
+	hints      *hintNotifier // first-use backend hint delivery; nil = disabled
 
 	// accessHints maps an access class to the config.AccessHints* value
 	// whose MCP hints the tools of that class under expose_tools get
@@ -410,6 +415,12 @@ func (h *Handler) handleDiscoverTools(ctx context.Context, params map[string]any
 		return discoverErrorResult(refused), nil
 	}
 
+	release, err := h.searches.acquire(ctx)
+	if err != nil {
+		return discoverErrorResult(toolDiscoverTools + ": " + err.Error()), nil
+	}
+	defer release()
+
 	tools, err := h.backend.ListTools(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list tools: %w", err)
@@ -419,7 +430,11 @@ func (h *Handler) handleDiscoverTools(ctx context.Context, params map[string]any
 	// reaches the other one.
 	tools = h.sandboxTools(tools)
 
-	matchCtx, cancel := context.WithTimeout(ctx, maxDiscoverMatchTime)
+	matchTime := h.matchTime
+	if matchTime <= 0 {
+		matchTime = maxDiscoverMatchTime
+	}
+	matchCtx, cancel := context.WithTimeout(ctx, matchTime)
 	defer cancel()
 	filtered, err := matchTools(matchCtx, re, tools)
 	if err != nil {

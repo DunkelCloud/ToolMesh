@@ -177,3 +177,21 @@ func TestCoerce_UnknownTool(t *testing.T) {
 		t.Error("unknown tool params should pass through unchanged")
 	}
 }
+
+// TestCoerce_LongNames pins that the names of undeclared arguments are cut in
+// the error and in the log.
+func TestCoerce_LongNames(t *testing.T) {
+	var log strings.Builder
+	c := NewCoercer([]ToolDef{{Name: "crm_get"}}, slog.New(slog.NewTextHandler(&log, nil)))
+	params := map[string]any{strings.Repeat("A", 1<<20): 1}
+	for i := range 1000 {
+		params["a"+strings.Repeat("b", i)] = 1
+	}
+	_, err := c.Coerce("crm_get", params)
+	if err == nil || len(err.Error()) > 8<<10 || !strings.Contains(err.Error(), "and 961 more") || !strings.Contains(err.Error(), `"abb"`) {
+		t.Errorf("err = %.300v", err)
+	}
+	if log.Len() == 0 || log.Len() > 8<<10 {
+		t.Errorf("%d bytes in the log", log.Len())
+	}
+}

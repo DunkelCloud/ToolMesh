@@ -162,6 +162,12 @@ type CodeRunner struct {
 	perUserMax int
 	perUserMu  sync.Mutex
 	perUser    map[string]int
+	// answering counts, of these, the slots of runs that have ended and
+	// whose answer is still on its way to the client: the server holds it
+	// in memory until then. slotFreed is closed, and replaced, when a slot
+	// becomes free. perUserMu guards both.
+	answering map[string]int
+	slotFreed chan struct{}
 	// hints delivers a backend's first-use hint alongside the call that
 	// triggered it. Set by NewHandler to the handler's own notifier so both
 	// surfaces share one ledger; nil is valid and emits nothing.
@@ -271,8 +277,10 @@ func (r *CodeRunner) OnError() string {
 // SetMaxConcurrent bounds the execute_code runs in progress at once. One
 // user may hold at most half of the slots, rounded up; a run beyond that
 // share is refused at once. A run that finds every slot taken waits up to
-// codeSlotWait for one and is then refused with an error result. n <= 0
-// removes both bounds. Call it before the runner handles requests.
+// codeSlotWait for one and is then refused with an error result. So does one
+// beyond the share when the answer of another run of the user is still being
+// sent: a run keeps its slot until its answer is out. n <= 0 removes both
+// bounds. Call it before the runner handles requests.
 func (r *CodeRunner) SetMaxConcurrent(n int) {
 	if n <= 0 {
 		r.slots = nil
@@ -282,53 +290,115 @@ func (r *CodeRunner) SetMaxConcurrent(n int) {
 	r.slots = make(chan struct{}, n)
 	r.perUserMax = (n + 1) / 2
 	r.perUser = make(map[string]int)
+	r.answering = make(map[string]int)
+	r.slotFreed = make(chan struct{})
 }
 
-// acquireSlot takes a run slot for the user of ctx and returns the function
-// that frees it.
-func (r *CodeRunner) acquireSlot(ctx context.Context) (release func(), err error) {
+// runSlot is the slot of a run. The zero value is that of a run without a
+// limit.
+type runSlot struct {
+	r    *CodeRunner
+	user string
+}
+
+// ended notes that the run has ended and its answer remains to be sent.
+func (s runSlot) ended() {
+	if s.r == nil {
+		return
+	}
+	s.r.perUserMu.Lock()
+	s.r.answering[s.user]++
+	s.r.perUserMu.Unlock()
+}
+
+// free gives back the slot of a run that has ended.
+func (s runSlot) free() {
+	if s.r == nil {
+		return
+	}
+	<-s.r.slots
+	s.r.leaveShare(s.user, true)
+}
+
+// leaveShare takes a slot out of the share of user, answering when its run
+// had one.
+func (r *CodeRunner) leaveShare(user string, answering bool) {
+	r.perUserMu.Lock()
+	defer r.perUserMu.Unlock()
+	if answering {
+		r.answering[user]--
+		if r.answering[user] <= 0 {
+			delete(r.answering, user)
+		}
+	}
+	r.perUser[user]--
+	if r.perUser[user] <= 0 {
+		delete(r.perUser, user)
+	}
+	close(r.slotFreed)
+	r.slotFreed = make(chan struct{})
+}
+
+// joinShare takes a slot out of the share of user. When the share is used up
+// but the answer of one of its runs is on its way, freed tells when to ask
+// again.
+func (r *CodeRunner) joinShare(user string) (freed <-chan struct{}, err error) {
+	r.perUserMu.Lock()
+	defer r.perUserMu.Unlock()
+	switch {
+	case r.perUser[user] < r.perUserMax:
+		r.perUser[user]++
+		return nil, nil
+	case r.answering[user] > 0:
+		return r.slotFreed, nil
+	}
+	return nil, fmt.Errorf("execute_code: %d of your runs are already in progress, the share one user may hold on this server; try again when one has finished", r.perUserMax)
+}
+
+// acquireSlot takes a run slot for the user of ctx.
+func (r *CodeRunner) acquireSlot(ctx context.Context) (runSlot, error) {
 	slots := r.slots
 	if slots == nil {
-		return func() {}, nil
+		return runSlot{}, nil
 	}
 	user := ""
 	if uc := userctx.FromContext(ctx); uc != nil {
 		user = uc.UserID
 	}
-	r.perUserMu.Lock()
-	if r.perUser[user] >= r.perUserMax {
-		r.perUserMu.Unlock()
-		return nil, fmt.Errorf("execute_code: %d of your runs are already in progress, the share one user may hold on this server; try again when one has finished", r.perUserMax)
-	}
-	r.perUser[user]++
-	r.perUserMu.Unlock()
-	giveBack := func() {
-		r.perUserMu.Lock()
-		r.perUser[user]--
-		if r.perUser[user] <= 0 {
-			delete(r.perUser, user)
-		}
-		r.perUserMu.Unlock()
-	}
-
 	wait := r.slotWait
 	if wait <= 0 {
 		wait = codeSlotWait
 	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
+	canceled := func() error { return fmt.Errorf("execute_code: no free run slot: %w", ctx.Err()) }
+
+	for {
+		freed, err := r.joinShare(user)
+		if err != nil {
+			return runSlot{}, err
+		}
+		if freed == nil {
+			break
+		}
+		select {
+		case <-freed:
+		case <-ctx.Done():
+			return runSlot{}, canceled()
+		case <-timer.C:
+			return runSlot{}, fmt.Errorf("execute_code: %d of your runs are in progress or have an answer you have not taken yet, the share one user may hold on this server; read the answers and try again", r.perUserMax)
+		}
+	}
+
 	select {
 	case slots <- struct{}{}:
-		return func() {
-			<-slots
-			giveBack()
-		}, nil
+		return runSlot{r, user}, nil
 	case <-ctx.Done():
-		giveBack()
-		return nil, fmt.Errorf("execute_code: no free run slot: %w", ctx.Err())
+		r.leaveShare(user, false)
+		return runSlot{}, canceled()
 	case <-timer.C:
-		giveBack()
-		return nil, fmt.Errorf("execute_code: %d runs are already in progress, the limit of this server; try again shortly", cap(slots))
+		r.leaveShare(user, false)
+		return runSlot{}, fmt.Errorf("execute_code: %d runs are already in progress, the limit of this server; try again shortly", cap(slots))
 	}
 }
 
@@ -499,12 +569,15 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 	// not this one.
 	view := r.currentView(ctx)
 
-	release, err := r.acquireSlot(ctx)
+	slot, err := r.acquireSlot(ctx)
 	if err != nil {
 		r.logger.WarnContext(ctx, "execute_code refused", outcomeError, err)
 		return textResult(err.Error()), nil
 	}
-	defer release()
+	defer func() {
+		slot.ended()
+		answerOf(ctx).whenSent(slot.free)
+	}()
 
 	// The script runs in a process of its own (see scriptproc), which ends
 	// when the script passes a limit of the run; this server answers its
@@ -569,10 +642,11 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 		return run.refusal, nil
 	}
 	if end.Error != "" {
-		if len(end.Error) > maxScriptErrorBytes {
-			end.Error = strings.ToValidUTF8(end.Error[:maxScriptErrorBytes], "") + "…"
-		}
-		return fail(errors.New(end.Error))
+		return fail(errors.New(cutText(end.Error, maxScriptErrorBytes)))
+	}
+	if len(end.Return) > maxRunResultBytes {
+		// Its process does not hand over such a value (see runCodeScript).
+		return fail(errors.New("execute_code: the return value is too long"))
 	}
 	if err := run.stoppedRun(); err != nil {
 		return fail(err)
@@ -1062,23 +1136,55 @@ func (r *CodeRunner) buildResult(results []any, returned any, console int) *back
 	}
 }
 
-// entryWithin is the JSON of the entry of a call, with the size of the
-// result in its place when it takes more than room.
-func entryWithin(entry any, room int) (json.RawMessage, error) {
+// leftOutResult stands in the entry of a call for a result the run did not
+// keep (see codeRun.list).
+type leftOutResult struct {
+	size   int
+	failed bool
+}
+
+// callResult returns the size of the result in the entry of a call and
+// whether it is one of a failed call; ok is false for an entry without one.
+func callResult(entry any) (size int, failed, ok bool) {
 	m, _ := entry.(map[string]any)
-	tr, _ := m[resultKeyResult].(*backend.ToolResult)
-	if tr == nil || contentBytes(tr) <= room {
-		if raw, err := json.Marshal(entry); err != nil || tr == nil || len(raw) <= room {
+	switch result := m[resultKeyResult].(type) {
+	case *backend.ToolResult:
+		if result != nil {
+			return contentBytes(result), result.IsError, true
+		}
+	case leftOutResult:
+		return result.size, result.failed, true
+	}
+	return 0, false, false
+}
+
+// entryWithin is the JSON of the entry of a call. One that takes more than
+// room has the size of the result in its place, and the arguments of a failed
+// call only if they fit then. What is left is short: the name of the tool,
+// texts of ToolMesh, and an error text no longer than a ToolError has it.
+func entryWithin(entry any, room int) (json.RawMessage, error) {
+	size, failed, ok := callResult(entry)
+	m, isMap := entry.(map[string]any)
+	if _, leftOut := m[resultKeyResult].(leftOutResult); !isMap || !leftOut && size <= room {
+		if raw, err := json.Marshal(entry); err != nil || !isMap || len(raw) <= room {
 			return raw, err
 		}
 	}
 	short := maps.Clone(m)
-	delete(short, resultKeyResult)
-	short[resultKeyBytes] = contentBytes(tr)
-	if !tr.IsError {
-		short[resultKeyStatus] = resultStatusOK
+	if ok {
+		delete(short, resultKeyResult)
+		short[resultKeyBytes] = size
+		if !failed {
+			short[resultKeyStatus] = resultStatusOK
+		}
+		addNotice(short, fmt.Sprintf("The result is left out: this run answers more than %d MB. Return only what you need of it.", maxRunResultBytes>>20))
 	}
-	addNotice(short, fmt.Sprintf("The result is left out: this run answers more than %d MB. Return only what you need of it.", maxRunResultBytes>>20))
+	raw, err := json.Marshal(short)
+	if err != nil || len(raw) <= room || short[resultKeyParams] == nil {
+		return raw, err
+	}
+	delete(short, resultKeyParams)
+	addNotice(short, fmt.Sprintf("The arguments are left out: this run answers more than %d MB.", maxRunResultBytes>>20))
 	return json.Marshal(short)
 }
 
@@ -1096,23 +1202,23 @@ func compactCallResults(results []any) []any {
 			compacted[i] = entry
 			continue
 		}
-		tr, ok := m[resultKeyResult].(*backend.ToolResult)
-		if !ok || tr == nil || tr.IsError {
+		size, failed, ok := callResult(m)
+		if !ok || failed {
 			compacted[i] = entry
 			continue
 		}
-		compacted[i] = compactEntry(m, tr)
+		compacted[i] = compactEntry(m, size)
 	}
 	return compacted
 }
 
 // compactEntry is the {tool, status, resultBytes} summary of a successful
-// call entry.
-func compactEntry(m map[string]any, tr *backend.ToolResult) map[string]any {
+// call entry whose result has size bytes.
+func compactEntry(m map[string]any, size int) map[string]any {
 	compact := map[string]any{
 		logKeyTool:      m[logKeyTool],
 		resultKeyStatus: resultStatusOK,
-		resultKeyBytes:  contentBytes(tr),
+		resultKeyBytes:  size,
 	}
 	// Carry the notice through compaction — it is the one part of the
 	// entry the caller cannot recover by re-reading the returned data.
@@ -1137,12 +1243,12 @@ func compactReadResults(results []any, isRead func(toolName string) bool) []any 
 		if !ok {
 			continue
 		}
-		tr, ok := m[resultKeyResult].(*backend.ToolResult)
-		if !ok || tr == nil || tr.IsError {
+		size, failed, ok := callResult(m)
+		if !ok || failed {
 			continue
 		}
 		if name, _ := m[logKeyTool].(string); isRead(name) {
-			compacted[i] = compactEntry(m, tr)
+			compacted[i] = compactEntry(m, size)
 		}
 	}
 	return compacted

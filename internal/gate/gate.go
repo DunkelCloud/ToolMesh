@@ -406,10 +406,12 @@ func (g *Gate) evalPolicy(p policy, gctx GateContext) ([]audit.PolicyModificatio
 	// content. Done unconditionally for post-phase so a policy that
 	// rewrites content blocks (even if the JSON happens to be byte-equal)
 	// is still reflected in the live struct.
-	if resp, ok := exported["response"].(map[string]any); ok && gctx.Response != nil {
-		if content, ok := resp["content"].([]any); ok {
-			gctx.Response.Content = content
+	if gctx.Response != nil {
+		content, err := contentAfter(exported)
+		if err != nil {
+			return nil, err
 		}
+		gctx.Response.Content = content
 	}
 
 	// Propagate params mutations back to the live params map in pre-phase
@@ -421,13 +423,15 @@ func (g *Gate) evalPolicy(p policy, gctx GateContext) ([]audit.PolicyModificatio
 	// the caller. Post-phase mutations of params are intentionally ignored:
 	// the backend has already run, so changes would only mislead the audit.
 	if gctx.Phase == PhasePre && gctx.Params != nil {
-		if newParams, ok := exported["params"].(map[string]any); ok {
-			for k := range gctx.Params {
-				delete(gctx.Params, k)
-			}
-			for k, v := range newParams {
-				gctx.Params[k] = v
-			}
+		newParams, ok := exported["params"].(map[string]any)
+		if !ok {
+			return nil, errors.New("ctx.params is no object")
+		}
+		for k := range gctx.Params {
+			delete(gctx.Params, k)
+		}
+		for k, v := range newParams {
+			gctx.Params[k] = v
 		}
 	}
 
@@ -472,6 +476,25 @@ func exportCtx(vm *goja.Runtime) map[string]any {
 		return map[string]any{}
 	}
 	return exported
+}
+
+// contentAfter returns ctx.response.content as a policy left it. One that sets
+// it, or ctx.response, to null or deletes it withholds the result. Any other
+// value that is no list of content blocks is an error, which refuses the
+// call: the policy meant the caller to see something else than the result.
+func contentAfter(exported map[string]any) ([]any, error) {
+	resp, ok := exported["response"].(map[string]any)
+	if !ok && exported["response"] != nil {
+		return nil, errors.New("ctx.response is no object")
+	}
+	content, ok := resp["content"].([]any)
+	if !ok && resp["content"] != nil {
+		return nil, errors.New("ctx.response.content is no array")
+	}
+	if content == nil {
+		content = []any{}
+	}
+	return content, nil
 }
 
 // snapshotResponseContent returns the JSON encoding of ctx.response.content

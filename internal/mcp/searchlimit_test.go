@@ -50,35 +50,35 @@ func TestDiscoverTools_EndsInTime(t *testing.T) {
 	if text := fmt.Sprint(res.Content); !res.IsError || !strings.Contains(text, "takes too long") {
 		t.Errorf("after %s: %.200s", time.Since(start), text)
 	}
-	if len(h.searches.users) != 0 {
-		t.Errorf("searches left: %v", h.searches.users)
+	if n := h.searches.Users(); n != 0 {
+		t.Errorf("searches of %d users left", n)
 	}
 }
 
 // TestSearchLimit pins that a user runs two searches at once, that a third
 // waits for one of them, and that other users do not.
 func TestSearchLimit(t *testing.T) {
-	var l searchLimit
-	one, err := l.acquire(testCtx())
+	l := newSearchLimit()
+	one, err := startSearch(testCtx(), l)
 	if err != nil {
 		t.Fatal(err)
 	}
-	two, err := l.acquire(testCtx())
+	two, err := startSearch(testCtx(), l)
 	if err != nil {
 		t.Fatal(err)
 	}
 	short, cancel := context.WithTimeout(testCtx(), 30*time.Millisecond)
 	defer cancel()
-	if _, err := l.acquire(short); err == nil {
+	if _, err := startSearch(short, l); err == nil {
 		t.Error("a third search of the user ran")
 	}
-	other, err := l.acquire(otherUserCtx("someone else"))
+	other, err := startSearch(otherUserCtx("someone else"), l)
 	if err != nil {
 		t.Errorf("another user: %v", err)
 	}
 	third := make(chan func(), 1)
 	go func() {
-		release, err := l.acquire(testCtx())
+		release, err := startSearch(testCtx(), l)
 		if err != nil {
 			t.Errorf("the third search: %v", err)
 			release = func() {}
@@ -89,7 +89,7 @@ func TestSearchLimit(t *testing.T) {
 	for _, release := range []func(){two, other, <-third} {
 		release()
 	}
-	if len(l.users) != 0 {
-		t.Errorf("users left: %v", l.users)
+	if n := l.Users(); n != 0 {
+		t.Errorf("%d users left", n)
 	}
 }

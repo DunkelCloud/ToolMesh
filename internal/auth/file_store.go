@@ -499,10 +499,9 @@ func (s *FileTokenStore) drop(kind removedKind, key string) {
 }
 
 // applyRemovals removes from dst every entry whose removal dst has not been
-// told about. It stops at the first
-// entry dst cannot be told about: dst is unreachable then, and every
-// further attempt would wait for it again. The removals stay remembered for
-// a while after dst was told (removalGrace).
+// told about. It stops at the first entry dst cannot be told about: dst is
+// unreachable then, and every further attempt would wait for it again. The
+// removals stay remembered for a while after dst was told (removalGrace).
 func (s *FileTokenStore) applyRemovals(ctx context.Context, dst TokenStore) {
 	for _, r := range s.removed.pendingList() {
 		if err := applyRemoval(ctx, dst, r.kind, r.token); err != nil {

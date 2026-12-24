@@ -125,6 +125,9 @@ func (a *MCPAdapter) connectOnce(ctx context.Context, client *mcp.Client, entry 
 // The SDK reports the status of an answer as text only.
 func refusalClass(transport mcp.Transport) toolerr.Class {
 	var client *http.Client
+	if bounded, ok := transport.(*boundedTransport); ok {
+		transport = bounded.Transport
+	}
 	switch t := transport.(type) {
 	case *mcp.StreamableClientTransport:
 		client = t.HTTPClient
@@ -203,17 +206,39 @@ func (t *sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	if trace != nil {
 		trace.sent.Store(true)
 	}
+	// The SDK ends the session when it has asked for the rest of an answer
+	// in vain too often. The call fails before that.
+	last := false
+	if first := firstRequest(req); isResume(first) {
+		if first == req {
+			trace.countResume(req.Header.Get(lastEventHeader))
+		}
+		if trace.tries > maxResumes {
+			release()
+			return noRest(req, trace), nil
+		}
+		last = trace.tries == maxResumes
+	}
 	resp, err := t.base.RoundTrip(req.WithContext(ctx))
 	if err != nil {
 		t.note(req, 0)
+		if last && ctx.Err() == nil {
+			release()
+			return noRest(req, trace), nil
+		}
 		release()
 		if t.eventsOnly && trace != nil {
 			// The other transport marks these errors itself.
-			err = fmt.Errorf("%w: %w", errCallNotDelivered, err)
+			err = fmt.Errorf("%w: %w", errCallCutOff, err)
 		}
 		return nil, err
 	}
 	t.note(req, resp.StatusCode)
+	if last && isRedirect(resp) {
+		_ = resp.Body.Close()
+		release()
+		return noRest(req, trace), nil
+	}
 	if err := t.takeAnswer(req, resp); err != nil {
 		release()
 		return nil, err

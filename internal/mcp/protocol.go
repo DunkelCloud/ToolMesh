@@ -16,6 +16,7 @@ package mcp
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -459,10 +460,15 @@ func (s *Server) handleSubscriptionsListen(w http.ResponseWriter, r *http.Reques
 			"notifications": map[string]any{},
 		},
 	}
-	if err := writeSSEMessage(w, flusher, acknowledged); err != nil {
-		return
+	for _, message := range []map[string]any{acknowledged, result} {
+		data, err := json.Marshal(message)
+		if err == nil {
+			err = writeSSEMessage(w, flusher, data)
+		}
+		if err != nil { // the client is gone
+			return
+		}
 	}
-	_ = writeSSEMessage(w, flusher, result) // error is client-disconnect; nothing to do
 }
 
 // recordRequest counts one request of the MCP endpoint by method and by the

@@ -17,10 +17,9 @@ package mcp
 import (
 	"context"
 	"errors"
-	"sync"
 	"time"
 
-	"github.com/DunkelCloud/ToolMesh/internal/userctx"
+	"github.com/DunkelCloud/ToolMesh/internal/userlimit"
 )
 
 const (
@@ -34,58 +33,16 @@ const (
 // errSearchesRunning refuses a search after searchWait.
 var errSearchesRunning = errors.New("your other searches are still running; try again when they have ended")
 
-// searchLimit bounds the searches of each user. The zero value is ready.
-type searchLimit struct {
-	mu    sync.Mutex
-	users map[string]*userSearches
-}
+func newSearchLimit() *userlimit.Limit { return userlimit.New(maxUserSearches, 0, 0) }
 
-// userSearches are the searches of a user, running or waiting.
-type userSearches struct {
-	slots chan struct{}
-	known int // guarded by searchLimit.mu
-}
-
-// acquire waits until a search of the user of ctx may run, for no longer than
-// searchWait, and returns the function that ends it.
-func (l *searchLimit) acquire(ctx context.Context) (release func(), err error) {
-	user := ""
-	if uc := userctx.FromContext(ctx); uc != nil {
-		user = uc.UserID
-	}
-	l.mu.Lock()
-	if l.users == nil {
-		l.users = make(map[string]*userSearches)
-	}
-	s := l.users[user]
-	if s == nil {
-		s = &userSearches{slots: make(chan struct{}, maxUserSearches)}
-		l.users[user] = s
-	}
-	s.known++
-	l.mu.Unlock()
-	leave := func() {
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		s.known--
-		if s.known == 0 {
-			delete(l.users, user)
-		}
-	}
-
-	timer := time.NewTimer(searchWait)
-	defer timer.Stop()
-	select {
-	case s.slots <- struct{}{}:
-		return func() {
-			<-s.slots
-			leave()
-		}, nil
-	case <-ctx.Done():
-		err = ctx.Err()
-	case <-timer.C:
+// startSearch waits until a search of the user of ctx may run, for no longer
+// than searchWait, and returns the function that ends it.
+func startSearch(ctx context.Context, l *userlimit.Limit) (release func(), err error) {
+	wait, cancel := context.WithTimeout(ctx, searchWait)
+	defer cancel()
+	release, err = l.Acquire(wait, 1)
+	if err != nil && ctx.Err() == nil {
 		err = errSearchesRunning
 	}
-	leave()
-	return nil, err
+	return release, err
 }

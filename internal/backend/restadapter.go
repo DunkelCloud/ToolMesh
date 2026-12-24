@@ -1002,10 +1002,14 @@ func (a *RESTAdapter) execute(ctx context.Context, toolName string, params map[s
 	params, done, err := a.substituteBlobHandles(ctx, &tool, params)
 	defer done()
 	if err != nil {
+		class := toolerr.ClassSchema
+		if errors.Is(err, context.DeadlineExceeded) {
+			class = toolerr.ClassTimeout // no room for the files in time
+		}
 		return &ToolResult{
 			Content:      []any{textContent(fmt.Sprintf("Error: %s", err))},
 			IsError:      true,
-			FailureClass: toolerr.ClassSchema,
+			FailureClass: class,
 		}, nil
 	}
 

@@ -44,10 +44,12 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
 	"github.com/DunkelCloud/ToolMesh/internal/blob"
 	"github.com/DunkelCloud/ToolMesh/internal/config"
+	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 	"github.com/DunkelCloud/ToolMesh/internal/health"
 	"github.com/DunkelCloud/ToolMesh/internal/metrics"
 	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 	"github.com/DunkelCloud/ToolMesh/internal/userctx"
+	"github.com/DunkelCloud/ToolMesh/internal/userlimit"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -79,9 +81,12 @@ type Server struct {
 	bearerThrottle *auth.LoginThrottle
 	callerClasses  *config.CallerClasses
 	metrics        *metrics.Registry
-	blobStore      *blob.Store
-	uploadLimits   blob.UploadLimits
-	health         HealthReporter
+	// unsent bounds the answers of tool calls that wait for clients to read
+	// them (see toolAnswer).
+	unsent       *userlimit.Limit
+	blobStore    *blob.Store
+	uploadLimits blob.UploadLimits
+	health       HealthReporter
 
 	// unlistedProxyWarned is when warnLimitBehindUnlistedProxy last logged,
 	// in Unix nanoseconds; 0 means never.
@@ -132,6 +137,7 @@ func NewServer(handler *Handler, cfg *config.Config, logger *slog.Logger, tokenS
 		bearerThrottle: auth.NewLoginThrottle(bearerThrottleConfig(cfg), nil, logger),
 		callerClasses:  callerClasses,
 		metrics:        m,
+		unsent:         userlimit.New(maxUnsentBytes, 0, maxUnsentBytes),
 	}
 	s.users.Store(userStore)
 	s.apiKeys.Store(apiKeys)
@@ -653,7 +659,9 @@ func (s *Server) handleToolsCall(w http.ResponseWriter, ctx context.Context, req
 		return
 	}
 
-	s.writeResult(w, req, toolResultToMCP(result))
+	body, release := s.toolAnswer(ctx, req, name, result)
+	defer release()
+	writeJSONBody(w, http.StatusOK, body)
 }
 
 // sseKeepaliveInterval is how often a comment ping is written to a streaming
@@ -730,15 +738,18 @@ func (s *Server) handleToolsCallStreaming(w http.ResponseWriter, ctx context.Con
 			}
 			flusher.Flush()
 		case cr := <-resCh:
-			var envelope map[string]any
+			var data []byte
+			release := func() {}
 			if cr.err != nil {
 				// M-17: log full error server-side, return a safe message.
 				s.logger.ErrorContext(ctx, "tool call failed", logKeyTool, name, outcomeError, cr.err)
-				envelope = jsonRPCErrorEnvelope(req.ID, -32603, toolCallErrorMessage(cr.err))
+				data, _ = json.Marshal(jsonRPCErrorEnvelope(req.ID, -32603, toolCallErrorMessage(cr.err)))
 			} else {
-				envelope = jsonRPCResultEnvelope(req.ID, finishResult(req, toolResultToMCP(cr.result)))
+				data, release = s.toolAnswer(ctx, req, name, cr.result)
 			}
-			if werr := writeSSEMessage(w, flusher, envelope); werr != nil {
+			werr := writeSSEMessage(w, flusher, data)
+			release()
+			if werr != nil {
 				s.logger.DebugContext(ctx, "sse final message write failed; client gone", logKeyTool, name, outcomeError, werr)
 			}
 			return
@@ -771,19 +782,62 @@ func unwrapFlusher(w http.ResponseWriter) (http.Flusher, bool) {
 	}
 }
 
-// writeSSEMessage writes a JSON-RPC payload as a single SSE "message" event and
-// flushes it. The payload is marshaled compactly so it occupies one data line.
-func writeSSEMessage(w http.ResponseWriter, flusher http.Flusher, payload map[string]any) error {
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
+// writeSSEMessage writes a JSON-RPC message, as json.Marshal returns it, as a
+// single SSE "message" event with one data line and flushes it.
+func writeSSEMessage(w http.ResponseWriter, flusher http.Flusher, data []byte) error {
 	boundWrite(w, len(data))
-	if _, err := fmt.Fprintf(w, "event: message\ndata: %s\n\n", data); err != nil {
-		return err
+	// Three writes: formatting the event would copy a large answer.
+	for _, part := range [][]byte{[]byte("event: message\ndata: "), data, []byte("\n\n")} {
+		if _, err := w.Write(part); err != nil {
+			return err
+		}
 	}
 	flusher.Flush()
 	return nil
+}
+
+const (
+	// maxUnsentBytes is what the answers of tool calls of one user may take
+	// while they wait for the client to read them. As much again may wait
+	// for that room.
+	maxUnsentBytes = 64 << 20
+	// freeUnsentBytes is the size up to which an answer does not count.
+	freeUnsentBytes = 64 << 10
+	// unsentWait is how long an answer waits for the room.
+	unsentWait = 10 * time.Second
+)
+
+// toolAnswer returns the answer to a tool call that returned result, and the
+// function to call once it has been sent. A client that does not read its
+// answers makes the server keep them: when those of a user take
+// maxUnsentBytes, the answer says instead that the result was left out.
+func (s *Server) toolAnswer(ctx context.Context, req *jsonRPCRequest, name string, result *backend.ToolResult) (body []byte, release func()) {
+	answer := func(result *backend.ToolResult) []byte {
+		mcpResult := finishResult(req, toolResultToMCP(result))
+		s.logger.Debug("mcp response", "id", req.ID, "result", redactedForLog{mcpResult})
+		body, err := json.Marshal(jsonRPCResultEnvelope(req.ID, mcpResult))
+		if err != nil {
+			s.logger.ErrorContext(ctx, "tool result has no JSON form", logKeyTool, name, outcomeError, err)
+			body, _ = json.Marshal(jsonRPCErrorEnvelope(req.ID, -32603, msgInternalError))
+		}
+		return body
+	}
+	body = answer(result)
+	size := len(body)
+	if size <= freeUnsentBytes {
+		return body, func() {}
+	}
+	wait, cancel := context.WithTimeout(ctx, unsentWait)
+	defer cancel()
+	release, err := s.unsent.Acquire(wait, int64(size))
+	if err != nil {
+		s.logger.WarnContext(ctx, "tool result left out: the client does not read its answers", logKeyTool, name, "bytes", size, outcomeError, err)
+		return answer(&backend.ToolResult{IsError: true, Content: []any{map[string]any{
+			contentKeyType: contentKeyText,
+			contentKeyText: fmt.Sprintf("The call ran, but its result of %s is left out: the answers to your other calls that have not been read yet take %s. Read them first, or make fewer calls at a time.", dadl.FormatByteSize(int64(size)), dadl.FormatByteSize(maxUnsentBytes)),
+		}}}), func() {}
+	}
+	return body, release
 }
 
 // boundWrite gives the client time to take the next size bytes of the answer:
@@ -2646,15 +2700,21 @@ type jsonRPCRequest struct {
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {
-	w.Header().Set("Content-Type", "application/json")
 	body, err := json.Marshal(data)
 	if err != nil {
+		w.Header().Set("Content-Type", mimeJSON)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
+	writeJSONBody(w, status, append(body, '\n'))
+}
+
+// writeJSONBody answers with body, which is JSON.
+func writeJSONBody(w http.ResponseWriter, status int, body []byte) {
+	w.Header().Set("Content-Type", mimeJSON)
 	boundWrite(w, len(body))
 	w.WriteHeader(status)
-	_, _ = w.Write(append(body, '\n')) // error is client-disconnect; nothing to do
+	_, _ = w.Write(body) // error is client-disconnect; nothing to do
 }
 
 func generateID() string {

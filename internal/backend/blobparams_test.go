@@ -33,6 +33,8 @@ import (
 
 	"github.com/DunkelCloud/ToolMesh/internal/blob"
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
+	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
+	"github.com/DunkelCloud/ToolMesh/internal/userctx"
 )
 
 // putBlobValue stores the file whose base64 text is value and returns the
@@ -403,7 +405,9 @@ func TestWithScriptBlobs_UploadTool(t *testing.T) {
 	handle, data := fx.file(t, 300)
 	time.Sleep(20 * time.Millisecond) // the clock of Windows is coarse
 	args := map[string]any{upParamTitle: upTitle, upParamFile: handle}
-	for text, ok := range map[string]bool{" " + handle: false, handle: true} {
+	// In this order: a finished upload answers the same call from its record.
+	for i, text := range []string{" " + handle, handle} {
+		ok := i == 1
 		ctx, cancel := context.WithTimeout(WithScriptBlobs(t.Context(), map[string]any{"note": text}), 10*time.Second)
 		res, err := fx.a.Execute(ctx, upTool, args)
 		cancel()
@@ -448,7 +452,8 @@ func TestWithScriptBlobs_UploadURL(t *testing.T) {
 }
 
 // TestInlineInFlight pins that the calls which send large files as text wait
-// for each other, so that they do not take any amount of memory together.
+// for each other, so that they do not take any amount of memory together, and
+// that those of one user keep no other user waiting.
 func TestInlineInFlight(t *testing.T) {
 	arrived, release := make(chan struct{}), make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -464,44 +469,53 @@ func TestInlineInFlight(t *testing.T) {
 		t.Fatal(err)
 	}
 	large := map[string]any{testParamModel: blob.Handle(id) + "#base64"}
-	// Other calls hold all the room.
-	if err := inlineInFlight.Acquire(t.Context(), maxInlineInFlight); err != nil {
+	short := func(ctx context.Context) context.Context {
+		ctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		t.Cleanup(cancel)
+		return ctx
+	}
+	other := userctx.WithUserContext(t.Context(), &userctx.UserContext{UserID: "somebody else"})
+	// Other calls of the user hold all of their room.
+	give, err := inlineInFlight.Acquire(t.Context(), maxInlineTotalBytes)
+	if err != nil {
 		t.Fatal(err)
 	}
-	short, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-	res, err := a.Execute(short, "describe_image", large)
-	if err != nil || !res.IsError || !strings.Contains(fmt.Sprint(res.Content), "left no room") {
+	res, err := a.Execute(short(t.Context()), "describe_image", large)
+	if err != nil || !res.IsError || !strings.Contains(fmt.Sprint(res.Content), "left no room") || res.FailureClass != toolerr.ClassTimeout {
 		t.Fatalf("without room: %+v, %v", res, err)
 	}
-	call := func(args map[string]any) chan bool {
+	call := func(ctx context.Context, args map[string]any) chan bool {
 		done := make(chan bool, 1)
 		go func() {
-			res, err := a.Execute(t.Context(), "describe_image", args)
+			res, err := a.Execute(ctx, "describe_image", args)
 			done <- err == nil && !res.IsError
 		}()
 		return done
 	}
-	done := call(map[string]any{testParamModel: blob.Handle(small) + "#base64"})
-	<-arrived // a small file needs no room
-	release <- struct{}{}
-	if !<-done {
-		t.Error("the call with a small file failed")
+	for what, done := range map[string]chan bool{
+		"small file":   call(t.Context(), map[string]any{testParamModel: blob.Handle(small) + "#base64"}),
+		"another user": call(other, large),
+	} {
+		<-arrived
+		release <- struct{}{}
+		if !<-done {
+			t.Errorf("%s: the call failed", what)
+		}
 	}
-	inlineInFlight.Release(maxInlineInFlight)
-	done = call(large)
+	give()
+	done := call(t.Context(), large)
 	<-arrived
-	if inlineInFlight.TryAcquire(maxInlineInFlight) {
+	if _, err := inlineInFlight.Acquire(short(t.Context()), maxInlineTotalBytes); err == nil {
 		t.Fatal("a call that waits for its API takes no room")
 	}
 	release <- struct{}{}
 	if !<-done {
 		t.Error("the call with a large file failed")
 	}
-	if !inlineInFlight.TryAcquire(maxInlineInFlight) {
+	if give, err = inlineInFlight.Acquire(short(t.Context()), maxInlineTotalBytes); err != nil {
 		t.Fatal("a call that ended still takes room")
 	}
-	inlineInFlight.Release(maxInlineInFlight)
+	give()
 }
 
 // zeros is an endless stream of zero bytes.

@@ -114,17 +114,35 @@ func TestMCPAdapter_AnswerFailsItsCallAlone(t *testing.T) {
 		wantErr   string
 		wantClass toolerr.Class
 	}{
-		{"401", always(http.StatusUnauthorized, "text/plain", "no"), "HTTP status 401 Unauthorized", toolerr.ClassAuth},
+		{"401", always(http.StatusUnauthorized, testTextPlain, "no"), "HTTP status 401 Unauthorized", toolerr.ClassAuth},
 		{"403 from a firewall", always(http.StatusForbidden, "text/html", "<html>blocked</html>"), "HTTP status 403 Forbidden", toolerr.ClassPermission},
 		{"400 without an ID", always(http.StatusBadRequest, contentTypeJSON, anIDLess), "HTTP status 400 Bad Request", toolerr.ClassSchema},
 		{"413", always(http.StatusRequestEntityTooLarge, contentTypeJSON, `{"error":"too large"}`), "HTTP status 413 Request Entity Too Large", toolerr.ClassTarget},
-		{"501", always(http.StatusNotImplemented, "text/plain", "no"), "HTTP status 501 Not Implemented", toolerr.ClassTarget},
-		{"503", always(http.StatusServiceUnavailable, "text/plain", "no"), "HTTP status 503 Service Unavailable", toolerr.ClassTarget},
+		{"501", always(http.StatusNotImplemented, testTextPlain, "no"), "HTTP status 501 Not Implemented", toolerr.ClassTarget},
+		{"503", always(http.StatusServiceUnavailable, testTextPlain, "no"), "HTTP status 503 Service Unavailable", toolerr.ClassTarget},
+		{"404 for a record", always(http.StatusNotFound, testTextPlain, "record not found"), "HTTP status 404 Not Found", toolerr.ClassTarget},
+		{"413 under another session", func(w http.ResponseWriter, r *http.Request, _ json.RawMessage) {
+			w.Header().Set(mcpSessionHeader, "another")
+			http.Error(w, "too large", http.StatusRequestEntityTooLarge)
+		}, "HTTP status 413 Request Entity Too Large", toolerr.ClassTarget},
+		{"307 to no URL", func(w http.ResponseWriter, _ *http.Request, _ json.RawMessage) {
+			w.Header().Set("Location", "http://[bad")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		}, "HTTP status 307 Temporary Redirect", toolerr.ClassTarget},
 		{"304", always(http.StatusNotModified, "", ""), "HTTP status 304 Not Modified", toolerr.ClassTarget},
 		{"400 with the ID", func(w http.ResponseWriter, _ *http.Request, id json.RawMessage) {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = io.WriteString(w, rpcAnswer(id, "error", `{"code":-32602,"message":"unknown tool"}`))
 		}, "unknown tool", toolerr.ClassTarget},
+		{"many values", func(w http.ResponseWriter, _ *http.Request, id json.RawMessage) {
+			w.Header().Set("Content-Type", contentTypeJSON)
+			_, _ = io.WriteString(w, rpcAnswer(id, "result", `{"content":[],"structuredContent":`+manyValues()+`}`))
+		}, "more than 1048576 JSON values", toolerr.ClassTarget},
+		{"an answer with a broken media type", func(w http.ResponseWriter, _ *http.Request, id json.RawMessage) {
+			w.Header().Set("Content-Type", contentTypeJSON+"; charset")
+			_, _ = io.WriteString(w, rpcAnswer(id, "result", `{"content":[]}`))
+		}, unusable, toolerr.ClassTarget},
+		{"two empty lines of data", events(func(json.RawMessage) string { return "data:\nid: 1\ndata:" }), unusable, toolerr.ClassTarget},
 		{"a login page", always(http.StatusOK, "text/html", "<html>login</html>"), unusable, toolerr.ClassTarget},
 		{"a redirect to a login page", func(w http.ResponseWriter, r *http.Request, _ json.RawMessage) {
 			http.Redirect(w, r, "/login", http.StatusFound)
@@ -177,6 +195,40 @@ func TestMCPAdapter_AnswerFailsItsCallAlone(t *testing.T) {
 	}
 }
 
+// An answer that names another session is taken all the same.
+func TestMCPAdapter_AnswerUnderAnotherSession(t *testing.T) {
+	host := newAnswerHost(t, newRFHost(t, false, rfServer(rfSilent(), rfFirst)), testMethodToolsCall)
+	tr := rfConnected(t, rfPace(), host.entry())
+	host.set(func(w http.ResponseWriter, _ *http.Request, id json.RawMessage) {
+		w.Header().Set(mcpSessionHeader, "another")
+		w.Header().Set("Content-Type", contentTypeJSON)
+		_, _ = io.WriteString(w, rpcAnswer(id, "result", `{"content":[]}`))
+	})
+	for range 2 {
+		if _, err := tr.Execute(t.Context(), rfLiveFirst, map[string]any{}); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// A call that was refused got an answer: a session it was refused on is not
+// one that says nothing.
+func TestSessionCalls_RefusalIsAnAnswer(t *testing.T) {
+	host := newAnswerHost(t, newRFHost(t, false, rfServer(rfSilent(), rfFirst)), testMethodToolsCall)
+	tr := rfConnected(t, rfPace(), host.entry())
+	conn := tr.backends[rfLive]
+	for _, status := range []int{http.StatusForbidden, http.StatusNoContent} {
+		host.set(always(status, "", ""))
+		before := time.Now()
+		if _, err := tr.Execute(t.Context(), rfLiveFirst, map[string]any{}); err == nil {
+			t.Errorf("%d: the call did not fail", status)
+		}
+		if !conn.calls.answeredSince(before.Add(-time.Nanosecond)) {
+			t.Errorf("%d counts for silence", status)
+		}
+	}
+}
+
 // An argument that is larger than an unmodified server takes fails its own
 // call, and the calls of the others go on.
 func TestMCPAdapter_TooLargeArgumentFailsItsCallAlone(t *testing.T) {
@@ -208,53 +260,14 @@ func TestMCPAdapter_TooLargeArgumentFailsItsCallAlone(t *testing.T) {
 	})
 }
 
-// A server that refuses every request over a session, with a status that
-// does not say why, has forgotten the session: the watcher finds that out
-// soon after a call was refused, also when it reads at no interval.
-func TestMCPAdapter_SessionRefusedAltogetherIsReplaced(t *testing.T) {
-	inner := newRFHost(t, false, rfServer(rfSilent(), rfFirst))
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rec := httptest.NewRecorder()
-		if r.Method == http.MethodGet {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		inner.ServeHTTP(rec, r)
-		if rec.Code == http.StatusNotFound {
-			always(http.StatusBadRequest, contentTypeJSON, anIDLess)(w, r, nil)
-			return
-		}
-		for key, values := range rec.Header() {
-			w.Header()[key] = values
-		}
-		w.WriteHeader(rec.Code)
-		_, _ = w.Write(rec.Body.Bytes())
-	}))
-	t.Cleanup(ts.Close)
-	tr := rfConnected(t, rfPace(), BackendEntry{Name: rfLive, Transport: transportTypeHTTP, URL: ts.URL})
-	conn := tr.backends[rfLive]
-	session := tr.currentSession(conn)
-
-	inner.restart(rfServer(rfSilent(), rfFirst))
-	if _, err := tr.Execute(t.Context(), rfLiveFirst, map[string]any{}); err == nil {
-		t.Fatal("the restarted server took the call")
-	}
-	rfEventually(t, "the backend has a new session", func() bool {
-		s := tr.currentSession(conn)
-		return s != nil && s != session
-	})
-	if _, err := tr.Execute(t.Context(), rfLiveFirst, map[string]any{}); err != nil {
-		t.Errorf("a call over the new session: %v", err)
-	}
-}
-
 // A call to a server that was restarted reaches it over a new session, once.
 func TestMCPAdapter_CallOnAForgottenSessionIsSentOverANewOne(t *testing.T) {
 	host := newRFHost(t, false, rfServer(rfSilent(), rfFirst))
 	tr := rfConnected(t, rfPace(), host.entry(rfLive))
 	fresh := rfServer(rfSilent(), rfFirst)
 	calls := countCalls(fresh, nil)
-	host.restart(fresh)
+	// The connections stay: a call whose connection breaks is not sent again.
+	host.serve(fresh)
 	if result, err := tr.Execute(t.Context(), rfLiveFirst, map[string]any{}); err != nil || result.IsError {
 		t.Fatalf("Execute: %v, %+v", err, result)
 	}
@@ -307,7 +320,7 @@ func TestMCPAdapter_ErrorCodesSendNoCallTwice(t *testing.T) {
 				done <- err
 			}()
 			rfEventually(t, "the call runs", func() bool { return calls.Load() == 1 })
-			conn.cursorPages = mcpMaxCursorPages + 1
+			conn.cursor.pages = mcpMaxCursorPages + 1
 			tr.renewSession(t.Context(), rfLive, conn)
 			if tr.currentSession(conn) == before {
 				t.Fatal("the session was not replaced")
@@ -332,7 +345,7 @@ func TestTracedTransport(t *testing.T) {
 	if _, err := server.Connect(t.Context(), there, nil); err != nil {
 		t.Fatal(err)
 	}
-	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: testVersion01}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: testBackendNameTest, Version: testVersion01}, nil)
 	session, err := client.Connect(t.Context(), &tracedTransport{Transport: here}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -361,7 +374,7 @@ func TestMCPAdapter_RefusalOverSSEFailsItsCallAlone(t *testing.T) {
 	conn := tr.backends[rfLive]
 	session := tr.currentSession(conn)
 
-	host.set(always(http.StatusForbidden, "text/plain", "no"))
+	host.set(always(http.StatusForbidden, testTextPlain, "no"))
 	_, err := tr.Execute(t.Context(), rfLiveFirst, map[string]any{})
 	if err == nil || !strings.Contains(err.Error(), "HTTP status 403 Forbidden") || ErrorClass(err) != toolerr.ClassPermission {
 		t.Errorf("refused: error = %v of class %q", err, ErrorClass(err))
@@ -382,6 +395,19 @@ func TestMCPAdapter_RefusalOverSSEFailsItsCallAlone(t *testing.T) {
 	if _, err := tr.Execute(t.Context(), rfLiveFirst, map[string]any{}); err != nil {
 		t.Errorf("a call whose POST has a large answer: %v", err)
 	}
+	for _, location := range []string{"https://login.example.test/", "http://[bad"} {
+		host.set(func(w http.ResponseWriter, _ *http.Request, _ json.RawMessage) {
+			w.Header().Set("Location", location)
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		})
+		if _, err := tr.Execute(t.Context(), rfLiveFirst, map[string]any{}); err == nil {
+			t.Errorf("a call redirected to %s did not fail", location)
+		}
+	}
+	host.answer.Store(nil)
+	if _, err := tr.Execute(t.Context(), rfLiveFirst, map[string]any{}); err != nil {
+		t.Errorf("the next call: %v", err)
+	}
 	if tr.currentSession(conn) != session {
 		t.Errorf("the session was replaced:\n%s", tr.logs.String())
 	}
@@ -396,7 +422,7 @@ func TestMCPAdapter_RefusedCancellationKeepsTheSession(t *testing.T) {
 	defer close(release)
 	rfSlowTool(server, &runs, 10*time.Second, release)
 	host := newAnswerHost(t, newRFHost(t, false, server), "notifications/cancelled") //nolint:misspell // the name MCP gives the notice
-	host.set(always(http.StatusNotImplemented, "text/plain", "no"))
+	host.set(always(http.StatusNotImplemented, testTextPlain, "no"))
 	tr := rfConnected(t, rfPace(), host.entry())
 	conn := tr.backends[rfLive]
 	session := tr.currentSession(conn)
@@ -518,7 +544,7 @@ func TestMCPAdapter_OpenAnswerInPlaceOfTheStream(t *testing.T) {
 	}{
 		{http.StatusOK, contentTypeJSON},
 		{http.StatusOK, "text/html"},
-		{http.StatusMethodNotAllowed, "text/plain"},
+		{http.StatusMethodNotAllowed, testTextPlain},
 		{http.StatusNotFound, contentTypeJSON},
 	} {
 		t.Run(fmt.Sprint(tc.status, " ", tc.mediaType), func(t *testing.T) {
@@ -586,21 +612,25 @@ func callRequest(t *testing.T, ctx context.Context, method string) *http.Request
 	return req
 }
 
-func TestCallID(t *testing.T) {
-	for _, tc := range []struct{ body, want string }{
-		{`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{}}`, "7"},
-		{`{"jsonrpc":"2.0","id":"a\"b","method":"ping"}`, `"a\"b"`},
-		{`{"jsonrpc":"2.0","method":"notifications/initialized","params":{"id":1}}`, ""},
-		{`{"jsonrpc":"2.0","id":7,"result":{"method":"x"}}`, ""},
-		{`[]`, ""},
-		{``, ""},
+func TestMessageOf(t *testing.T) {
+	for _, tc := range []struct {
+		body, want string
+		answer     bool
+	}{
+		{`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{}}`, "7", false},
+		{`{"jsonrpc":"2.0","id":"a\"b","method":"ping"}`, `"a\"b"`, false},
+		{`{"jsonrpc":"2.0","method":"notifications/initialized","params":{"id":1}}`, "", false},
+		{`{"jsonrpc":"2.0","id":7,"result":{"method":"x"}}`, "", true},
+		{`{"jsonrpc":"2.0","id":7,"error":{"code":1,"message":"x"}}`, "", true},
+		{`[]`, "", false},
+		{``, "", false},
 	} {
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://backend.test", strings.NewReader(tc.body))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := string(callID(req)); got != tc.want {
-			t.Errorf("callID(%s) = %q, want %q", tc.body, got, tc.want)
+		if got, answer := messageOf(req); string(got) != tc.want || answer != tc.answer {
+			t.Errorf("messageOf(%s) = %q, %v, want %q, %v", tc.body, got, answer, tc.want, tc.answer)
 		}
 	}
 }
@@ -627,13 +657,19 @@ func TestEventBody(t *testing.T) {
 		{"events the SDK takes", strings.NewReader(notice + other + result), false, notice + other + result, nil},
 		{"no blank line at the end", strings.NewReader(notice + strings.TrimSpace(result)), false, notice + strings.TrimSpace(result), nil},
 		{"no JSON", strings.NewReader(notice + "data: oops\n\n" + result), false, notice + failed(errAnswerUnusable), nil},
+		{"two lines of data without any", strings.NewReader("data:\nid: 1\ndata:\n\n"), false, failed(errAnswerUnusable), nil},
+		{"many values", strings.NewReader(notice + "data: [" + strings.Repeat("[],", maxMCPAnswerValues/2) + "[]]\n\n"), true, notice + failed(errAnswerTooManyValues), nil},
 		{"no JSON at the end", strings.NewReader("data: oops"), false, failed(errAnswerUnusable), nil},
 		{"no JSON for a request of ToolMesh", strings.NewReader("data: oops\n\n"), true, "data: oops\n\n", nil},
 		{"too large", strings.NewReader(notice + "data: " + strings.Repeat("A", maxMCPAnswerBytes)), true, notice + failed(errAnswerTooLarge), nil},
 		{"cut off", io.MultiReader(strings.NewReader(notice+"data: {"), iotest.ErrReader(errCut)), false, notice, errCut},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			body := newEventBody(io.NopCloser(tc.stream), json.RawMessage("7"), !tc.ownCall)
+			trace := &callTrace{}
+			if tc.ownCall {
+				trace = nil
+			}
+			body := newEventBody(io.NopCloser(tc.stream), trace, json.RawMessage("7"))
 			got, err := io.ReadAll(iotest.OneByteReader(body))
 			if string(got) != tc.want || !errors.Is(err, tc.wantErr) {
 				t.Errorf("got %.300q, %v\nwant %.300q, %v", got, err, tc.want, tc.wantErr)
@@ -668,7 +704,9 @@ func TestTakeAnswer_RestOfAStream(t *testing.T) {
 		if err := (&sessionTransport{}).takeAnswer(callRequest(t, ctx, method), resp); err != nil {
 			t.Fatal(err)
 		}
-		if got, _ := io.ReadAll(resp.Body); !bytes.Contains(got, []byte(`"id":7,"error"`)) {
+		got, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if !bytes.Contains(got, []byte(`"id":7,"error"`)) {
 			t.Errorf("%s: got %q, want an error for the call", method, got)
 		}
 	}

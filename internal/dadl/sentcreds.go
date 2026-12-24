@@ -142,8 +142,13 @@ func (s *SentCredentials) addHeader(prefix, credential string) {
 			}
 			word = value
 		}
-		if _, value, ok := strings.Cut(word, ":"); ok && !strings.HasPrefix(value, "//") {
+		for rest := word; ; {
+			_, value, ok := strings.Cut(rest, ":")
+			if !ok || strings.HasPrefix(value, "//") {
+				break
+			}
 			s.Add(strings.Trim(value, `"'`))
+			rest = value
 		}
 	}
 	if len(words) == 2 && strings.EqualFold(words[0], "basic") {
@@ -206,7 +211,8 @@ func (s *SentCredentials) addUserinfo(u *url.URL) {
 // take a key this way often take it as the user name, without a password or
 // with a word of theirs in its place.
 func (s *SentCredentials) addBasic(username, password string) {
-	s.Add(base64.StdEncoding.EncodeToString([]byte(username + ":" + password)))
+	pair := base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
+	s.Add(pair, strings.TrimRight(pair, "="))
 	if placeholderPassword(password) {
 		s.Add(username)
 		return
@@ -264,8 +270,10 @@ func (s *SentCredentials) addObject(object json.RawMessage) {
 // the credential is called.
 var secretField = regexp.MustCompile(`(?i)pass|pwd|secret|token|key|credential|(?:^|[_-])(?:pin|code|otp|auth|hash|signature)$`)
 
-// secretCookie matches the names of cookies that hold a secret.
-var secretCookie = regexp.MustCompile(`(?i)sess|sid$|jwt|csrf|xsrf|` + secretField.String()[len("(?i)"):])
+// secretCookie matches the names of cookies that hold a secret. A cookie that
+// keeps somebody logged in is one, also when its name ends like that of a
+// user name, as "remember_user" does.
+var secretCookie = regexp.MustCompile(`(?i)sess|sid$|jwt|csrf|xsrf|remember|persist|(?:auto|admin|sso|keep)[._-]?login|logged[._-]?in|(?:^|[._-])(?:auth|sso|keep)[._-]|` + secretField.String()[len("(?i)"):])
 
 // settingNames are the endings of the names of cookies that hold a setting or
 // a place, not a secret.

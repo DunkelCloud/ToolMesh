@@ -373,6 +373,15 @@ func TestMCPAdapter_ToolListIsBounded(t *testing.T) {
 			}
 			return tools
 		}, 8, maxListedTools, 6, pgWarnCutOff},
+		{"their values", func(n int) []*mcp.Tool {
+			tools := make([]*mcp.Tool, 0, 10)
+			for i := range 10 {
+				tool := pgTool(fmt.Sprintf("t%d_%d", n, i))
+				tool.InputSchema = json.RawMessage(`{"type":"object","x":[` + strings.Repeat("0,", 50000) + `0]}`)
+				tools = append(tools, tool)
+			}
+			return tools
+		}, 8, 20, 3, pgWarnCutOff},
 		{"their size together", func(n int) []*mcp.Tool {
 			tools := make([]*mcp.Tool, 0, 10)
 			for i := range 10 {
@@ -418,6 +427,7 @@ func TestMCPAdapter_LeftOutPartsOfAListCount(t *testing.T) {
 	for _, tc := range []struct{ name, page string }{
 		{"a tool over the limit", `{"resultType":"complete","ttlMs":0,"cacheScope":"private","tools":[{"name":"big","description":"%s","inputSchema":{"type":"object"}}],"nextCursor":"c%d"}`},
 		{"metadata", `{"resultType":"complete","ttlMs":0,"cacheScope":"private","_meta":{"x":"%s"},"tools":[],"nextCursor":"c%d"}`},
+		{"the scope", `{"resultType":"complete","ttlMs":0,"cacheScope":"%s","tools":[],"nextCursor":"c%d"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var pages atomic.Int64
@@ -442,22 +452,22 @@ func TestMCPAdapter_LeftOutPartsOfAListCount(t *testing.T) {
 				t.Error("the cut is not logged")
 			}
 			// The SDK keeps the three pages that were asked for with a cursor.
-			if conn.cursorPages != 3 || conn.cursorBytes < 3*pageSize {
-				t.Errorf("%d pages of %d bytes counted for the session", conn.cursorPages, conn.cursorBytes)
+			if conn.cursor.pages != 3 || conn.cursor.bytes < 3*pageSize {
+				t.Errorf("%+v counted for the session", conn.cursor)
 			}
 			first := tr.currentSession(conn)
-			conn.cursorBytes = mcpMaxCursorBytes
+			conn.cursor.bytes, conn.cursor.values = mcpMaxCursorBytes, mcpMaxCursorValues
 			tr.renewSession(t.Context(), rfLive, conn)
 			if tr.currentSession(conn) != first {
 				t.Error("the session was replaced at the limit")
 			}
-			conn.cursorBytes++
+			conn.cursor.values++
 			tr.renewSession(t.Context(), rfLive, conn)
 			if tr.currentSession(conn) == first {
 				t.Error("the session was not replaced over the limit")
 			}
-			if conn.cursorPages != 3 {
-				t.Errorf("%d pages counted for the new session, want 3", conn.cursorPages)
+			if conn.cursor.pages != 3 {
+				t.Errorf("%+v counted for the new session, want 3 pages", conn.cursor)
 			}
 		})
 	}
@@ -487,7 +497,7 @@ func TestMCPAdapter_PagesOfFailedListingsCount(t *testing.T) {
 	})
 	pace := rfPace()
 	pace.refresh = 20 * time.Millisecond
-	pace.maxCursorPages = 3
+	pace.maxCursor.pages = 3
 	tr := rfConnected(t, pace, BackendEntry{Name: rfLive, Transport: transportTypeHTTP, URL: ts.URL})
 	conn := tr.backends[rfLive]
 	first := tr.currentSession(conn)

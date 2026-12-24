@@ -106,6 +106,13 @@ func TestSentCredentials_Values(t *testing.T) {
 				{Name: "user_session", Value: testSession},        //nolint:gosec // G124: only the values matter
 			})
 		}, "America/New_York /dashboard/projects john.doe@example.com 0123456789abcdef", "America/New_York /dashboard/projects john.doe@example.com [REDACTED]"},
+		{"cookies that keep somebody logged in", func(s *SentCredentials) {
+			for i, name := range []string{"autologin", "persistent_login", "remember_user", "auth_user", "ssologin", "stay_logged_in_user"} {
+				s.addCookies([]*http.Cookie{{Name: name, Value: fmt.Sprintf("%s-%d", testSession, i)}}) //nolint:gosec // G124: only the values matter
+			}
+		}, "0123456789abcdef-0 0123456789abcdef-1 0123456789abcdef-2 0123456789abcdef-3 0123456789abcdef-4 0123456789abcdef-5", strings.TrimSpace(strings.Repeat(RedactedPlaceholder+" ", 6))},
+		{"a tenant, a name and the secret after colons", func(s *SentCredentials) { s.addHeader("ApiKey ", "shop:somebody:aaaa-bbbb-cccc") }, "aaaa-bbbb-cccc of somebody", "[REDACTED] of somebody"},
+		{"a padded pair quoted without its padding", func(s *SentCredentials) { s.addBasic(testAdmin, testPhrase+"s") }, "YWRtaW5pc3RyYXRvcjpjb3JyZWN0IGhvcnNlcw YWRtaW5pc3RyYXRvcjpjb3JyZWN0IGhvcnNlcw==", RedactedPlaceholder + " " + RedactedPlaceholder},
 		{"a name and the secret after a colon", func(s *SentCredentials) { s.addHeader("ApiKey ", "administrator:aaaa-bbbb-cccc") }, "administrator: aaaa-bbbb-cccc", testAdmin + ": " + RedactedPlaceholder},
 		{"a token name and the secret after a colon", func(s *SentCredentials) { s.addHeader("", "PBSAPIToken=root@pam!mesh:aaaa-bbbb-cccc") }, "root@pam: aaaa-bbbb-cccc", "root@pam: [REDACTED]"},
 		{"a URL in a header", func(s *SentCredentials) { s.addHeader("", "https://api.example.com/x 0a1b2c3d4e") }, "https://api.example.com/x: 0a1b2c3d4e", "https://api.example.com/x: [REDACTED]"},

@@ -24,9 +24,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"time"
 
 	"github.com/DunkelCloud/ToolMesh/internal/audit"
@@ -368,7 +370,7 @@ func (g *Gate) evalPolicy(p policy, gctx GateContext) ([]audit.PolicyModificatio
 		return vm.ToValue(g.rateLimiter.Check(userID, limit))
 	}
 
-	if err := vm.Set("ctx", ctxObj); err != nil {
+	if err := vm.Set("ctx", nativeValue(vm, ctxObj)); err != nil {
 		return nil, fmt.Errorf("set ctx: %w", err)
 	}
 
@@ -391,7 +393,10 @@ func (g *Gate) evalPolicy(p policy, gctx GateContext) ([]audit.PolicyModificatio
 	// Read back the post-run state. Policies can mutate ctx.response.content
 	// (mask PII, filter fields) or, by extension, ctx.params. Both targets
 	// are checked for changes against the pre-run snapshots.
-	exported := exportCtx(vm)
+	exported, err := exportCtx(vm)
+	if err != nil {
+		return nil, err
+	}
 	afterParams, err := marshalForDiff(exported["params"])
 	if err != nil {
 		return nil, fmt.Errorf("snapshot params after %s: %w", p.name, err)
@@ -403,13 +408,22 @@ func (g *Gate) evalPolicy(p policy, gctx GateContext) ([]audit.PolicyModificatio
 
 	// Propagate response-content mutations back to the live GateContext so
 	// downstream evaluators and the executor observe the masked/filtered
-	// content. Done unconditionally for post-phase so a policy that
-	// rewrites content blocks (even if the JSON happens to be byte-equal)
-	// is still reflected in the live struct.
+	// content.
 	if gctx.Response != nil {
 		content, err := contentAfter(exported)
 		if err != nil {
 			return nil, err
+		}
+		if bytes.Equal(beforeResponseContent, afterResponseContent) {
+			content, err = contentAfter(ctxObj)
+		} else {
+			err = json.Unmarshal(afterResponseContent, &content)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read response.content after %s: %w", p.name, err)
+		}
+		if content == nil {
+			content = []any{}
 		}
 		gctx.Response.Content = content
 	}
@@ -426,6 +440,12 @@ func (g *Gate) evalPolicy(p policy, gctx GateContext) ([]audit.PolicyModificatio
 		newParams, ok := exported["params"].(map[string]any)
 		if !ok {
 			return nil, errors.New("ctx.params is no object")
+		}
+		// From the JSON, so that a number is a float64, as in the arguments
+		// of every call, and not the int64 the runtime has for a whole one.
+		clear(newParams)
+		if err := json.Unmarshal(afterParams, &newParams); err != nil {
+			return nil, fmt.Errorf("read params after %s: %w", p.name, err)
 		}
 		for k := range gctx.Params {
 			delete(gctx.Params, k)
@@ -466,16 +486,49 @@ func (g *Gate) evalPolicy(p policy, gctx GateContext) ([]audit.PolicyModificatio
 // exportCtx returns the post-run ctx object as a map, or an empty map when
 // the policy somehow removed or replaced ctx with a non-object value (which
 // our lockdown should prevent, but we still degrade gracefully).
-func exportCtx(vm *goja.Runtime) map[string]any {
-	val := vm.Get("ctx")
-	if val == nil {
-		return map[string]any{}
+func exportCtx(vm *goja.Runtime) (exported map[string]any, err error) {
+	// Reading an object can run code of the policy, such as a getter. Try
+	// returns what it throws and lets through what ends the runtime.
+	defer func() {
+		if x := recover(); x != nil {
+			exported, err = nil, fmt.Errorf("read ctx: %v", x)
+		}
+	}()
+	if thrown := vm.Try(func() {
+		if val := vm.Get("ctx"); val != nil {
+			exported, _ = val.Export().(map[string]any)
+		}
+	}); thrown != nil {
+		return nil, fmt.Errorf("read ctx: %w", thrown)
 	}
-	exported, ok := val.Export().(map[string]any)
-	if !ok {
-		return map[string]any{}
+	if exported == nil {
+		exported = map[string]any{}
 	}
-	return exported
+	return exported, nil
+}
+
+// nativeValue returns decoded JSON as objects and arrays of the runtime.
+// goja would wrap Go maps and slices as they are, and a wrapped slice that a
+// policy makes longer, as push does, moves to a new array: what the policy
+// does with it from then on would not show in the object it is part of.
+func nativeValue(vm *goja.Runtime, v any) goja.Value {
+	switch v := v.(type) {
+	case map[string]any:
+		obj := vm.NewObject()
+		for _, key := range slices.Sorted(maps.Keys(v)) {
+			// Defined, not set: "__proto__" is a key like any other here.
+			_ = obj.DefineDataProperty(key, nativeValue(vm, v[key]), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+		}
+		return obj
+	case []any:
+		items := make([]any, len(v))
+		for i, item := range v {
+			items[i] = nativeValue(vm, item)
+		}
+		return vm.NewArray(items...)
+	default:
+		return vm.ToValue(v)
+	}
 }
 
 // contentAfter returns ctx.response.content as a policy left it. One that sets
@@ -490,9 +543,6 @@ func contentAfter(exported map[string]any) ([]any, error) {
 	content, ok := resp["content"].([]any)
 	if !ok && resp["content"] != nil {
 		return nil, errors.New("ctx.response.content is no array")
-	}
-	if content == nil {
-		content = []any{}
 	}
 	return content, nil
 }

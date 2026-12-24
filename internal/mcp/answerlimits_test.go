@@ -141,7 +141,10 @@ func TestToolsCall_AnswerHasADeadline(t *testing.T) {
 	handler := NewHandler(executor.New(nil, nil, sb, nil, nil, 5*time.Minute, logger, nil, nil), sb, nil, "", nil, logger, false)
 	mux := http.NewServeMux()
 	NewServer(handler, &config.Config{APIKey: testAPIKey}, logger, nil, nil, nil, nil, nil, nil).SetupRoutes(mux)
-	for accept, keepalives := range map[string]int{mimeJSON: 0, mimeJSON + ", " + mimeEventStream: 9} {
+	for accept, want := range map[string]struct{ keepalives, answer int }{
+		mimeJSON:                          {0, 1},
+		mimeJSON + ", " + mimeEventStream: {9, 3}, // what comes before the JSON, the JSON, and the blank line
+	} {
 		synctest.Test(t, func(t *testing.T) {
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/mcp",
 				strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+testCountedTool+`","arguments":{}}}`))
@@ -153,16 +156,16 @@ func TestToolsCall_AnswerHasADeadline(t *testing.T) {
 			if body, err := io.ReadAll(w.Result().Body); err != nil || len(body) < 1<<20 {
 				t.Fatalf("%s: an answer of %d bytes, %v", accept, len(body), err)
 			}
-			if len(w.writes) != keepalives+1 {
-				t.Errorf("%s: %d writes, want %d", accept, len(w.writes), keepalives+1)
+			if len(w.writes) != want.keepalives+want.answer {
+				t.Errorf("%s: %d writes, want %d", accept, len(w.writes), want.keepalives+want.answer)
 			}
 			for i, wr := range w.writes {
-				want := time.Minute
-				if wr.size > 1<<20 {
-					want += 16 * time.Second
+				left := time.Minute
+				if i >= want.keepalives {
+					left += 16 * time.Second
 				}
-				if wr.left != want {
-					t.Errorf("%s: write %d of %d bytes has %s, want %s", accept, i, wr.size, wr.left, want)
+				if wr.left != left {
+					t.Errorf("%s: write %d of %d bytes has %s, want %s", accept, i, wr.size, wr.left, left)
 				}
 			}
 		})

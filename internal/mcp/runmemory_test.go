@@ -15,6 +15,8 @@
 package mcp
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +25,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,6 +33,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/config"
 	"github.com/DunkelCloud/ToolMesh/internal/executor"
 	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
+	"github.com/DunkelCloud/ToolMesh/internal/userlimit"
 )
 
 // textBlocks is the content of a result with one text.
@@ -171,6 +175,27 @@ func TestCodeRunner_FailedCallsHaveNoRoomOfTheirOwn(t *testing.T) {
 	}
 }
 
+// TestCodeRunner_LongResultTakesNoRoom pins that a result which is too long
+// for the listing only once its characters are escaped is listed by its size,
+// and leaves its room to the others.
+func TestCodeRunner_LongResultTakesNoRoom(t *testing.T) {
+	quoted, plain := strings.Repeat(`"`, 9<<20), strings.Repeat("y", 2<<20)
+	calls := 0
+	res, err := newTestCodeRunner(t, &codeRunnerTestBackend{handler: func(string, map[string]any) (*backend.ToolResult, error) {
+		if calls++; calls == 1 {
+			return &backend.ToolResult{Content: textBlocks(quoted)}, nil
+		}
+		return &backend.ToolResult{Content: textBlocks(plain)}, nil
+	}}).Execute(testCtx(), `await toolmesh.test_foo({}); await toolmesh.test_foo({});`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := extractText(t, res)
+	if !strings.Contains(text, fmt.Sprintf(`"resultBytes":%d`, len(quoted))) || !strings.Contains(text, plain) {
+		t.Errorf("%d bytes: %.300s", len(text), text)
+	}
+}
+
 // TestCodeRunner_AnswerKeepsItsSlot pins that a run keeps its slot until its
 // answer is out, and that a run of the same user waits for it.
 func TestCodeRunner_AnswerKeepsItsSlot(t *testing.T) {
@@ -210,6 +235,137 @@ func TestCodeRunner_AnswerKeepsItsSlot(t *testing.T) {
 	}
 }
 
+// pipeListener hands out connections without any buffer: what one end has not
+// read, the other has not written. Over TCP that depends on the system, and
+// Windows takes a whole answer into its buffers.
+type pipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newPipeListener() *pipeListener {
+	return &pipeListener{conns: make(chan net.Conn), closed: make(chan struct{})}
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1} }
+
+func (l *pipeListener) dial(ctx context.Context, _, _ string) (net.Conn, error) {
+	client, server := net.Pipe()
+	select {
+	case l.conns <- server:
+		return client, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// pipeServer serves the MCP endpoint of s over unbuffered connections.
+func pipeServer(t *testing.T, s *Server) *pipeListener {
+	t.Helper()
+	mux := http.NewServeMux()
+	s.SetupRoutes(mux)
+	listener := newPipeListener()
+	srv := httptest.NewUnstartedServer(mux)
+	_ = srv.Listener.Close()
+	srv.Listener = listener
+	srv.Start()
+	t.Cleanup(srv.Close)
+	return listener
+}
+
+// callUnread sends a tools/call over a connection of its own and reads its
+// answer up to the start of the JSON.
+func callUnread(t *testing.T, l *pipeListener, accept, body string) (net.Conn, error) {
+	conn, err := l.dial(t.Context(), "", "")
+	if err != nil {
+		return nil, err
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+	if _, err := fmt.Fprintf(conn, "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nAccept: %s\r\nContent-Length: %d\r\n\r\n%s", testAPIKey, accept, len(body), body); err != nil {
+		return nil, err
+	}
+	var start []byte
+	for b := make([]byte, 1); !bytes.Contains(start, []byte(`{"`)); start = append(start, b[0]) {
+		if _, err := io.ReadFull(conn, b); err != nil {
+			return nil, fmt.Errorf("after %q: %w", start, err)
+		}
+	}
+	return conn, nil
+}
+
+// bigResults answers every tool with the same large text.
+type bigResults struct {
+	codeRunnerTestBackend
+	text string
+}
+
+func (b *bigResults) Execute(context.Context, string, map[string]any) (*backend.ToolResult, error) {
+	return &backend.ToolResult{Content: textBlocks(b.text)}, nil
+}
+
+// TestToolsCall_UnreadAnswersAreBounded pins that the answers of direct calls
+// a user does not read take a bounded amount of memory, that a call beyond it
+// is told so, and that there is room again once an answer was read.
+func TestToolsCall_UnreadAnswersAreBounded(t *testing.T) {
+	logger := newQuietMCPLogger()
+	mb := &bigResults{text: strings.Repeat("x", 9<<20)}
+	s := NewServer(NewHandler(executor.New(nil, nil, mb, nil, nil, time.Minute, logger, nil, nil), mb, nil, "", nil, logger, false),
+		&config.Config{APIKey: testAPIKey}, logger, nil, nil, nil, nil, nil, nil)
+	s.unsent = userlimit.New(20<<20, 0, 1) // two answers, and none may wait
+	l := pipeServer(t, s)
+	const body = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"test_foo","arguments":{}}}`
+	full := func(conn net.Conn) bool {
+		t.Helper()
+		_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		if rest, _ := io.ReadAll(conn); bytes.Contains(rest, []byte("have not been read yet")) {
+			return false
+		} else if len(rest) < len(mb.text) {
+			t.Fatalf("an answer of %d bytes: %.300s", len(rest), rest)
+		}
+		return true
+	}
+	conns := make([]net.Conn, 3)
+	for i, accept := range []string{mimeJSON, mimeJSON + ", " + mimeEventStream, mimeJSON} {
+		var err error
+		if conns[i], err = callUnread(t, l, accept, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if full(conns[2]) {
+		t.Error("a third answer was kept as well")
+	}
+	if !full(conns[0]) || !full(conns[1]) {
+		t.Error("the answers that fit were left out")
+	}
+	for deadline := time.Now().Add(10 * time.Second); s.unsent.Users() != 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("an answer that was read still takes room")
+		}
+	}
+	conn, err := callUnread(t, l, mimeJSON, body)
+	if err != nil || !full(conn) {
+		t.Errorf("with room again: %v", err)
+	}
+}
+
 // TestToolsCall_UnreadAnswerKeepsItsSlot pins the same over HTTP, for a
 // client that reads nothing and then goes away.
 func TestToolsCall_UnreadAnswerKeepsItsSlot(t *testing.T) {
@@ -217,10 +373,7 @@ func TestToolsCall_UnreadAnswerKeepsItsSlot(t *testing.T) {
 	mb := &codeRunnerTestBackend{}
 	h := NewHandler(executor.New(nil, nil, mb, nil, nil, time.Minute, logger, nil, nil), mb, nil, "", nil, logger, false)
 	h.codeRunner.SetMaxConcurrent(4)
-	mux := http.NewServeMux()
-	NewServer(h, &config.Config{APIKey: testAPIKey}, logger, nil, nil, nil, nil, nil, nil).SetupRoutes(mux)
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
+	listener := pipeServer(t, NewServer(h, &config.Config{APIKey: testAPIKey}, logger, nil, nil, nil, nil, nil, nil))
 	held := func() (slots, answering int) {
 		h.codeRunner.perUserMu.Lock()
 		defer h.codeRunner.perUserMu.Unlock()
@@ -245,14 +398,8 @@ func TestToolsCall_UnreadAnswerKeepsItsSlot(t *testing.T) {
 	}
 	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"execute_code","arguments":{"code":"return 'x'.repeat(10*1024*1024-2);"}}}`
 	for _, accept := range []string{mimeJSON, mimeJSON + ", " + mimeEventStream} {
-		conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", srv.Listener.Addr().String())
+		conn, err := callUnread(t, listener, accept, body)
 		if err != nil {
-			t.Fatal(err)
-		}
-		if err := conn.(*net.TCPConn).SetReadBuffer(4096); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := fmt.Fprintf(conn, "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nAccept: %s\r\nContent-Length: %d\r\n\r\n%s", testAPIKey, accept, len(body), body); err != nil {
 			t.Fatal(err)
 		}
 		waitFor("nobody reads", 1)
@@ -262,13 +409,15 @@ func TestToolsCall_UnreadAnswerKeepsItsSlot(t *testing.T) {
 		waitFor("the client went away", 0)
 	}
 	// One that reads.
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/mcp", strings.NewReader(body))
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://toolmesh.test/mcp", strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
 	authorize(req)
 	req.Header.Set("Content-Type", mimeJSON)
-	resp, err := http.DefaultClient.Do(req)
+	transport := &http.Transport{DialContext: listener.dial}
+	t.Cleanup(transport.CloseIdleConnections)
+	resp, err := (&http.Client{Transport: transport}).Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -1293,5 +1294,72 @@ func TestGate_Evaluate_AggregatesAcrossMultiplePolicies(t *testing.T) {
 	if !strings.Contains(string(evalResult.Modifications[1].Before), "first") {
 		t.Errorf("second policy's before should see 'first', got %s",
 			string(evalResult.Modifications[1].Before))
+	}
+}
+
+// A policy may change a list where it stands, also by making it longer:
+// what the policy leaves there is what the caller, and the backend, get.
+func TestGate_Evaluate_ListsThatGrowInPlace(t *testing.T) {
+	const masked = `{"text":"masked","type":"text"}`
+	const note = `{"text":"note","type":"text"}`
+	for _, tc := range []struct{ policy, want string }{
+		{`var c = ctx.response.content; c.push({type:"text", text:"note"}); c[0] = {type:"text", text:"masked"};`, `[` + masked + `,` + note + `]`},
+		{`var c = ctx.response.content; c.unshift({type:"text", text:"note"}); c.length = 1;`, `[` + note + `]`},
+		{`var c = ctx.response.content; c.unshift({type:"text", text:"note"}); c.pop();`, `[` + note + `]`},
+		{`ctx.response.content.splice(0, 1, {type:"text", text:"masked"}, {type:"text", text:"note"});`, `[` + masked + `,` + note + `]`},
+		{`ctx.response.content.length = 0;`, `[]`},
+		{`ctx.response.content.splice(0);`, `[]`},
+		{`ctx.response.content[0].tags.push("b", {c: 1}); delete ctx.response.content[0].text;`, `[{"tags":["a","b",{"c":1}],"type":"text"}]`},
+	} {
+		dir := t.TempDir()
+		writePolicy(t, dir, "list.js", tc.policy)
+		g, err := New(dir, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		block := map[string]any{testContentKeyType: testContentText, testContentText: "private data"}
+		if strings.Contains(tc.policy, "tags") {
+			block["tags"] = []string{"a"}
+		}
+		result := &backend.ToolResult{Content: []any{block}}
+		out, err := g.Evaluate(GateContext{User: userctx.UserContext{UserID: "u1", Authenticated: true}, Tool: testToolName, Phase: PhasePost, Params: map[string]any{}, Response: result})
+		if err != nil || !out.Allowed || len(out.Modifications) != 1 {
+			t.Fatalf("%s: %+v, %v", tc.policy, out, err)
+		}
+		if got, _ := json.Marshal(result.Content); string(got) != tc.want {
+			t.Errorf("%s\n got %s\nwant %s", tc.policy, got, tc.want)
+		}
+	}
+	dir := t.TempDir()
+	writePolicy(t, dir, "params.js", `ctx.params.cc.push("compliance@example.com"); ctx.params.filters.push({tenant: "own", max: 7});`)
+	g, err := New(dir, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	params := map[string]any{"cc": []any{}, "filters": []any{map[string]any{"status": "new"}}, "limit": float64(5), "__proto__": map[string]any{"a": true}}
+	out, err := g.Evaluate(GateContext{User: userctx.UserContext{UserID: "u1", Authenticated: true}, Tool: testToolName, Phase: PhasePre, Params: params})
+	if err != nil || !out.Allowed || len(out.Modifications) != 1 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	want := map[string]any{"cc": []any{"compliance@example.com"}, "filters": []any{map[string]any{"status": "new"}, map[string]any{"tenant": "own", "max": float64(7)}}, "limit": float64(5), "__proto__": map[string]any{"a": true}}
+	if !reflect.DeepEqual(params, want) {
+		t.Errorf("got  %#v\nwant %#v", params, want)
+	}
+}
+
+// Reading what a policy left runs its code when it left a getter there. One
+// that fails refuses the call and ends nothing else.
+func TestGate_Evaluate_GetterThatFails(t *testing.T) {
+	for _, getter := range []string{`throw new Error("no")`, `return this.x`} {
+		dir := t.TempDir()
+		writePolicy(t, dir, "getter.js", `Object.defineProperty(ctx.params, "x", {enumerable: true, get: function() { `+getter+` }});`)
+		g, err := New(dir, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := g.Evaluate(GateContext{User: userctx.UserContext{UserID: "u1", Authenticated: true}, Tool: testToolName, Phase: PhasePre, Params: map[string]any{"a": "b"}})
+		if err == nil && out.Allowed {
+			t.Errorf("%s: allowed", getter)
+		}
 	}
 }

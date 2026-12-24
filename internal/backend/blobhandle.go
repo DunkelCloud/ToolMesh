@@ -27,14 +27,14 @@ import (
 
 	"github.com/DunkelCloud/ToolMesh/internal/blob"
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
-	"golang.org/x/sync/semaphore"
+	"github.com/DunkelCloud/ToolMesh/internal/userlimit"
 )
 
 // maxInlineBlobBytes caps blobs materialized inline via #base64 / #dataurl.
 // Base64 inflates the payload by ~33% and the request body is buffered in
 // memory, so the inline ceiling is deliberately far below the general
 // file-fetch limit. Larger blobs should use #url or a file_url parameter,
-// both of which stream.
+// which streams the file unless the tool sends it as multipart/form-data.
 const maxInlineBlobBytes = maxResponseBytes // 10 MB
 
 // maxInlineTotalBytes caps what the handles of one call may expand to
@@ -43,15 +43,16 @@ const maxInlineBlobBytes = maxResponseBytes // 10 MB
 const maxInlineTotalBytes = 50 * 1024 * 1024 // 50 MB
 
 // maxInlineInFlight caps what the handles of all calls that are being sent
-// may expand to together. Each such value is in memory several times over
-// until its call has ended, so a call for which there is no room waits. One
-// that expands to freeInlineBytes or less does not count.
+// may expand to together, half of it for the calls of one user. Each such
+// value is in memory several times over until its call has ended, so a call
+// for which there is no room waits. One that expands to freeInlineBytes or
+// less does not count.
 const (
 	maxInlineInFlight = 2 * maxInlineTotalBytes
 	freeInlineBytes   = 1024 * 1024
 )
 
-var inlineInFlight = semaphore.NewWeighted(maxInlineInFlight)
+var inlineInFlight = userlimit.New(maxInlineTotalBytes, maxInlineInFlight, 0)
 
 // maxShownBlobTotal is how much the values put in before the gate may take
 // together; the handles after that stay described ones.
@@ -273,11 +274,11 @@ func (bp *blobParams) resolve(ctx context.Context, params map[string]any, use fu
 	}
 	bp.counting = false
 	if !bp.show && bp.taken > freeInlineBytes {
-		n := bp.taken
-		if err := inlineInFlight.Acquire(ctx, n); err != nil {
-			return nil, fmt.Errorf("the blob handles of this call expand to %s, and other calls that send large files left no room for them in time: %w", dadl.FormatByteSize(n), err)
+		release, err := inlineInFlight.Acquire(ctx, bp.taken)
+		if err != nil {
+			return nil, fmt.Errorf("the blob handles of this call expand to %s, and other calls that send large files left no room for them in time: %w", dadl.FormatByteSize(bp.taken), err)
 		}
-		bp.release = func() { inlineInFlight.Release(n) }
+		bp.release = release
 	}
 	return bp.walk(ctx, params, use)
 }

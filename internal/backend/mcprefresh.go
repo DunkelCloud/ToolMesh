@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"reflect"
@@ -101,9 +102,11 @@ const (
 	mcpCloseGrace = 5 * time.Second
 	// mcpMaxCursorPages is how many pages asked for with a cursor a session
 	// of the stateless revision serves before it is replaced, and
-	// mcpMaxCursorBytes how large they may be together; see renewSession.
-	mcpMaxCursorPages = 1000
-	mcpMaxCursorBytes = 64 << 20
+	// mcpMaxCursorBytes and mcpMaxCursorValues how large they may be
+	// together, and how many JSON values they may have; see renewSession.
+	mcpMaxCursorPages  = 1000
+	mcpMaxCursorBytes  = 64 << 20
+	mcpMaxCursorValues = 4 << 20
 
 	// maxLoggedToolNames bounds how many names one log line about a changed
 	// tool list carries per kind of change, and maxLoggedToolNameLen how
@@ -125,19 +128,34 @@ var (
 
 // mcpPace is the timing of the background work for the backends.
 type mcpPace struct {
-	refresh        time.Duration // interval of the periodic reading; 0 turns it off
-	minGap         time.Duration
-	list           time.Duration
-	ping           time.Duration // how long a session has to answer a ping; 0 sends none
-	callWait       time.Duration // how long a call without a deadline holds a session that says nothing
-	drain          time.Duration // bound of the wait for a silent session to be closed
-	handshake      time.Duration // bound of one attempt to connect
-	retryMin       time.Duration
-	retryMax       time.Duration
-	stable         time.Duration
-	closeGrace     time.Duration
-	maxCursorPages int
-	maxCursorBytes int
+	refresh    time.Duration // interval of the periodic reading; 0 turns it off
+	minGap     time.Duration
+	list       time.Duration
+	ping       time.Duration // how long a session has to answer a ping; 0 sends none
+	callWait   time.Duration // how long a call without a deadline holds a session that says nothing
+	drain      time.Duration // bound of the wait for a silent session to be closed
+	handshake  time.Duration // bound of one attempt to connect
+	retryMin   time.Duration
+	retryMax   time.Duration
+	stable     time.Duration
+	closeGrace time.Duration
+	maxCursor  cursorLoad // what a session may read before it is replaced
+}
+
+// cursorLoad is what a session has read of tool lists with a cursor: how
+// many pages, and how large they were (see renewSession).
+type cursorLoad struct {
+	pages, bytes, values int
+}
+
+// exceeds reports whether c is more than limit in one respect.
+func (c cursorLoad) exceeds(limit cursorLoad) bool {
+	return c.pages > limit.pages || c.bytes > limit.bytes || c.values > limit.values
+}
+
+// add returns the sum of both.
+func (c cursorLoad) add(more cursorLoad) cursorLoad {
+	return cursorLoad{pages: c.pages + more.pages, bytes: c.bytes + more.bytes, values: c.values + more.values}
 }
 
 // currentPace returns the timing in force: the defaults, with the interval
@@ -147,19 +165,18 @@ func (a *MCPAdapter) currentPace() mcpPace {
 		return *a.pace
 	}
 	return mcpPace{
-		refresh:        refreshIntervalFromEnv(),
-		minGap:         mcpRefreshMinGap,
-		list:           mcpListTimeout,
-		ping:           mcpPingTimeout,
-		callWait:       mcpRequestTimeout(),
-		drain:          mcpRequestTimeout() + mcpCloseGrace,
-		handshake:      mcpHandshakeTimeout,
-		retryMin:       mcpRetryMin,
-		retryMax:       mcpRetryMax,
-		stable:         mcpStableSession,
-		closeGrace:     mcpCloseGrace,
-		maxCursorPages: mcpMaxCursorPages,
-		maxCursorBytes: mcpMaxCursorBytes,
+		refresh:    refreshIntervalFromEnv(),
+		minGap:     mcpRefreshMinGap,
+		list:       mcpListTimeout,
+		ping:       mcpPingTimeout,
+		callWait:   mcpRequestTimeout(),
+		drain:      mcpRequestTimeout() + mcpCloseGrace,
+		handshake:  mcpHandshakeTimeout,
+		retryMin:   mcpRetryMin,
+		retryMax:   mcpRetryMax,
+		stable:     mcpStableSession,
+		closeGrace: mcpCloseGrace,
+		maxCursor:  cursorLoad{pages: mcpMaxCursorPages, bytes: mcpMaxCursorBytes, values: mcpMaxCursorValues},
 	}
 }
 
@@ -350,11 +367,11 @@ func (a *MCPAdapter) renewSession(ctx context.Context, name string, conn *backen
 		return
 	}
 	defer conn.op.unlock()
-	if pace := a.currentPace(); conn.cursorPages <= pace.maxCursorPages && conn.cursorBytes <= pace.maxCursorBytes {
+	if !conn.cursor.exceeds(a.currentPace().maxCursor) {
 		return
 	}
 	a.logger.Info("replacing the session of backend: it has read many pages of tool lists",
-		"name", name, "pages", conn.cursorPages, "bytes", conn.cursorBytes)
+		"name", name, "pages", conn.cursor.pages, "bytes", conn.cursor.bytes)
 	if err := a.connectLocked(ctx, name, conn); err != nil && ctx.Err() == nil {
 		a.logger.Warn("replacing the session of backend failed, keeping the one it has",
 			"name", name, "error", a.loggable(err))
@@ -367,9 +384,10 @@ func (a *MCPAdapter) renewSession(ctx context.Context, name string, conn *backen
 // It is the only place that reads a tool list unasked, and it reads for one
 // backend at a time, so what a backend can make ToolMesh do by announcing
 // changes is one listing per mcpRefreshMinGap, on top of the periodic one.
-// A session is taken for lost only when it has ended or says nothing at all
-// (see silentForGood), never for what an error says: a backend chooses the
-// text of its errors.
+// A session is taken for lost only when it has ended, when the server refuses
+// every request on it with an HTTP status (see refusesSession) or when it
+// says nothing at all (see silentForGood), never for what an error says: a
+// backend chooses the text of its errors.
 func (a *MCPAdapter) watchBackend(ctx context.Context, name string, conn *backendConn) {
 	pace := a.currentPace()
 	var (
@@ -487,9 +505,20 @@ func (a *MCPAdapter) watchBackend(ctx context.Context, name string, conn *backen
 		if pingsDoubted && !pingAnswered {
 			readFor = pace.list
 		}
-		err := a.readAfterPing(ctx, name, conn, probe, readFor)
+		var refused atomic.Int32
+		err := a.readAfterPing(noteRefusal(ctx, &refused), name, conn, probe, readFor)
 		if ctx.Err() != nil {
 			return
+		}
+		if err != nil && refusesSession(probe.refused, int(refused.Load())) {
+			// The SDK ends a session over some refusals and keeps it over
+			// others, such as a 500 or one with a JSON-RPC error. A server
+			// that was restarted says in any of these ways that it does not
+			// know the session.
+			a.logger.Warn("backend refuses every request on its session, connecting it again",
+				"name", name, "status", refused.Load())
+			a.dropSession(conn, probe.session)
+			continue
 		}
 		if probe.session != nil {
 			if !probe.silent && unanswered(err) {
@@ -618,6 +647,17 @@ type sessionProbe struct {
 	// answered says that the backend answered the ping: with a result, or
 	// with an error it sent (see answeredByBackend).
 	answered bool
+	// refused is the HTTP status the ping was refused with, 0 when it was
+	// not.
+	refused int
+}
+
+// refusesSession reports whether a server that refused both a ping and the
+// reading of its tool list, with these HTTP statuses, takes no request over
+// the session. One that has too many requests to answer says nothing about
+// the session.
+func refusesSession(ping, reading int) bool {
+	return ping != 0 && reading != 0 && ping != http.StatusTooManyRequests && reading != http.StatusTooManyRequests
 }
 
 // pingsSession reports whether the watcher asks a session of a backend
@@ -644,10 +684,12 @@ func (a *MCPAdapter) pingSession(ctx context.Context, conn *backendConn, pace mc
 	probe := sessionProbe{session: session, since: time.Now()}
 	pingCtx, cancel := context.WithTimeout(ctx, pace.ping)
 	defer cancel()
-	err := session.Ping(pingCtx, nil)
+	var refused atomic.Int32
+	err := session.Ping(noteRefusal(pingCtx, &refused), nil)
 	if ctx.Err() != nil {
 		return probe
 	}
+	probe.refused = int(refused.Load())
 	probe.silent = err != nil && (pingCtx.Err() != nil || unanswered(err))
 	probe.answered = answeredByBackend(err)
 	return probe
@@ -783,7 +825,7 @@ func (c *sessionCalls) call(ctx context.Context, session *mcp.ClientSession, par
 	running := c.begin(ctx)
 	defer c.end(running)
 	result, err := session.CallTool(ctx, params)
-	if answeredByBackend(err) {
+	if trace := traceOf(ctx); answeredByBackend(err) || trace != nil && trace.badAnswer() {
 		c.answered.Store(time.Now().UnixNano())
 	}
 	return result, err

@@ -43,17 +43,24 @@ for the full narrative and details.
   share, and no longer has the call sent a second time, whatever words or
   code it has. Nor does a call that an HTTP backend refuses with a status
   alone, such as `413` for a large argument, or answers with something that
-  is no MCP message: only that call fails. A call whose HTTP connection
+  is no MCP message, nor one whose answer breaks off and is not continued:
+  only that call fails. ToolMesh then asks the backend itself, and connects
+  it again when the server refuses that too. A call whose HTTP connection
   breaks is not sent again either, since the backend may have run it.
 - Answers of MCP backends over HTTP are bounded at 16 MiB after unpacking, as
   JSON and as one event of a stream, like those over `stdio` were before, and
-  a tool list at 5000 tools and 16 MiB, with at most 256 KiB for one tool.
+  a tool list at 5000 tools and 16 MiB, with at most 256 KiB for one tool. An
+  answer and a tool list may have about a million JSON values, over every
+  transport.
 - An `execute_code` run answers at most 10 MB: a larger return value fails
   the run, and of the calls it lists, those that no longer fit appear with
   the size of their result. The arguments of one call in a script have at
-  most 10 MB. A client that does not read the answer of a tool call is
+  most 10 MB as JSON. A client that does not read the answer of a tool call is
   disconnected after a minute, and a second more for each 64 KiB; an
-  `execute_code` run keeps its slot until its answer has been sent.
+  `execute_code` run keeps its slot until its answer has been sent. The
+  answers of one user that wait to be read may take 64 MB: beyond that a
+  call ends with an error which says that it ran and that its result is left
+  out.
 - **Behavior change:** a policy that sets `ctx.response.content` or
   `ctx.response` to `null`, or deletes it, withholds the result, and one that
   leaves something there that is no array refuses the call. A policy that
@@ -66,12 +73,12 @@ for the full narrative and details.
   A call that ends with an error instead of a result went past them, such as
   one an MCP server answers with a JSON-RPC error; they now get its text as
   they get that of an error result, and what they leave of it goes to the
-  caller and into the audit trail. The error
-  that `execute_code` throws repeated the API's message (`api_message`,
-  `provider_code`) as it was before a policy masked it, and the listing of a
-  composite's call held its console output. Both fields now say what the
-  policies left in the error text. With a policy loaded, the console output of
-  a composite and the list of its API calls are no longer handed out.
+  caller and into the audit trail. The error that `execute_code` throws
+  repeated the API's message (`api_message`, `provider_code`) as it was
+  before a policy masked it, and the listing of a composite's call held its
+  console output. Both fields now say what the policies left in the error
+  text. With a policy loaded, the console output of a composite and the list
+  of its API calls are no longer handed out.
 - Policies and the audit log see the value a `tm-blob://` handle with
   `#base64` or `#dataurl` stands for, not the handle: ToolMesh puts it into
   the arguments before the argument check and the pre-execution gate. For a
@@ -80,8 +87,8 @@ for the full narrative and details.
   path, query and header parameters `#base64` and `#dataurl` are refused
   now, a data URL carries the media type of the file without parameters, and
   the handles of one call together may expand to 50 MB or the tool's
-  `max_body_size`, those of all calls at a time to 100 MB: a further call
-  waits. The script of a composite or unit tool may send the files
+  `max_body_size`, those of all calls at a time to 100 MB and those of one
+  user to 50 MB: a further call waits. The script of a composite or unit tool may send the files
   its arguments name with a handle of their own, not those whose handle it
   takes out of a longer text. See
   [File handles in tool arguments](docs/configuration.md#file-handles-in-tool-arguments).
@@ -119,13 +126,15 @@ for the full narrative and details.
   - The lines of the `log` store are written at every `LOG_LEVEL`. Until now
     `LOG_LEVEL=warn` and `error` switched the audit log off.
   - An entry about a response that a policy changed has the sizes before and
-    after the change and a digest of the result instead of both texts. A masking policy no longer
-    puts what it masks into the audit trail. `AUDIT_POLICY_SNAPSHOTS=true`
-    records both texts, for checking a new policy.
+    after the change and a digest of the result instead of both texts. A
+    masking policy no longer puts what it masks into the audit trail.
+    `AUDIT_POLICY_SNAPSHOTS=true` records both texts, for checking a new
+    policy.
   - Secrets among the parameters are redacted by the last words of their name
     (`client_secret`, `new_password`, `x-api-key`) and also inside objects,
-    lists and pairs such as `{"name": "DB_PASSWORD", "value": "..."}`. Long parameters are cut to their start, size and digest, and those
-    of a denied call are kept in short form.
+    lists and pairs such as `{"name": "DB_PASSWORD", "value": "..."}`. Long
+    parameters are cut to their start, size and digest, and those of a denied
+    call are kept in short form.
   - The entry of a refused signature on the approval page says which request,
     kit and caller it was for and from which address it came, and has the
     name of the approver as `approver_claimed`.
@@ -268,6 +277,9 @@ for the full narrative and details.
 
 ### Fixed
 
+- The first call to an MCP server that keeps sessions failed after the
+  server had been restarted, because it no longer knew the session. Such a
+  call is now sent over a new one.
 - A call of an OAuth2 backend with `user_credentials` that was refused
   because a credential is not set named the credential `oauth2`, which does
   not exist. The error now names the one to set, such as the client id; so

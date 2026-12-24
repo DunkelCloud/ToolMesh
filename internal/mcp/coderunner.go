@@ -1254,6 +1254,35 @@ func compactReadResults(results []any, isRead func(toolName string) bool) []any 
 	return compacted
 }
 
+// listedBytes is the size of the texts of a result as JSON strings, and of its
+// other content as contentBytes has it.
+func listedBytes(tr *backend.ToolResult) int {
+	total := contentBytes(tr)
+	for _, item := range tr.Content {
+		m, _ := item.(map[string]any)
+		if text, ok := m[contentKeyText].(string); ok && m[contentKeyType] == contentKeyText {
+			total += escapedBytes(text)
+		}
+	}
+	return total
+}
+
+// escapedBytes is how much longer json.Marshal makes text. What it escapes
+// besides these, invalid UTF-8 and two separators, is rare and not counted:
+// the listing is cut to its size in the end (see entryWithin).
+func escapedBytes(text string) int {
+	more := 0
+	for i := range len(text) {
+		switch c := text[i]; {
+		case c == '"', c == '\\', c == '\n', c == '\r', c == '\t', c == '\b', c == '\f':
+			more++
+		case c < ' ', c == '<', c == '>', c == '&':
+			more += len(`\u0000`) - 1
+		}
+	}
+	return more
+}
+
 // contentBytes measures the serialized size of a result's content blocks:
 // text blocks count their text length, other blocks their JSON encoding.
 func contentBytes(tr *backend.ToolResult) int {

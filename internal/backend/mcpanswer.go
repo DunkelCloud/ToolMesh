@@ -17,6 +17,7 @@ package backend
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -40,12 +41,13 @@ import (
 // error fails the request it answers and nothing else.
 //
 // An answer that is too large is replaced whatever the request was. The
-// other two are replaced for the calls of tools only. What a server answers
-// to the requests ToolMesh sends on its own, a ping or the reading of the
-// tool list, is out of the callers' hands and still decides about the
-// session: a server that was restarted may say with any status that it does
-// not know the session, and it has to be connected again then. The watcher
-// of the backend asks it soon after a call was refused (see MCPAdapter.send).
+// other two are replaced for the calls of tools only, and nothing a server
+// says to a call ends the session, not even that it does not know it. What
+// it answers to the requests ToolMesh sends on its own, a ping or the
+// reading of the tool list, is out of the callers' hands and decides about
+// the session. A server that was restarted may say with any status that it
+// does not know the session, and it has to be connected again then: ToolMesh
+// asks it after a call was refused (see MCPAdapter.send).
 
 // callTrace is what the transport finds out about one attempt to call a
 // tool. It travels in the context of the call, which the SDK gives every
@@ -54,16 +56,41 @@ type callTrace struct {
 	// sent says that the call was handed to the connection. The backend may
 	// have run it from then on.
 	sent atomic.Bool
-	// unknownSession says that the server answered the call with 404: it
-	// does not know the session, and has not looked at the call.
+	// unknownSession says that the server answered the call with the 404 of
+	// a server that does not know the session, and has not looked at the
+	// call then.
 	unknownSession atomic.Bool
 	// refused is the HTTP status the backend refused the call with, 0 when
 	// it did not.
 	refused atomic.Int32
+	// unusable says that the backend answered the call with something that
+	// is no answer of an MCP server.
+	unusable atomic.Bool
 	// id is the ID of the call. It is set before the answer is read, and
 	// not again.
 	id json.RawMessage
+	// resumed is the event after which the SDK last asked for the rest of
+	// an answer whose stream had ended, and tries how often it did so in a
+	// row for that event. Only the goroutine that reads the answer uses
+	// them.
+	resumed string
+	tries   int
 }
+
+// badAnswer reports whether the backend refused the call with an HTTP status
+// or answered it with something that is no answer of an MCP server.
+func (t *callTrace) badAnswer() bool { return t.refused.Load() != 0 || t.unusable.Load() }
+
+// countResume notes that the SDK asks for what follows event.
+func (t *callTrace) countResume(event string) {
+	if event != t.resumed {
+		t.resumed, t.tries = event, 0
+	}
+	t.tries++
+}
+
+// refuse notes the HTTP status the call was refused with.
+func (t *callTrace) refuse(status int) { t.refused.Store(int32(status)) } //nolint:gosec // three digits
 
 // callTraceKey is the context key of a callTrace.
 type callTraceKey struct{}
@@ -79,12 +106,46 @@ func traceOf(ctx context.Context) *callTrace {
 // tool, because its session was over. Only such a call may be sent again:
 // another one may have run. What the error says does not count, since the
 // backend can send any code and any text.
-func (t *callTrace) notTaken(err error) bool {
-	if t.unknownSession.Load() {
-		return errors.Is(err, mcp.ErrSessionMissing)
+func (t *callTrace) notTaken(err error) bool { return !t.sent.Load() && sessionOver(err) }
+
+// sessionOver reports whether a request failed because its session was over.
+func sessionOver(err error) bool {
+	return errors.Is(err, mcp.ErrConnectionClosed) || errors.Is(err, mcp.ErrSessionMissing) || errors.Is(err, io.EOF)
+}
+
+// refusedKey is the context key of the HTTP status that a request ToolMesh
+// sends on its own is refused with.
+type refusedKey struct{}
+
+// noteRefusal returns a context for requests of ToolMesh's own. status gets
+// the HTTP status of an answer to them that is no 2xx.
+func noteRefusal(ctx context.Context, status *atomic.Int32) context.Context {
+	return context.WithValue(ctx, refusedKey{}, status)
+}
+
+// boundedTransport is the transport of a backend that sends all of its
+// answers over one connection. An answer the SDK would take too much memory
+// to decode fails the request it is for.
+type boundedTransport struct{ mcp.Transport }
+
+// Connect implements mcp.Transport.
+func (t *boundedTransport) Connect(ctx context.Context) (mcp.Connection, error) {
+	conn, err := t.Transport.Connect(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return !t.sent.Load() &&
-		(errors.Is(err, mcp.ErrConnectionClosed) || errors.Is(err, mcp.ErrSessionMissing) || errors.Is(err, io.EOF))
+	return &boundedConnection{Connection: conn}, nil
+}
+
+type boundedConnection struct{ mcp.Connection }
+
+// Read implements mcp.Connection.
+func (c *boundedConnection) Read(ctx context.Context) (jsonrpc.Message, error) {
+	msg, err := c.Connection.Read(ctx)
+	if answer, ok := msg.(*jsonrpc.Response); ok && err == nil && tooManyValues(answer.Result) {
+		return &jsonrpc.Response{ID: answer.ID, Error: errAnswerTooManyValues}, nil
+	}
+	return msg, err
 }
 
 // tracedTransport is the transport of a backend that is not reached over
@@ -114,6 +175,45 @@ func (c *tracedConnection) Write(ctx context.Context, msg jsonrpc.Message) error
 // one JSON document, one event of a stream, or one line of a stdio backend.
 const maxMCPAnswerBytes = mcp.DefaultMaxEventSize
 
+// maxMCPAnswerValues is how many values the JSON of an answer may have. The
+// SDK decodes what a server may shape freely, such as the schema of a tool
+// or the structured content of a result, into Go values, and a small one,
+// such as an empty list, takes many times the memory of its text.
+const maxMCPAnswerValues = 1 << 20
+
+// errAnswerTooManyValues is the error of a request whose answer has more.
+var errAnswerTooManyValues = &jsonrpc.Error{
+	Code:    jsonrpc.CodeInternalError,
+	Message: fmt.Sprintf("the answer of the backend has more than %d JSON values", maxMCPAnswerValues),
+}
+
+// tooManyValues reports whether an answer has more than maxMCPAnswerValues.
+func tooManyValues(doc []byte) bool {
+	// Each value takes a byte at least.
+	return len(doc) > maxMCPAnswerValues && jsonValues(doc) > maxMCPAnswerValues
+}
+
+// jsonValues counts the values of a JSON document by the characters that
+// come with one: the start of a list or an object, the comma before the next
+// member and the colon after a name. That is right up to a few, and more
+// than the values for a list of lists.
+func jsonValues(doc []byte) int {
+	n := 0
+	for i := 0; i < len(doc); i++ {
+		switch doc[i] {
+		case '[', '{', ',', ':':
+			n++
+		case '"':
+			for i++; i < len(doc) && doc[i] != '"'; i++ {
+				if doc[i] == '\\' {
+					i++
+				}
+			}
+		}
+	}
+	return n
+}
+
 // errAnswerTooLarge is the error of a request whose answer is larger.
 var errAnswerTooLarge = &jsonrpc.Error{
 	Code:    jsonrpc.CodeInternalError,
@@ -127,9 +227,21 @@ var errAnswerUnusable = &jsonrpc.Error{
 	Message: "the backend answered the call with something that is no JSON-RPC message",
 }
 
-// errCallNotDelivered marks the error of a call whose request failed as one
-// that concerns the call alone.
-var errCallNotDelivered = &jsonrpc.Error{Code: sdkCodeRejected, Message: "the call was not delivered"}
+// errCallCutOff marks the error of a call whose request failed as one that
+// concerns the call alone.
+var errCallCutOff = &jsonrpc.Error{Code: sdkCodeRejected, Message: "the backend gave no answer to the request, and may have run the call"}
+
+// errNoRest is the error of a call whose answer began and then could not be
+// read to its end.
+var errNoRest = &jsonrpc.Error{Code: sdkCodeRejected, Message: "the connection ended before the answer of the backend was complete, and the backend did not send the rest"}
+
+// maxResumes is how often the SDK may ask for the rest of an answer without
+// getting anything new. It gives up after as many failures itself, and ends
+// the session then.
+const maxResumes = 5
+
+// lastEventHeader names the event after which a stream is to go on.
+const lastEventHeader = "Last-Event-ID"
 
 // refusal is the error of a call the backend refused with an HTTP status.
 // The SDK takes an error with this code for one that concerns the request
@@ -151,62 +263,86 @@ const mcpSessionHeader = "Mcp-Session-Id"
 // what is read of it, and replaces an answer that would end the session as
 // described at the top of this file. An error fails the request.
 func (t *sessionTransport) takeAnswer(req *http.Request, resp *http.Response) error {
-	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	var (
 		first = firstRequest(req)
 		trace = traceOf(req.Context())
 		ok    = resp.StatusCode/100 == 2
 	)
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		// The body of this answer is the connection, and has no end.
+		emptyBody(resp)
+	}
+	if isRedirect(resp) {
+		return nil
+	}
+	if status, own := req.Context().Value(refusedKey{}).(*atomic.Int32); own && !ok {
+		status.Store(int32(resp.StatusCode)) //nolint:gosec // three digits
+	}
 	switch {
-	case isRedirect(resp):
+	case isResume(first):
+		takeRest(resp, trace)
 		return nil
 	case isNotificationStream(first):
-		if ok && mediaType == contentTypeEvents {
-			// The SDK bounds the events of a stream. What it reads for a call
-			// is the rest of an answer whose connection broke.
-			if trace != nil && trace.id != nil {
-				resp.Body = newEventBody(resp.Body, trace.id, true)
-			}
-			return nil
+		switch {
+		case ok && mediaTypeOf(resp) == contentTypeEvents:
+			// The SDK bounds the events of a stream.
+		case ok:
+			resp.Body = limitBody(resp.Body)
+		default:
+			// Nobody needs what the server says to it, and it may leave the
+			// body open: the connect would wait for its end.
+			emptyBody(resp)
 		}
-		// The body is read as the SDK asks for it: a server may leave it
-		// open, and the connect would wait for its end.
-		resp.Body = limitBody(resp.Body)
 		return nil
-	case t.eventsOnly:
+	}
+
+	id, answer := messageOf(first)
+	if !ok && (answer || trace != nil && id == nil) {
+		// What ToolMesh answered to a request of the server, or the notice
+		// that a caller has given up a call. Nobody waits for what becomes
+		// of either.
+		emptyBody(resp)
+		resp.StatusCode, resp.Status = http.StatusAccepted, "202 Accepted"
+		return nil
+	}
+	if t.eventsOnly {
 		// The answers of this transport come over its one stream, and the
 		// SDK reads no other.
 		if !ok && trace != nil {
-			_ = resp.Body.Close()
-			trace.refused.Store(int32(resp.StatusCode)) //nolint:gosec // three digits
+			emptyBody(resp)
+			trace.refuse(resp.StatusCode)
 			return refusal(resp.StatusCode)
 		}
 		resp.Body = limitBody(resp.Body)
 		return nil
 	}
-
-	id := callID(first)
 	if trace != nil && id != nil {
 		trace.id = id
+		// The SDK ends the session when an answer names another one.
+		resp.Header.Del(mcpSessionHeader)
 	}
 	switch {
 	case !ok:
-		return takeRefusal(req, resp, trace, id)
+		takeRefusal(first, resp, trace, id)
+		return nil
 	case id == nil:
 		resp.Body = limitBody(resp.Body)
 		return nil
-	case mediaType == contentTypeEvents:
-		resp.Body = newEventBody(resp.Body, id, trace != nil)
-		return nil
-	case mediaType == contentTypeJSON:
+	}
+	switch mediaTypeOf(resp) {
+	case contentTypeEvents:
+		resp.Body = newEventBody(resp.Body, trace, id)
+	case contentTypeJSON:
 		return takeDocument(resp, trace, id)
+	default:
+		if trace != nil {
+			emptyBody(resp)
+			trace.unusable.Store(true)
+			answerWith(resp, id, errAnswerUnusable)
+			return nil
+		}
+		resp.Body = limitBody(resp.Body)
 	}
-	if trace != nil {
-		_ = resp.Body.Close()
-		answerWith(resp, id, errAnswerUnusable)
-		return nil
-	}
-	resp.Body = limitBody(resp.Body)
 	return nil
 }
 
@@ -218,7 +354,10 @@ func takeDocument(resp *http.Response, trace *callTrace, id json.RawMessage) err
 		return fmt.Errorf("read the answer: %w", err)
 	case len(body) > maxMCPAnswerBytes:
 		answerWith(resp, id, errAnswerTooLarge)
+	case tooManyValues(body):
+		answerWith(resp, id, errAnswerTooManyValues)
 	case trace != nil && !isMessage(body):
+		trace.unusable.Store(true)
 		answerWith(resp, id, errAnswerUnusable)
 	default:
 		resp.Body = io.NopCloser(bytes.NewReader(body))
@@ -226,31 +365,74 @@ func takeDocument(resp *http.Response, trace *callTrace, id json.RawMessage) err
 	return nil
 }
 
-// takeRefusal is takeAnswer for an answer with another status than a 2xx.
-// One that carries a JSON-RPC error for the request is left to the SDK, and
-// so is the 404 that says the server does not know the session.
-func takeRefusal(req *http.Request, resp *http.Response, trace *callTrace, id json.RawMessage) error {
+// takeRefusal is takeAnswer for an answer with another status than a 2xx to
+// the request first.
+func takeRefusal(first *http.Request, resp *http.Response, trace *callTrace, id json.RawMessage) {
+	// The status that says that the server does not know the session. What
+	// comes with it, such as a JSON-RPC error, changes nothing about that,
+	// but the SDK would take it for an answer to the request.
+	unknownSession := resp.StatusCode == http.StatusNotFound && first.Header.Get(mcpSessionHeader) != ""
+	if trace == nil && unknownSession {
+		emptyBody(resp)
+		return
+	}
 	body, _ := readBody(resp)
 	body = body[:min(len(body), maxMCPAnswerBytes)]
-	resp.Body = io.NopCloser(bytes.NewReader(body))
-	if trace == nil || isErrorAnswer(body) {
-		return nil
+	if trace == nil {
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		return
 	}
-	if resp.StatusCode == http.StatusNotFound && req.Header.Get(mcpSessionHeader) != "" {
-		if id != nil {
-			trace.unknownSession.Store(true)
-		}
-		return nil
+	trace.unknownSession.Store(unknownSession)
+	trace.refuse(resp.StatusCode)
+	answerWith(resp, id, cmp.Or(errorIn(body), refusal(resp.StatusCode)))
+}
+
+// takeRest is takeAnswer for the rest of an answer to a call, which the SDK
+// asks for when the stream of the answer has ended before the answer came.
+func takeRest(resp *http.Response, trace *callTrace) {
+	switch {
+	case resp.StatusCode/100 != 2:
+		trace.refuse(resp.StatusCode)
+		emptyBody(resp)
+		endStream(resp, trace.id, refusal(resp.StatusCode))
+	case mediaTypeOf(resp) != contentTypeEvents:
+		trace.unusable.Store(true)
+		emptyBody(resp)
+		endStream(resp, trace.id, errAnswerUnusable)
+	default:
+		resp.Body = newEventBody(resp.Body, trace, trace.id)
 	}
-	if id == nil {
-		// The notice that a caller has given up a call. Nobody waits for
-		// what becomes of it.
-		resp.StatusCode, resp.Status = http.StatusAccepted, "202 Accepted"
-		return nil
+}
+
+// isResume reports whether the SDK asks with req for the rest of an answer
+// to a call.
+func isResume(req *http.Request) bool {
+	trace := traceOf(req.Context())
+	return trace != nil && trace.id != nil && req.Method == http.MethodGet
+}
+
+// noRest is the answer to a request for the rest of an answer that did not
+// come: it fails the call.
+func noRest(req *http.Request, trace *callTrace) *http.Response {
+	resp := &http.Response{Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Request: req}
+	endStream(resp, trace.id, errNoRest)
+	return resp
+}
+
+// mediaTypeOf returns the media type of an answer as the SDK reads it: ""
+// for one with parameters that are no such.
+func mediaTypeOf(resp *http.Response) string {
+	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil {
+		return ""
 	}
-	trace.refused.Store(int32(resp.StatusCode)) //nolint:gosec // three digits
-	answerWith(resp, id, refusal(resp.StatusCode))
-	return nil
+	return mediaType
+}
+
+// emptyBody closes the body of an answer unread.
+func emptyBody(resp *http.Response) {
+	_ = resp.Body.Close()
+	resp.Body, resp.ContentLength = http.NoBody, 0
 }
 
 // readBody reads the body of an answer up to one byte over the limit, and
@@ -275,12 +457,27 @@ func limitBody(body io.ReadCloser) io.ReadCloser {
 // answerWith makes resp the answer of a server that fails the request with
 // the given ID with failure.
 func answerWith(resp *http.Response, id json.RawMessage, failure *jsonrpc.Error) {
-	doc := errorDocument(id, failure)
+	replaceAnswer(resp, contentTypeJSON, errorDocument(id, failure))
+}
+
+// endStream makes resp the rest of the stream a server answers the request
+// with the given ID on, which fails the request with failure.
+func endStream(resp *http.Response, id json.RawMessage, failure *jsonrpc.Error) {
+	replaceAnswer(resp, contentTypeEvents, errorEvent(id, failure))
+}
+
+// replaceAnswer makes resp a 200 with body. What else the server said in
+// the header goes with the answer, such as another session.
+func replaceAnswer(resp *http.Response, mediaType string, body []byte) {
 	resp.StatusCode, resp.Status = http.StatusOK, "200 OK"
-	resp.Header = resp.Header.Clone()
-	resp.Header.Set("Content-Type", contentTypeJSON)
-	resp.ContentLength = int64(len(doc))
-	resp.Body = io.NopCloser(bytes.NewReader(doc))
+	resp.Header = http.Header{"Content-Type": {mediaType}}
+	resp.ContentLength = int64(len(body))
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+}
+
+// errorEvent is errorDocument as an event of a stream.
+func errorEvent(id json.RawMessage, failure *jsonrpc.Error) []byte {
+	return fmt.Appendf(nil, "data: %s\n\n", errorDocument(id, failure))
 }
 
 // errorDocument is the JSON-RPC answer that fails the request with the given
@@ -304,51 +501,61 @@ func isMessage(data []byte) bool {
 	return err == nil
 }
 
-// isErrorAnswer reports whether data is a JSON-RPC error that answers a
-// request.
-func isErrorAnswer(data []byte) bool {
+// errorIn returns the JSON-RPC error data is, nil when it is none.
+func errorIn(data []byte) *jsonrpc.Error {
+	if tooManyValues(data) {
+		return nil
+	}
 	msg, err := jsonrpc.DecodeMessage(data)
 	answer, ok := msg.(*jsonrpc.Response)
-	return err == nil && ok && answer.Error != nil
+	if err != nil || !ok {
+		return nil
+	}
+	var failure *jsonrpc.Error
+	_ = errors.As(answer.Error, &failure)
+	return failure
 }
 
-// callID returns the ID of the JSON-RPC call a request carries, nil when it
-// carries a notification, an answer or nothing. It reads the beginning of
-// the body only: the SDK writes the ID and the method before the params.
-func callID(req *http.Request) json.RawMessage {
+// messageOf says what JSON-RPC message a request carries: the ID of a call,
+// nil for anything else, and whether it is the answer to a request of the
+// server. It reads the beginning of the body only: the SDK writes the ID and
+// the method before the params.
+func messageOf(req *http.Request) (call json.RawMessage, answer bool) {
 	if req.GetBody == nil {
-		return nil
+		return nil, false
 	}
 	body, err := req.GetBody()
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	defer func() { _ = body.Close() }()
 	dec := json.NewDecoder(body)
 	if start, err := dec.Token(); err != nil || start != json.Delim('{') {
-		return nil
+		return nil, false
 	}
 	var id json.RawMessage
 	for dec.More() {
 		key, err := dec.Token()
 		if err != nil {
-			return nil
+			return nil, false
 		}
 		switch key {
 		case "method":
-			return id
+			return id, false
+		case "result", "error":
+			return nil, true
 		case "id":
 			err = dec.Decode(&id)
 		case "jsonrpc":
 			err = dec.Decode(new(json.RawMessage))
 		default:
-			return nil
+			return nil, false
 		}
 		if err != nil {
-			return nil
+			return nil, false
 		}
 	}
-	return nil
+	return nil, false
 }
 
 // firstRequest returns the request that led to req over redirects, req
@@ -362,11 +569,13 @@ func firstRequest(req *http.Request) *http.Request {
 }
 
 // isRedirect reports whether an answer sends the client elsewhere, which
-// http.Client follows before anyone else sees the answer.
+// http.Client follows before anyone else sees the answer. One whose location
+// is no URL cannot be followed.
 func isRedirect(resp *http.Response) bool {
 	switch resp.StatusCode {
 	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
-		return resp.Header.Get("Location") != ""
+		_, err := resp.Location()
+		return err == nil
 	}
 	return false
 }
@@ -377,19 +586,19 @@ func isRedirect(resp *http.Response) bool {
 type eventBody struct {
 	body  io.ReadCloser
 	lines *bufio.Reader
-	// id is the ID of the request, and forCall says that it is the call of
-	// a tool: an event that is no JSON-RPC message is replaced for a call
-	// only.
-	id      json.RawMessage
-	forCall bool
+	// id is the ID of the request, and trace that of the call it is, nil
+	// for a request of ToolMesh's own: an event that is no JSON-RPC message
+	// is replaced for a call only.
+	id    json.RawMessage
+	trace *callTrace
 	// event holds the event last read, and ready what is left to hand on.
 	event, ready []byte
 	// err is what follows what is ready.
 	err error
 }
 
-func newEventBody(body io.ReadCloser, id json.RawMessage, forCall bool) *eventBody {
-	return &eventBody{body: body, lines: bufio.NewReader(body), id: id, forCall: forCall}
+func newEventBody(body io.ReadCloser, trace *callTrace, id json.RawMessage) *eventBody {
+	return &eventBody{body: body, lines: bufio.NewReader(body), trace: trace, id: id}
 }
 
 // Close implements io.Closer.
@@ -433,16 +642,20 @@ func (b *eventBody) next() {
 		}
 		line = len(b.event)
 	}
-	if b.forCall && !usableEvent(b.event) {
+	switch {
+	case tooManyValues(b.event):
+		b.fail(errAnswerTooManyValues)
+	case b.trace != nil && !usableEvent(b.event):
+		b.trace.unusable.Store(true)
 		b.fail(errAnswerUnusable)
-		return
+	default:
+		b.ready = b.event
 	}
-	b.ready = b.event
 }
 
 // fail ends the stream with failure as the answer to the request.
 func (b *eventBody) fail(failure *jsonrpc.Error) {
-	b.ready = fmt.Appendf(nil, "data: %s\n\n", errorDocument(b.id, failure))
+	b.ready = errorEvent(b.id, failure)
 	b.err = io.EOF
 }
 
@@ -453,6 +666,7 @@ func usableEvent(event []byte) bool {
 	var (
 		name   string
 		data   []byte
+		lines  int  // with data
 		joined bool // data is a copy that can grow
 	)
 	for line := range bytes.Lines(event) {
@@ -469,7 +683,8 @@ func usableEvent(event []byte) bool {
 		case "event":
 			name = string(value)
 		case "data":
-			if data == nil {
+			lines++
+			if lines == 1 {
 				data = value
 				continue
 			}

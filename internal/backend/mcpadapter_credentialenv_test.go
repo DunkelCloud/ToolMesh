@@ -88,9 +88,13 @@ func commandOf(t *testing.T, tr mcp.Transport) *mcp.CommandTransport {
 	if !ok {
 		t.Fatalf("transport is %T, want *tracedTransport", tr)
 	}
-	ct, ok := traced.Transport.(*mcp.CommandTransport)
+	bounded, ok := traced.Transport.(*boundedTransport)
 	if !ok {
-		t.Fatalf("transport is %T, want *mcp.CommandTransport", tr)
+		t.Fatalf("transport is %T, want *boundedTransport", traced.Transport)
+	}
+	ct, ok := bounded.Transport.(*mcp.CommandTransport)
+	if !ok {
+		t.Fatalf("transport is %T, want *mcp.CommandTransport", bounded.Transport)
 	}
 	return ct
 }

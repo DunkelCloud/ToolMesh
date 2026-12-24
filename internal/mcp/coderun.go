@@ -284,19 +284,24 @@ func (c *codeRun) failCall(entry map[string]any, te *toolerr.Error, swallowed fa
 // result beyond that goes to the script, and its size into the listing. The
 // three are counted apart, since a run that returns a value lists only the
 // failed calls in full, and one that stops for a hint also the calls that
-// changed something (see backendTool).
+// changed something (see backendTool). They count as they are listed, as
+// JSON: one that is too long in that form takes no room from the others.
 func (c *codeRun) list(entry map[string]any) {
 	if size, failed, ok := callResult(entry); ok {
+		listed := size
+		if result, ok := entry[resultKeyResult].(*backend.ToolResult); ok {
+			listed = listedBytes(result)
+		}
 		held := &c.heldOther
 		if name, _ := entry[logKeyTool].(string); failed {
 			held = &c.heldFailed
 		} else if c.view.isReadTool(name) {
 			held = &c.heldRead
 		}
-		if *held+size > maxRunResultBytes {
+		if *held+listed > maxRunResultBytes {
 			entry[resultKeyResult] = leftOutResult{size: size, failed: failed}
 		} else {
-			*held += size
+			*held += listed
 		}
 	}
 	c.results = append(c.results, entry)

@@ -35,6 +35,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/toolindex"
 	"github.com/DunkelCloud/ToolMesh/internal/tsdef"
 	"github.com/DunkelCloud/ToolMesh/internal/userctx"
+	"github.com/DunkelCloud/ToolMesh/internal/userlimit"
 )
 
 // Built-in MCP meta-tool names. These do not pass through the executor and
@@ -60,7 +61,7 @@ type Handler struct {
 	// searches bounds the searches of discover_tools of each user, and
 	// matchTime how long the pattern of one is matched; 0 is
 	// maxDiscoverMatchTime.
-	searches   searchLimit
+	searches   *userlimit.Limit
 	matchTime  time.Duration
 	debugTools bool          // when true, expose debug_echo and debug_generate
 	hints      *hintNotifier // first-use backend hint delivery; nil = disabled
@@ -121,6 +122,7 @@ func NewHandler(exec *executor.Executor, back backend.ToolBackend, coercer *tsde
 		metrics:    m,
 		logger:     logger,
 		debugTools: debugTools,
+		searches:   newSearchLimit(),
 	}
 	if r, ok := back.(backend.ToolAliasResolver); ok {
 		h.aliasResolver = r
@@ -415,7 +417,7 @@ func (h *Handler) handleDiscoverTools(ctx context.Context, params map[string]any
 		return discoverErrorResult(refused), nil
 	}
 
-	release, err := h.searches.acquire(ctx)
+	release, err := startSearch(ctx, h.searches)
 	if err != nil {
 		return discoverErrorResult(toolDiscoverTools + ": " + err.Error()), nil
 	}

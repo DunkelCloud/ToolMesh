@@ -715,6 +715,7 @@ func (s *Server) handleToolsCallStreaming(w http.ResponseWriter, ctx context.Con
 			s.logger.DebugContext(ctx, "sse tool call canceled before completion", logKeyTool, name)
 			return
 		case <-ticker.C:
+			boundWrite(w, 0)
 			// SSE comment line: invisible to the JSON-RPC layer but the bytes
 			// reset the client's read-idle timer (the standard SSE keepalive).
 			if _, werr := io.WriteString(w, ": keepalive\n\n"); werr != nil {
@@ -771,11 +772,21 @@ func writeSSEMessage(w http.ResponseWriter, flusher http.Flusher, payload map[st
 	if err != nil {
 		return err
 	}
+	boundWrite(w, len(data))
 	if _, err := fmt.Fprintf(w, "event: message\ndata: %s\n\n", data); err != nil {
 		return err
 	}
 	flusher.Flush()
 	return nil
+}
+
+// boundWrite gives the client time to take the next size bytes of the answer:
+// a minute, and a second more for each 64 KiB. The answer of a tool call has
+// no write deadline while the call runs; without one here, a client that
+// reads nothing would keep the answer in memory for as long as it stays
+// connected. Best effort, since a test recorder cannot set deadlines.
+func boundWrite(w http.ResponseWriter, size int) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Minute + time.Duration(size>>16)*time.Second))
 }
 
 // msgInternalError is what a client is told about a failure whose details
@@ -2583,8 +2594,14 @@ type jsonRPCRequest struct {
 
 func writeJSON(w http.ResponseWriter, status int, data any) {
 	w.Header().Set("Content-Type", "application/json")
+	body, err := json.Marshal(data)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	boundWrite(w, len(body))
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(data) // error is client-disconnect; nothing to do
+	_, _ = w.Write(append(body, '\n')) // error is client-disconnect; nothing to do
 }
 
 func generateID() string {

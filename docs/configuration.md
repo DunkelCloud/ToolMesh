@@ -2090,7 +2090,7 @@ TOOLMESH_CODE_TIMEOUT=600
 
 Each script runs in a process of its own: an `execute_code` run, and each call of a composite or unit tool. ToolMesh starts its own binary again for it, without the server's environment, so no credential reaches that process; its `toolmesh.*` and `api.*` calls go back to the server and through the same pipeline as a direct call. The process has a memory limit (`TOOLMESH_CODE_MEMORY_LIMIT`) and a small stack, and it is ended one second after the end of the run's time when the script does not stop by then, as inside a long built-in function of the JavaScript engine. A script that passes one of these limits ends with an error of its run, the calls it made are listed, and its slot is free again. The time of a run begins once its process runs; starting the process takes about 30 ms on Linux. ToolMesh starts one such process at startup to check that it can, and logs `script processes cannot be started` when it cannot, such as when `/proc` is missing or its binary lies on a filesystem it may not execute from; tools called directly keep working then. The process bounds memory, stack and time; it runs as the same user as the server, and what keeps a script from files, the network and other processes is the sandbox, which offers none of them. What else bounds a run is the cap of 50 `toolmesh.*` calls, 64 MB of arguments for all calls of a run together (a text argument longer than 4 KB is cut short in the listing of a failed call), a call-stack depth cap and `TOOLMESH_CODE_MAX_CONCURRENT`: parallel `execute_code` runs take at most `TOOLMESH_CODE_MAX_CONCURRENT` times `TOOLMESH_CODE_MEMORY_LIMIT` (16 × 512 MB with the defaults), and a composite or unit tool takes one such process per call in progress. In a container with a memory limit, such as the `mem_limit: 1g` of `docker-compose.yml`, these processes count against that limit; on Linux, when it runs out, the kernel ends a script process before the server, and that run ends with the error that the system ended its process.
 
-> Long tool calls no longer trip a "connector isn't responding" error: ToolMesh streams the `tools/call` response over SSE and emits keepalives while the backend works, so the MCP client's idle timer never fires mid-call. The per-request write deadline is also lifted for tool calls, so these timeouts — not the HTTP server's `WriteTimeout` — are the real bound.
+> Long tool calls no longer trip a "connector isn't responding" error: ToolMesh streams the `tools/call` response over SSE and emits keepalives while the backend works, so the MCP client's idle timer never fires mid-call. The per-request write deadline is also lifted for tool calls, so these timeouts — not the HTTP server's `WriteTimeout` — are the real bound. Once the answer is there, the client has a minute to take it, and a second more for each 64 KiB; after that the connection is closed.
 
 ## Errors in execute_code
 
@@ -2167,6 +2167,11 @@ unless the call set `include_results`.
 Three things end a script whatever it catches: a call refused for a missing
 [hint proof](#backend-hints), the time limit of the run
 (`TOOLMESH_CODE_TIMEOUT`) and the limit of 50 calls.
+
+A run answers at most 10 MB. A return value that takes more as JSON fails the
+run. Of the calls listed next to it, or without a return value, those that no
+longer fit appear without their result, with its size (`resultBytes`) and a
+`notice`. The script itself gets every result in full.
 
 `toolmesh.discover()` and `toolmesh.describe()` reach no backend and do not
 count as calls. A script may call them 100 times together; one more ends the run. The query of

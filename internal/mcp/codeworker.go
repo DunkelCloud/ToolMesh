@@ -358,6 +358,9 @@ func runCodeScript(w *scriptproc.Worker, job *codeJob) (end codeEnd, err error) 
 		if end.Return, err = json.Marshal(retVal); err != nil {
 			return codeEnd{Error: fmt.Sprintf("execute_code: return value: %v", err)}, nil
 		}
+		if len(end.Return) > maxRunResultBytes {
+			return codeEnd{Error: fmt.Sprintf("execute_code: the return value has %d bytes as JSON, at most %d MB are allowed: return only what you need", len(end.Return), maxRunResultBytes>>20)}, nil
+		}
 	}
 
 	// The script ran to its end, but a failed call ended in a promise whose

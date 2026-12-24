@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"regexp"
 	"strings"
 	"sync"
@@ -550,7 +551,7 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 		if stop := run.stoppedRun(); stop != nil {
 			err = stop
 		}
-		return r.errorResult(run.results, run.console), err
+		return r.errorResult(run.results, nil, run.console), err
 	}
 
 	if runErr != nil {
@@ -619,15 +620,10 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 	// the full echo via include_results.
 	results := run.results
 	if len(results) > 0 {
-		if retVal != nil {
-			if !opts.IncludeResults {
-				results = compactCallResults(results)
-			}
-			results = append(results, map[string]any{
-				resultKeyReturn: retVal,
-			})
+		if retVal != nil && !opts.IncludeResults {
+			results = compactCallResults(results)
 		}
-		return r.buildResult(results, run.console), nil
+		return r.buildResult(results, retVal, run.console), nil
 	}
 
 	// No tool calls — if the code returned a value, return it
@@ -732,10 +728,7 @@ func (r *CodeRunner) toolErrorEnd(results []any, console int, view *toolView, op
 		results = compactReadResults(results, view.isReadTool)
 		listed += "; read calls are listed by the size of their result only"
 	}
-	if returned != nil {
-		results = append(results, map[string]any{resultKeyReturn: returned})
-	}
-	return r.errorResult(results, console),
+	return r.errorResult(results, returned, console),
 		fmt.Errorf("execute_code: "+note+" The failure: %s", listed, failure)
 }
 
@@ -1006,40 +999,60 @@ func failedOutcome(ctx context.Context) string {
 // when the success path lands on an empty results slice (i.e. the code had
 // no toolmesh.* calls at all), but in an error path the actual error is
 // the message the caller needs to see.
-func (r *CodeRunner) errorResult(results []any, console int) *backend.ToolResult {
-	if len(results) == 0 {
+func (r *CodeRunner) errorResult(results []any, returned any, console int) *backend.ToolResult {
+	if len(results) == 0 && returned == nil {
 		return nil
 	}
-	return r.buildResult(results, console)
+	return r.buildResult(results, returned, console)
 }
 
-// buildResult marshals collected tool call results into the standard JSON format.
-func (r *CodeRunner) buildResult(results []any, console int) *backend.ToolResult {
-	if len(results) == 0 {
+// maxRunResultBytes bounds what one execute_code run answers: the return
+// value of the script and the calls it lists.
+const maxRunResultBytes = 10 << 20
+
+// buildResult marshals collected tool call results into the standard JSON
+// format, followed by the return value unless it is nil. What does not fit
+// in maxRunResultBytes is listed by its size.
+func (r *CodeRunner) buildResult(results []any, returned any, console int) *backend.ToolResult {
+	failed := func(text string) *backend.ToolResult {
 		return &backend.ToolResult{
 			IsError: true,
-			Content: []any{map[string]any{
-				contentKeyType: contentKeyText,
-				contentKeyText: "no tool calls found in code",
-			}},
+			Content: []any{map[string]any{contentKeyType: contentKeyText, contentKeyText: text}},
 		}
 	}
+	var last json.RawMessage
+	if returned != nil {
+		var err error
+		if last, err = json.Marshal(map[string]any{resultKeyReturn: returned}); err != nil {
+			return failed(fmt.Sprintf("marshal results: %s", err))
+		}
+	} else if len(results) == 0 {
+		return failed("no tool calls found in code")
+	}
 
-	resultJSON, err := json.Marshal(results)
+	entries, room := make([]json.RawMessage, 0, len(results)+1), maxRunResultBytes-len(last)
+	for _, entry := range results {
+		raw, err := entryWithin(entry, room)
+		if err != nil {
+			return failed(fmt.Sprintf("marshal results: %s", err))
+		}
+		room -= len(raw)
+		entries = append(entries, raw)
+	}
+	if last != nil {
+		entries = append(entries, last)
+	}
+	resultJSON, err := json.Marshal(entries)
 	if err != nil {
-		return &backend.ToolResult{
-			IsError: true,
-			Content: []any{map[string]any{
-				contentKeyType: contentKeyText,
-				contentKeyText: fmt.Sprintf("marshal results: %s", err),
-			}},
-		}
+		return failed(fmt.Sprintf("marshal results: %s", err))
 	}
 
-	r.logger.Debug("execute_code complete",
-		"resultJSON", redactUploadURLs(string(resultJSON)),
-		"consoleLines", console,
-	)
+	if r.logger.Enabled(context.Background(), slog.LevelDebug) {
+		r.logger.Debug("execute_code complete",
+			"resultJSON", redactUploadURLs(string(resultJSON)),
+			"consoleLines", console,
+		)
+	}
 
 	return &backend.ToolResult{
 		Content: []any{map[string]any{
@@ -1047,6 +1060,26 @@ func (r *CodeRunner) buildResult(results []any, console int) *backend.ToolResult
 			contentKeyText: string(resultJSON),
 		}},
 	}
+}
+
+// entryWithin is the JSON of the entry of a call, with the size of the
+// result in its place when it takes more than room.
+func entryWithin(entry any, room int) (json.RawMessage, error) {
+	m, _ := entry.(map[string]any)
+	tr, _ := m[resultKeyResult].(*backend.ToolResult)
+	if tr == nil || contentBytes(tr) <= room {
+		if raw, err := json.Marshal(entry); err != nil || tr == nil || len(raw) <= room {
+			return raw, err
+		}
+	}
+	short := maps.Clone(m)
+	delete(short, resultKeyResult)
+	short[resultKeyBytes] = contentBytes(tr)
+	if !tr.IsError {
+		short[resultKeyStatus] = resultStatusOK
+	}
+	addNotice(short, fmt.Sprintf("The result is left out: this run answers more than %d MB. Return only what you need of it.", maxRunResultBytes>>20))
+	return json.Marshal(short)
 }
 
 // compactCallResults replaces each successful full-result entry with a

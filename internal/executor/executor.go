@@ -546,12 +546,12 @@ func (e *Executor) execute(ctx context.Context, req ExecuteToolRequest, builtin 
 		// The answer of a built-in tool may hold a credential of the
 		// caller, such as an upload URL.
 		e.logger.DebugContext(ctx, "built-in tool complete", "tool", req.ToolName, "isError", result.IsError)
-	} else if contentJSON, err := json.Marshal(result.Content); err == nil {
+	} else {
 		e.logger.DebugContext(ctx, "backend execution complete",
 			"tool", req.ToolName,
 			"isError", result.IsError,
 			"contentItems", len(result.Content),
-			"content", string(contentJSON),
+			"content", jsonForLog{result.Content},
 		)
 	}
 
@@ -753,6 +753,19 @@ func (e *Executor) recordCall(ctx context.Context, entry audit.AuditEntry, class
 			time.Duration(entry.DurationMs)*time.Millisecond,
 		)
 	}
+}
+
+// jsonForLog is a value a log line shows as JSON, encoded only when the line
+// is written.
+type jsonForLog struct{ v any }
+
+// LogValue implements slog.LogValuer.
+func (j jsonForLog) LogValue() slog.Value {
+	raw, err := json.Marshal(j.v)
+	if err != nil {
+		return slog.StringValue(err.Error())
+	}
+	return slog.StringValue(string(raw))
 }
 
 // redactErrorResult removes userinfo, query and fragment from every URL in

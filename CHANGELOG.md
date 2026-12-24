@@ -13,6 +13,10 @@ for the full narrative and details.
 
 ### Security
 
+- An `execute_code` run answers at most 10 MB: a larger return value fails
+  the run, and of the calls it lists, those that no longer fit appear with
+  the size of their result. A client that does not read the answer of a tool
+  call is disconnected after a minute, and a second more for each 64 KiB.
 - The approval page (`/approve/<id>`) answers for an id without a pending
   request with `404` and nothing else: no audit entry, and no hint whether
   an approver exists.

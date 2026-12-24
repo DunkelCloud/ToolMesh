@@ -357,13 +357,11 @@ func (c *codeRun) backendTool(sn, cn string, toolParams map[string]any) codeRepl
 		return c.stop(&hintStop{text: hintStopText(result, ran, cut)})
 	}
 
-	if contentJSON, merr := json.Marshal(result.Content); merr == nil {
-		r.logger.DebugContext(ctx, "execute_code tool result",
-			logKeyTool, cn,
-			"isError", result.IsError,
-			"content", redactUploadURLs(string(contentJSON)),
-		)
-	}
+	r.logger.DebugContext(ctx, "execute_code tool result",
+		logKeyTool, cn,
+		"isError", result.IsError,
+		"content", redactedForLog{result.Content},
+	)
 
 	// Collect result for the wire-format output. A first-use backend hint
 	// travels as a sibling key: the script reads the result itself, so the

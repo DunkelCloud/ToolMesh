@@ -24,6 +24,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -125,7 +126,7 @@ func TestBlobParams_DescribedContentIsChecked(t *testing.T) {
 		t.Fatal(err)
 	}
 	right := blob.HandleRef{ID: id, Fragment: blob.FragmentBase64, Size: int64(len(jpegContent)), SHA256: digest}
-	if out, err := a.substituteBlobHandles(t.Context(), &tool, map[string]any{testParamModel: right.String()}); err != nil || out[testParamModel] != base64.StdEncoding.EncodeToString([]byte(jpegContent)) {
+	if out, err := sendBlobs(t.Context(), a, &tool, map[string]any{testParamModel: right.String()}); err != nil || out[testParamModel] != base64.StdEncoding.EncodeToString([]byte(jpegContent)) {
 		t.Fatalf("the content the handle describes: %v, %v", out, err)
 	}
 	otherDigest, otherSize := right, right
@@ -133,7 +134,7 @@ func TestBlobParams_DescribedContentIsChecked(t *testing.T) {
 	otherSize.Size++
 	for _, ref := range []blob.HandleRef{otherDigest, otherSize} {
 		args := map[string]any{testParamModel: ref.String()}
-		if _, err := a.substituteBlobHandles(t.Context(), &tool, args); err == nil || !strings.Contains(err.Error(), "not the one the handle describes") {
+		if _, err := sendBlobs(t.Context(), a, &tool, args); err == nil || !strings.Contains(err.Error(), "not the one the handle describes") {
 			t.Errorf("request for %s: err = %v, want the refusal", ref, err)
 		}
 		if _, err := a.ValidateToolParams(t.Context(), "describe_image", args); err == nil || !strings.Contains(err.Error(), "not the one the handle describes") {
@@ -171,7 +172,7 @@ func TestBlobParams_ContentOnlyInBody(t *testing.T) {
 		if _, err := a.ValidateToolParams(t.Context(), "merge", args); err == nil || !strings.Contains(err.Error(), "only for parameters in the request body") {
 			t.Errorf("%s before the gate: err = %v, want the refusal", name, err)
 		}
-		if _, err := a.substituteBlobHandles(t.Context(), &tool, args); err == nil || !strings.Contains(err.Error(), "only for parameters in the request body") {
+		if _, err := sendBlobs(t.Context(), a, &tool, args); err == nil || !strings.Contains(err.Error(), "only for parameters in the request body") {
 			t.Errorf("%s in the request: err = %v, want the refusal", name, err)
 		}
 	}
@@ -194,7 +195,7 @@ func TestBlobParams_TotalIsBounded(t *testing.T) {
 		return map[string]any{testParamInput: map[string]any{"images": list}}
 	}
 	fits := maxInlineTotalBytes / base64.StdEncoding.EncodedLen(maxInlineBlobBytes)
-	out, err := a.substituteBlobHandles(t.Context(), &tool, args(fits))
+	out, err := sendBlobs(t.Context(), a, &tool, args(fits))
 	if err != nil {
 		t.Fatalf("%d handles within the limit: %v", fits, err)
 	}
@@ -202,7 +203,7 @@ func TestBlobParams_TotalIsBounded(t *testing.T) {
 		t.Errorf("the last handle became %d bytes", n)
 	}
 	const refusal = "expand to more than the call may send inline"
-	if _, err := a.substituteBlobHandles(t.Context(), &tool, args(fits+1)); err == nil || !strings.Contains(err.Error(), refusal) {
+	if _, err := sendBlobs(t.Context(), a, &tool, args(fits+1)); err == nil || !strings.Contains(err.Error(), refusal) {
 		t.Errorf("%d handles: err = %v, want the refusal", fits+1, err)
 	}
 	if _, err := a.ValidateToolParams(t.Context(), "describe_image", args(fits+1)); err == nil || !strings.Contains(err.Error(), refusal) {
@@ -212,7 +213,7 @@ func TestBlobParams_TotalIsBounded(t *testing.T) {
 	// A tool that caps its body lower has that as its limit.
 	tool.MaxBodySize = "1MB"
 	a.maxBodySizes = map[string]int64{"1MB": 1 << 20}
-	if _, err := a.substituteBlobHandles(t.Context(), &tool, args(1)); err == nil || !strings.Contains(err.Error(), refusal) {
+	if _, err := sendBlobs(t.Context(), a, &tool, args(1)); err == nil || !strings.Contains(err.Error(), refusal) {
 		t.Errorf("one handle over max_body_size: err = %v, want the refusal", err)
 	}
 }
@@ -242,7 +243,7 @@ func TestBlobParams_RefusedBeforeReading(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, resolve := range []func(context.Context, *blob.Store, map[string]any) (map[string]any, error){ResolveBlobParams, SendBlobParams} {
+	for _, resolve := range []func(context.Context, *blob.Store, map[string]any) (map[string]any, error){ResolveBlobParams, sendScriptBlobs} {
 		if _, err := resolve(t.Context(), store, map[string]any{testParamInput: list}); err == nil || !strings.Contains(err.Error(), "expand to more than") {
 			t.Errorf("err = %v, want the refusal by size", err)
 		}
@@ -317,11 +318,26 @@ func TestBlobParams_DataURLType(t *testing.T) {
 				t.Errorf("%q, %d bytes: the gate sees %.200s", contentType, size, got)
 			}
 			tool := a.spec.Backend.Tools["describe_image"]
-			if sent, err := a.substituteBlobHandles(t.Context(), &tool, seen); err != nil || !strings.HasPrefix(sent[testParamModel].(string), "data:"+want+";base64,QUFB") {
+			if sent, err := sendBlobs(t.Context(), a, &tool, seen); err != nil || !strings.HasPrefix(sent[testParamModel].(string), "data:"+want+";base64,QUFB") {
 				t.Errorf("%q, %d bytes: sent %.80v, %v", contentType, size, sent, err)
 			}
 		}
 	}
+}
+
+// sendBlobs puts the content of handles into the arguments of a tool, for a
+// call that has ended when it returns.
+func sendBlobs(ctx context.Context, a *RESTAdapter, tool *dadl.ToolDef, params map[string]any) (map[string]any, error) {
+	sent, done, err := a.substituteBlobHandles(ctx, tool, params)
+	done()
+	return sent, err
+}
+
+// sendScriptBlobs is sendBlobs for a tool that knows no handles.
+func sendScriptBlobs(ctx context.Context, store *blob.Store, params map[string]any) (map[string]any, error) {
+	sent, done, err := SendBlobParams(ctx, store, params)
+	done()
+	return sent, err
 }
 
 // TestWithScriptBlobs pins which files the script of a composite or unit
@@ -337,7 +353,7 @@ func TestWithScriptBlobs(t *testing.T) {
 	tool := a.spec.Backend.Tools["describe_image"]
 	for handle, ok := range map[string]bool{hidden: false, blob.Handle(hiddenID) + "#url": false, made: true, blob.Handle(named) + "#base64": true} {
 		args := map[string]any{testParamModel: handle}
-		_, sendErr := a.substituteBlobHandles(ctx, &tool, args)
+		_, sendErr := sendBlobs(ctx, a, &tool, args)
 		_, checkErr := a.ValidateToolParams(ctx, "describe_image", args)
 		if (sendErr == nil) != ok || (checkErr == nil) != ok {
 			t.Errorf("%s: %v, %v, want allowed = %v", handle, sendErr, checkErr, ok)
@@ -362,11 +378,130 @@ func TestWithScriptBlobs(t *testing.T) {
 	if err != nil || !res.IsError || !strings.Contains(fmt.Sprint(res.Content), "not among the arguments") {
 		t.Errorf("a composite that trims a text to a handle: %+v, %v, want a refusal", res, err)
 	}
-	// A tool of a tool: what the outer one named stays allowed.
-	inner := WithScriptBlobs(ctx, map[string]any{})
-	if _, err := a.substituteBlobHandles(inner, &tool, map[string]any{testParamModel: blob.Handle(named) + "#base64"}); err != nil {
+	// A tool of a tool: what the outer one named stays allowed, and what its
+	// script names for the inner one does not become allowed by that.
+	inner := WithScriptBlobs(ctx, map[string]any{testParamModel: hidden})
+	if _, err := sendBlobs(inner, a, &tool, map[string]any{testParamModel: blob.Handle(named) + "#base64"}); err != nil {
 		t.Errorf("a file the outer tool was given: %v", err)
 	}
+	if _, err := sendBlobs(inner, a, &tool, map[string]any{testParamModel: hidden}); err == nil {
+		t.Error("a file only the outer script named was sent")
+	}
+	// An argument names the file in one form, not in every one.
+	formed := WithScriptBlobs(t.Context(), map[string]any{"a": blob.Handle(named) + "#url"})
+	for form, ok := range map[string]bool{"#url": true, "#base64": false} {
+		if _, err := sendBlobs(formed, a, &tool, map[string]any{testParamModel: blob.Handle(named) + form}); (err == nil) != ok {
+			t.Errorf("named as #url, sent as %s: %v", form, err)
+		}
+	}
+}
+
+// TestWithScriptBlobs_UploadTool pins the same for a tool that sends a file
+// in chunks.
+func TestWithScriptBlobs_UploadTool(t *testing.T) {
+	fx := newUploadFixture(t)
+	handle, data := fx.file(t, 300)
+	time.Sleep(20 * time.Millisecond) // the clock of Windows is coarse
+	args := map[string]any{upParamTitle: upTitle, upParamFile: handle}
+	for text, ok := range map[string]bool{" " + handle: false, handle: true} {
+		ctx, cancel := context.WithTimeout(WithScriptBlobs(t.Context(), map[string]any{"note": text}), 10*time.Second)
+		res, err := fx.a.Execute(ctx, upTool, args)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sent := len(fx.srv.received()) == len(data); sent != ok || res.IsError == ok {
+			t.Errorf("argument %q: file sent = %v, result %+v", text, sent, res.Content)
+		}
+	}
+}
+
+// TestWithScriptBlobs_UploadURL pins that a file which arrives over an upload
+// URL while the script runs does not count as stored by the script: whoever
+// made the URL knew the handle before.
+func TestWithScriptBlobs_UploadURL(t *testing.T) {
+	a, store, _ := newBlobTestAdapter(t, testBaseURLExample)
+	limits := blob.UploadLimits{MaxBytes: 1 << 10, DefaultTTL: time.Hour, MaxTTL: time.Hour}
+	up, err := store.NewUploadURL(blob.UploadURLRequest{Owner: "u"}, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle := blob.Handle(up.BlobID) + "#base64"
+	hidden := WithScriptBlobs(t.Context(), map[string]any{"a": " " + handle})
+	named := WithScriptBlobs(t.Context(), map[string]any{"a": handle})
+	u, err := url.Parse(up.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	store.HandleUploadURL(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPut, u.Path, strings.NewReader("content")), limits)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("PUT: %d %s", rec.Code, rec.Body)
+	}
+	tool := a.spec.Backend.Tools["describe_image"]
+	if _, err := sendBlobs(hidden, a, &tool, map[string]any{testParamModel: handle}); err == nil {
+		t.Error("a file whose handle was hidden in a text was sent")
+	}
+	if _, err := sendBlobs(named, a, &tool, map[string]any{testParamModel: handle}); err != nil {
+		t.Errorf("a file that an argument names: %v", err)
+	}
+}
+
+// TestInlineInFlight pins that the calls which send large files as text wait
+// for each other, so that they do not take any amount of memory together.
+func TestInlineInFlight(t *testing.T) {
+	arrived, release := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		arrived <- struct{}{}
+		<-release
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer srv.Close()
+	a, store, small := newBlobTestAdapter(t, srv.URL)
+	id, _, err := store.Put(io.LimitReader(zeros{}, freeInlineBytes), contentTypeOctetStream, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	large := map[string]any{testParamModel: blob.Handle(id) + "#base64"}
+	// Other calls hold all the room.
+	if err := inlineInFlight.Acquire(t.Context(), maxInlineInFlight); err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	res, err := a.Execute(short, "describe_image", large)
+	if err != nil || !res.IsError || !strings.Contains(fmt.Sprint(res.Content), "left no room") {
+		t.Fatalf("without room: %+v, %v", res, err)
+	}
+	call := func(args map[string]any) chan bool {
+		done := make(chan bool, 1)
+		go func() {
+			res, err := a.Execute(t.Context(), "describe_image", args)
+			done <- err == nil && !res.IsError
+		}()
+		return done
+	}
+	done := call(map[string]any{testParamModel: blob.Handle(small) + "#base64"})
+	<-arrived // a small file needs no room
+	release <- struct{}{}
+	if !<-done {
+		t.Error("the call with a small file failed")
+	}
+	inlineInFlight.Release(maxInlineInFlight)
+	done = call(large)
+	<-arrived
+	if inlineInFlight.TryAcquire(maxInlineInFlight) {
+		t.Fatal("a call that waits for its API takes no room")
+	}
+	release <- struct{}{}
+	if !<-done {
+		t.Error("the call with a large file failed")
+	}
+	if !inlineInFlight.TryAcquire(maxInlineInFlight) {
+		t.Fatal("a call that ended still takes room")
+	}
+	inlineInFlight.Release(maxInlineInFlight)
 }
 
 // zeros is an endless stream of zero bytes.

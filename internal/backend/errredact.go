@@ -66,6 +66,12 @@ func loggableError(err error) string {
 	return text
 }
 
+// loggable is loggableError for what an MCP backend answered, which may quote
+// the key ToolMesh sent it.
+func (a *MCPAdapter) loggable(err error) string {
+	return loggableError(redactSentError(err, &a.sent))
+}
+
 // RedactURLErrors returns an error equivalent to err whose message shows the
 // URL of every *url.Error in its chain reduced to scheme://host (see
 // urlredact.URLErrors).

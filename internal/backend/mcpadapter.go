@@ -482,7 +482,7 @@ func (a *MCPAdapter) Connect(ctx context.Context) error {
 			continue
 		}
 		if err := a.connectBackend(ctx, name, conn); err != nil {
-			a.logger.Error("failed to connect backend", "name", name, "error", loggableError(err))
+			a.logger.Error("failed to connect backend", "name", name, "error", a.loggable(err))
 			continue
 		}
 	}
@@ -576,7 +576,7 @@ func (a *MCPAdapter) connectLocked(ctx context.Context, name string, conn *backe
 
 	// Discover tools
 	if err := a.listLocked(ctx, name, conn, session); err != nil {
-		a.logger.Warn("failed to discover tools", "name", name, "error", loggableError(err))
+		a.logger.Warn("failed to discover tools", "name", name, "error", a.loggable(err))
 	}
 
 	return nil
@@ -876,7 +876,7 @@ func (a *MCPAdapter) admitTools(name string, conn *backendConn, listed []*mcp.To
 		schema := make(map[string]any)
 		if t.InputSchema != nil {
 			schemaBytes, _ := json.Marshal(t.InputSchema)
-			_ = json.Unmarshal(schemaBytes, &schema)
+			_ = json.Unmarshal(a.sent.Redact(schemaBytes), &schema)
 		}
 		stripHeaderAnnotations(schema)
 
@@ -890,7 +890,7 @@ func (a *MCPAdapter) admitTools(name string, conn *backendConn, listed []*mcp.To
 
 		out.tools = append(out.tools, ToolDescriptor{
 			Name:        t.Name,
-			Description: t.Description,
+			Description: a.sent.RedactString(t.Description),
 			InputSchema: schema,
 			Backend:     "mcp:" + name,
 			Annotations: hints,
@@ -1143,7 +1143,7 @@ func (a *MCPAdapter) call(ctx context.Context, toolName string, params map[strin
 		a.logger.DebugContext(ctx, "MCP CallTool error",
 			"backend", backendName,
 			"tool", realTool,
-			"error", loggableError(err),
+			"error", a.loggable(err),
 		)
 
 		// Auto-reconnect: if the connection died, try once to re-establish it.
@@ -1156,7 +1156,7 @@ func (a *MCPAdapter) call(ctx context.Context, toolName string, params map[strin
 			if reconnErr != nil {
 				a.logger.ErrorContext(ctx, "reconnect failed",
 					"backend", backendName,
-					"error", loggableError(reconnErr),
+					"error", a.loggable(reconnErr),
 				)
 				return nil, fmt.Errorf("call tool %s on backend %s (reconnect also failed): %w", realTool, backendName, withClass(reconnErr, toolerr.ClassConnection))
 			}

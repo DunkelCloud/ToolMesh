@@ -22,12 +22,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -879,15 +881,20 @@ func redactSentCredentials(result *ToolResult, sent *dadl.SentCredentials) {
 	}
 }
 
-// redactSentIn replaces credentials in the strings of a JSON-like value, in
-// place where v is a map or a slice.
+// redactSentIn replaces credentials in the strings of a JSON-like value, the
+// names of its members included, in place where v is a map or a slice.
 func redactSentIn(v any, sent *dadl.SentCredentials) any {
 	switch val := v.(type) {
 	case string:
 		return sent.RedactString(val)
 	case map[string]any:
-		for key, child := range val {
-			val[key] = redactSentIn(child, sent)
+		for _, key := range slices.Collect(maps.Keys(val)) {
+			child := redactSentIn(val[key], sent)
+			if shown := sent.RedactString(key); shown != key {
+				delete(val, key)
+				key = shown
+			}
+			val[key] = child
 		}
 	case []any:
 		for i, child := range val {
@@ -992,7 +999,8 @@ func (a *RESTAdapter) execute(ctx context.Context, toolName string, params map[s
 	// pre-execution gate (ValidateToolParams). file_url parameters keep
 	// their bare handles: the file_url pipeline streams those directly from
 	// the store.
-	params, err := a.substituteBlobHandles(ctx, &tool, params)
+	params, done, err := a.substituteBlobHandles(ctx, &tool, params)
+	defer done()
 	if err != nil {
 		return &ToolResult{
 			Content:      []any{textContent(fmt.Sprintf("Error: %s", err))},

@@ -36,7 +36,8 @@ type mcpSubBackend struct {
 // name (e.g. "flip"); the MCPAdapter is reached as "randombit_flip". An MCP
 // server knows no tm-blob:// handles, so their content is put in here.
 func (s *mcpSubBackend) Execute(ctx context.Context, toolName string, params map[string]any) (*backend.ToolResult, error) {
-	params, err := backend.SendBlobParams(ctx, s.blobs, params)
+	params, done, err := backend.SendBlobParams(ctx, s.blobs, params)
+	defer done()
 	if err != nil {
 		return backend.ParamErrorResult(err), nil
 	}

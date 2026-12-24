@@ -149,7 +149,7 @@ func (a *MCPAdapter) openSession(ctx context.Context, name string, conn *backend
 		}
 		probeErr = err
 		a.logger.Debug("backend did not answer without the initialize handshake, trying the handshake on a new connection",
-			"name", name, "error", loggableError(err))
+			"name", name, "error", a.loggable(err))
 	}
 
 	session, release, err := a.connectOnce(ctx, client, conn.entry, a.currentPace().handshake, &mcp.ClientSessionOptions{ProtocolVersion: mcpRevisionHandshake})

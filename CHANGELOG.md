@@ -72,7 +72,8 @@ for the full narrative and details.
   path, query and header parameters `#base64` and `#dataurl` are refused
   now, a data URL carries the media type of the file without parameters, and
   the handles of one call together may expand to 50 MB or the tool's
-  `max_body_size`. The script of a composite or unit tool may send the files
+  `max_body_size`, those of all calls at a time to 100 MB: a further call
+  waits. The script of a composite or unit tool may send the files
   its arguments name with a handle of their own, not those whose handle it
   takes out of a longer text. See
   [File handles in tool arguments](docs/configuration.md#file-handles-in-tool-arguments).

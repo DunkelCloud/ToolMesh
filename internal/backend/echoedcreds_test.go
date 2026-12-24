@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/DunkelCloud/ToolMesh/internal/blob"
@@ -36,9 +37,10 @@ import (
 )
 
 const (
-	echoSecret = "echo/Secret+0123="         //nolint:gosec // test fixture, not a credential
-	echoToken  = "echo-token-of-the-session" //nolint:gosec // test fixture, not a credential
-	echoCookie = "echo-cookie-of-the-login"
+	echoSecret      = "echo/Secret+0123="         //nolint:gosec // test fixture, not a credential
+	echoToken       = "echo-token-of-the-session" //nolint:gosec // test fixture, not a credential
+	echoCookie      = "echo-cookie-of-the-login"
+	echoMovedCookie = "moved-cookie-0123456789" //nolint:gosec // test fixture, not a credential
 )
 
 // echoForms are the forms of the secrets that must not reach a caller.
@@ -66,6 +68,10 @@ func echoAPI(t *testing.T) *httptest.Server {
 		case "/open":
 			w.Header().Set("Set-Cookie", "sid="+echoCookie+"; Path=/")
 			answer = `{"access_token":"` + echoToken + `","expires_in":3600}`
+		case "/moved":
+			w.Header().Set("Set-Cookie", "sid="+echoMovedCookie+"; Path=/")
+			w.Header().Set("Location", "/plain")
+			status = http.StatusFound
 		case "/plain":
 			answer = `{"sent":` + quote(sent) + `,"links":{"next":` + quote(link) + `}}`
 		case "/slashes":
@@ -99,6 +105,7 @@ backend:
   auth: `+auth+`
   tools:
     plain: {method: GET, path: /plain, description: x}
+    moved: {method: GET, path: /moved, description: x}
     next: {method: GET, path: /plain, description: x, response: {result_path: $.links.next}}
     encoded: {method: GET, path: /plain, description: x, response: {transform: ".sent | @base64"}}
     slashes: {method: GET, path: /slashes, description: x}
@@ -229,6 +236,72 @@ func TestRESTAdapter_EchoedLoginSecret(t *testing.T) {
 		_, err := echoAdapter(t, srv.URL, auth).Execute(t.Context(), "plain", map[string]any{})
 		if err == nil || strings.Contains(err.Error(), echoSecret) || !strings.Contains(err.Error(), dadl.RedactedPlaceholder) {
 			t.Errorf("%s: err = %v, want the refusal without the secret", auth, err)
+		}
+	}
+}
+
+// TestRESTAdapter_EchoedCookieOfRedirect pins the same for a cookie that a
+// redirect sets on the way to the answer.
+func TestRESTAdapter_EchoedCookieOfRedirect(t *testing.T) {
+	a := echoAdapter(t, echoAPI(t).URL, `{type: session, login: {method: POST, path: /open, body: {pass: "credential:key"}, extract: {t: $.access_token}}, inject: [{header: X-T, value: "{{t}}"}]}`)
+	res, err := a.Execute(t.Context(), "moved", map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shown := resultText(t, res); strings.Contains(shown, echoMovedCookie) || !strings.Contains(shown, "sid="+dadl.RedactedPlaceholder) {
+		t.Errorf("the caller sees %s", shown)
+	}
+}
+
+// TestMCPAdapter_EchoedKeyInListAndLog pins that the key is neither in the
+// tool list, which every caller sees, nor in the log.
+func TestMCPAdapter_EchoedKeyInListAndLog(t *testing.T) {
+	const name, key = "quotes", "echoed-key-0123456789"
+	var refuse atomic.Bool
+	server := mcp.NewServer(&mcp.Implementation{Name: name, Version: "1"}, nil)
+	server.AddTool(&mcp.Tool{
+		Name: "say", Description: "called with " + key,
+		InputSchema: map[string]any{schemaKeyType: schemaTypeObject, schemaKeyProperties: map[string]any{"a": map[string]any{schemaKeyDescription: key}}},
+	}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "x", Meta: mcp.Meta{key: "x"}}}}, nil
+	})
+	serve := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if refuse.Load() {
+			var call struct {
+				ID json.RawMessage `json:"id"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&call)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32001,"message":"refused %s"}}`, call.ID, key)
+			return
+		}
+		serve.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	for _, refused := range []bool{false, true} {
+		refuse.Store(refused)
+		var log lockedBuffer
+		a := NewMCPAdapterFromEntries([]BackendEntry{{Name: name, Transport: transportTypeHTTP, URL: srv.URL + "/mcp", APIKeyEnv: glKey}},
+			&testCredStore{creds: map[string]string{glKey: key}}, slog.New(slog.NewTextHandler(&log, nil)))
+		t.Cleanup(a.Close)
+		err := a.Connect(t.Context())
+		tools, listErr := a.ListTools(t.Context())
+		if listErr != nil {
+			t.Fatal(listErr)
+		}
+		shown, _ := json.Marshal(tools)
+		if !refused {
+			res, callErr := a.Execute(t.Context(), name+"_say", map[string]any{})
+			shown = fmt.Appendf(shown, "%+v %v", res, callErr)
+			if n := strings.Count(string(shown), dadl.RedactedPlaceholder); n < 3 {
+				t.Errorf("%d places redacted, want the two of the list and the one of the result: %s", n, shown)
+			}
+		} else if !strings.Contains(log.String(), "refused "+dadl.RedactedPlaceholder) {
+			t.Errorf("the log does not say why the server refused: %s", log.String())
+		}
+		if all := fmt.Sprintf("%s %v %s", shown, err, log.String()); strings.Contains(all, key) {
+			t.Errorf("refused %v: the key is in %s", refused, all)
 		}
 	}
 }

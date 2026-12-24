@@ -351,7 +351,7 @@ func (a *MCPAdapter) renewSession(ctx context.Context, name string, conn *backen
 		"name", name, "pages", conn.cursorPages)
 	if err := a.connectLocked(ctx, name, conn); err != nil && ctx.Err() == nil {
 		a.logger.Warn("replacing the session of backend failed, keeping the one it has",
-			"name", name, "error", loggableError(err))
+			"name", name, "error", a.loggable(err))
 	}
 }
 
@@ -442,7 +442,7 @@ func (a *MCPAdapter) watchBackend(ctx context.Context, name string, conn *backen
 					return
 				}
 				a.logger.Warn("backend is not connected, trying again later",
-					"name", name, "error", loggableError(err), "retry_in", retry.String())
+					"name", name, "error", a.loggable(err), "retry_in", retry.String())
 			}
 			continue
 		}
@@ -538,7 +538,7 @@ func (a *MCPAdapter) watchBackend(ctx context.Context, name string, conn *backen
 			// it ends, and the next round finds it so.
 			if !failing {
 				a.logger.Warn("reading the tool list of backend failed, keeping the list it had",
-					"name", name, "error", loggableError(err))
+					"name", name, "error", a.loggable(err))
 			}
 			failing = true
 		}

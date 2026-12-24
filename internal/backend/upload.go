@@ -196,7 +196,7 @@ func checkUploadSource(paramName, raw string) error {
 var errUploadFileGone = errors.New("the file is not stored (expired or deleted)")
 
 // openUploadSource opens the blob an upload tool sends.
-func (a *RESTAdapter) openUploadSource(paramName, raw string, limit int64) (*uploadSource, error) {
+func (a *RESTAdapter) openUploadSource(ctx context.Context, paramName, raw string, limit int64) (*uploadSource, error) {
 	if a.blobStore == nil {
 		return nil, fmt.Errorf("file parameter %q: %s requires the built-in file broker, which is not configured on this server", paramName, raw)
 	}
@@ -210,6 +210,10 @@ func (a *RESTAdapter) openUploadSource(paramName, raw string, limit int64) (*upl
 	rc, info, err := a.blobStore.Open(id)
 	if err != nil {
 		return nil, fmt.Errorf("file parameter %q: %w: %w", paramName, errUploadFileGone, err)
+	}
+	if err := checkScriptBlob(ctx, info, fragment); err != nil {
+		_ = rc.Close()
+		return nil, fmt.Errorf("file parameter %q: %w", paramName, err)
 	}
 	file, ok := rc.(uploadFile)
 	if !ok {
@@ -453,7 +457,7 @@ func (u *uploadRun) run(raw string) *ToolResult {
 		}
 	}
 
-	src, err := a.openUploadSource(u.fileParam, raw, a.uploadFileLimit(u.tool))
+	src, err := a.openUploadSource(u.ctx, u.fileParam, raw, a.uploadFileLimit(u.tool))
 	if err != nil {
 		switch {
 		case sess.uri == nil || !sess.sentLast:

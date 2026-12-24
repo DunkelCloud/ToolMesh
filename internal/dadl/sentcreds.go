@@ -35,6 +35,9 @@ const (
 	// minSentCookie is the same for a cookie. Not every cookie of a login
 	// is a credential, and a short value may be a setting, such as a theme.
 	minSentCookie = 16
+	// maxSentCookies is how many cookies are searched for, the last ones
+	// sent. The API chooses how many it sets, and each costs a search.
+	maxSentCookies = 16
 )
 
 // SentCredentials collects the secret values ToolMesh puts into the
@@ -48,6 +51,14 @@ type SentCredentials struct {
 	// have holds the values collected, needles what is searched for in
 	// their place.
 	have    map[string]bool
+	needles []credNeedle
+	cookies []sentCookie
+}
+
+// sentCookie is a cookie that was sent, and what is searched for in its
+// place.
+type sentCookie struct {
+	value   string
 	needles []credNeedle
 }
 
@@ -112,8 +123,8 @@ func (s *SentCredentials) addNeedles(value string, needles func() []credNeedle) 
 // addHeader collects a credential that is sent as the value of a header,
 // after prefix. The API may take the value apart and quote only the part it
 // refuses, so the secrets in it count too: what follows the scheme in
-// "Basic <pair>", or the name in `Token token="<secret>"`. The first word is
-// the scheme or a user name.
+// "Basic <pair>", the name in `Token token="<secret>"`, or the user in
+// "ApiKey <user>:<secret>". The first word is the scheme or a user name.
 func (s *SentCredentials) addHeader(prefix, credential string) {
 	s.Add(credential)
 	words := strings.FieldsFunc(prefix+credential, func(r rune) bool { return unicode.IsSpace(r) || r == ',' })
@@ -131,23 +142,56 @@ func (s *SentCredentials) addHeader(prefix, credential string) {
 			}
 			word = value
 		}
+		if _, value, ok := strings.Cut(word, ":"); ok && !strings.HasPrefix(value, "//") {
+			s.Add(strings.Trim(value, `"'`))
+		}
 	}
 	if len(words) == 2 && strings.EqualFold(words[0], "basic") {
-		if pair, err := base64.StdEncoding.DecodeString(words[1]); err == nil {
+		if pair, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(words[1], "=")); err == nil {
 			username, password, _ := strings.Cut(string(pair), ":")
 			s.addBasic(username, password)
 		}
 	}
 }
 
-// addCookies collects the values of cookies.
+// addCookies collects the values of the cookies of a request, except those
+// whose name says that they hold a setting or who somebody is: the answers of
+// an API are full of such values. Of more than maxSentCookies, those with the
+// name of a secret come first.
 func (s *SentCredentials) addCookies(cookies []*http.Cookie) {
+	if s == nil {
+		return
+	}
+	var secrets, others []string
 	for _, c := range cookies {
-		if len(c.Value) >= minSentCookie {
-			s.Add(c.Value)
+		switch {
+		case len(c.Value) < minSentCookie:
+		case secretCookie.MatchString(c.Name):
+			secrets = append(secrets, c.Value)
+		case !namesIdentity(c.Name) && !namesSetting(c.Name):
+			others = append(others, c.Value)
 		}
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, value := range slices.Backward(limited(append(secrets, others...), maxSentCookies)) {
+		known := slices.IndexFunc(s.cookies, func(c sentCookie) bool { return c.value == value })
+		cookie := sentCookie{value: value}
+		if known >= 0 {
+			cookie = s.cookies[known]
+			s.cookies = slices.Delete(s.cookies, known, known+1)
+		} else {
+			cookie.needles = needlesFor(value)
+		}
+		s.cookies = append(s.cookies, cookie)
+	}
+	if over := len(s.cookies) - maxSentCookies; over > 0 {
+		s.cookies = slices.Delete(s.cookies, 0, over)
+	}
 }
+
+// limited returns the first n of list.
+func limited(list []string, n int) []string { return list[:min(n, len(list))] }
 
 // addUserinfo collects the user name and password of a request URL.
 func (s *SentCredentials) addUserinfo(u *url.URL) {
@@ -220,6 +264,17 @@ func (s *SentCredentials) addObject(object json.RawMessage) {
 // the credential is called.
 var secretField = regexp.MustCompile(`(?i)pass|pwd|secret|token|key|credential|(?:^|[_-])(?:pin|code|otp|auth|hash|signature)$`)
 
+// secretCookie matches the names of cookies that hold a secret.
+var secretCookie = regexp.MustCompile(`(?i)sess|sid$|jwt|csrf|xsrf|` + secretField.String()[len("(?i)"):])
+
+// settingNames are the endings of the names of cookies that hold a setting or
+// a place, not a secret.
+var settingNames = strings.Fields(`
+	timezone tz theme lang page url uri path referer referrer country currency color view version consent format`)
+
+// namesSetting reports whether name is the name of a setting.
+func namesSetting(name string) bool { return endsWithOneOf(name, settingNames) }
+
 // identityNames are the endings of the names under which a login sends or
 // returns who somebody is or where, not what proves it.
 var identityNames = strings.Fields(`
@@ -229,9 +284,13 @@ var identityNames = strings.Fields(`
 
 // namesIdentity reports whether name is the name of a user name, an ID or
 // the like.
-func namesIdentity(name string) bool {
+func namesIdentity(name string) bool { return endsWithOneOf(name, identityNames) }
+
+// endsWithOneOf reports whether name ends with one of ends, whatever its case
+// and separators.
+func endsWithOneOf(name string, ends []string) bool {
 	plain := strings.NewReplacer("_", "", "-", "", ".", "").Replace(strings.ToLower(name))
-	return slices.ContainsFunc(identityNames, func(end string) bool { return strings.HasSuffix(plain, end) })
+	return slices.ContainsFunc(ends, func(end string) bool { return strings.HasSuffix(plain, end) })
 }
 
 // Redact returns text with every collected credential replaced by
@@ -260,7 +319,14 @@ func (s *SentCredentials) searched() []credNeedle {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.needles
+	if len(s.cookies) == 0 {
+		return s.needles
+	}
+	needles := slices.Clone(s.needles)
+	for _, c := range s.cookies {
+		needles = append(needles, c.needles...)
+	}
+	return needles
 }
 
 // RedactEchoedCredentials replaces, in the body of an answer, the
@@ -275,12 +341,15 @@ func (a *RestAuth) RedactEchoedCredentials(resp *http.Response, body []byte) []b
 }
 
 // sentWith returns the credentials of the request resp answers, and of the
-// other requests of the same call.
+// other requests of the same call. The request is the last one after
+// redirects, which may have set another cookie.
 func (a *RestAuth) sentWith(resp *http.Response) *SentCredentials {
 	if a == nil || resp == nil || resp.Request == nil {
 		return nil
 	}
-	return sentCredentials(resp.Request.Context())
+	sent := sentCredentials(resp.Request.Context())
+	sent.addCookies(resp.Request.Cookies())
+	return sent
 }
 
 // RedactEchoedCredentialsXML is RedactEchoedCredentials for an error answer

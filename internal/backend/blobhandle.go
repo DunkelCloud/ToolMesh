@@ -27,6 +27,7 @@ import (
 
 	"github.com/DunkelCloud/ToolMesh/internal/blob"
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
+	"golang.org/x/sync/semaphore"
 )
 
 // maxInlineBlobBytes caps blobs materialized inline via #base64 / #dataurl.
@@ -40,6 +41,17 @@ const maxInlineBlobBytes = maxResponseBytes // 10 MB
 // together, counted per occurrence and in the form they are sent in. A tool
 // with a smaller max_body_size has that as its cap.
 const maxInlineTotalBytes = 50 * 1024 * 1024 // 50 MB
+
+// maxInlineInFlight caps what the handles of all calls that are being sent
+// may expand to together. Each such value is in memory several times over
+// until its call has ended, so a call for which there is no room waits. One
+// that expands to freeInlineBytes or less does not count.
+const (
+	maxInlineInFlight = 2 * maxInlineTotalBytes
+	freeInlineBytes   = 1024 * 1024
+)
+
+var inlineInFlight = semaphore.NewWeighted(maxInlineInFlight)
 
 // maxShownBlobTotal is how much the values put in before the gate may take
 // together; the handles after that stay described ones.
@@ -74,9 +86,13 @@ type blobParams struct {
 	store *blob.Store
 	// show is set before the gate: long values stay described handles.
 	show bool
-	// left is what the handles may still expand to together, shownLeft what
-	// of it may still be shown before the gate.
-	left, shownLeft int64
+	// left is what the handles may still expand to together, taken what they
+	// expand to so far, and shownLeft what of it may still be shown before
+	// the gate.
+	left, taken, shownLeft int64
+	// release gives back the room the values take (see maxInlineInFlight),
+	// nil when they take none.
+	release func()
 	// counting is set while the handles are only counted: a call that takes
 	// too much is refused by the sizes, before a file is read.
 	counting bool
@@ -126,13 +142,22 @@ func ResolveBlobParams(ctx context.Context, store *blob.Store, params map[string
 // SendBlobParams puts the content of the handles that ResolveBlobParams left
 // described into arguments that a script passes to a tool which knows no
 // handles, such as the tool of an MCP server in a unit. Handles without a
-// format fragment stay.
-func SendBlobParams(ctx context.Context, store *blob.Store, params map[string]any) (map[string]any, error) {
+// format fragment stay. done is to be called when the call has ended.
+func SendBlobParams(ctx context.Context, store *blob.Store, params map[string]any) (sent map[string]any, done func(), err error) {
 	if store == nil {
-		return params, nil
+		return params, func() {}, nil
 	}
 	bp := newBlobParams(store, false, maxInlineTotalBytes)
-	return bp.resolve(ctx, params, func(string) (blobUse, bool) { return blobUse{inline: true, bare: true}, true })
+	sent, err = bp.resolve(ctx, params, func(string) (blobUse, bool) { return blobUse{inline: true, bare: true}, true })
+	return sent, bp.done, err
+}
+
+// done gives back the room the values of the call took.
+func (bp *blobParams) done() {
+	if bp.release != nil {
+		bp.release()
+		bp.release = nil
+	}
 }
 
 // scriptBlobs says which files the script of a composite or unit tool may
@@ -140,9 +165,13 @@ func SendBlobParams(ctx context.Context, store *blob.Store, params map[string]an
 type scriptBlobs struct {
 	// since is when the call began.
 	since time.Time
-	// named holds the IDs of the handles among the arguments.
-	named map[string]bool
+	// named holds the handles among the arguments: file and form.
+	named map[namedBlob]bool
 }
+
+// namedBlob is a file an argument names, with the format fragment the handle
+// has.
+type namedBlob struct{ id, fragment string }
 
 type scriptBlobsKey struct{}
 
@@ -150,21 +179,24 @@ type scriptBlobsKey struct{}
 // composite or unit tool makes. The policies ran for the arguments of the
 // tool; a script that trims, splits or parses a text could turn a part of it
 // into a handle they did not see as one. The calls therefore take the files
-// that a handle among the arguments names, as a whole value, and those
-// stored since the tool was called, such as the answer of a call before.
+// that a handle among the arguments names, as a whole value and in this
+// form, and those stored since the tool was called, such as the answer of a
+// call before. A bare handle names its file in every form.
+//
+// A tool that such a script calls gets its arguments from the script, so
+// what the outermost tool may send holds for all of them.
 func WithScriptBlobs(ctx context.Context, params map[string]any) context.Context {
-	blobs := scriptBlobs{since: time.Now(), named: map[string]bool{}}
-	if outer, ok := ctx.Value(scriptBlobsKey{}).(scriptBlobs); ok {
-		blobs.since = outer.since
-		maps.Copy(blobs.named, outer.named)
+	if _, ok := ctx.Value(scriptBlobsKey{}).(scriptBlobs); ok {
+		return ctx
 	}
+	blobs := scriptBlobs{since: time.Now(), named: map[namedBlob]bool{}}
 	var name func(v any)
 	name = func(v any) {
 		switch val := v.(type) {
 		case string:
 			if blob.IsHandle(val) {
 				if ref, err := blob.ParseHandleRef(val); err == nil {
-					blobs.named[ref.ID] = true
+					blobs.named[namedBlob{ref.ID, ref.Fragment}] = true
 				}
 			}
 		case map[string]any:
@@ -181,10 +213,14 @@ func WithScriptBlobs(ctx context.Context, params map[string]any) context.Context
 	return context.WithValue(ctx, scriptBlobsKey{}, blobs)
 }
 
-// checkScriptBlob refuses a file that the script of ctx may not send.
-func checkScriptBlob(ctx context.Context, info *blob.BlobInfo) error {
+// checkScriptBlob refuses a file that the script of ctx may not send in the
+// form fragment says. A file that arrived over an upload URL has no time at
+// which it was stored: its handle was known before, so that the time says
+// nothing about it, and only an argument that names it counts.
+func checkScriptBlob(ctx context.Context, info *blob.BlobInfo, fragment string) error {
 	blobs, ok := ctx.Value(scriptBlobsKey{}).(scriptBlobs)
-	if !ok || blobs.named[info.ID] || !info.StoredAt.Before(blobs.since) {
+	if !ok || !info.StoredAt.Before(blobs.since) ||
+		blobs.named[namedBlob{info.ID, blob.FragmentNone}] || blobs.named[namedBlob{info.ID, fragment}] {
 		return nil
 	}
 	return fmt.Errorf("blob handle %q: the file was not among the arguments of the tool; pass its handle as an argument of its own, not as a part of a text", blob.Handle(info.ID))
@@ -200,12 +236,14 @@ func (a *RESTAdapter) showBlobParams(ctx context.Context, toolName string, param
 	if !ok {
 		return params, nil
 	}
-	return a.resolveToolBlobs(ctx, &tool, params, true)
+	seen, _, err := a.resolveToolBlobs(ctx, &tool, params, true)
+	return seen, err
 }
 
 // substituteBlobHandles puts the content of the handles that are left into
-// the arguments of a tool while its request is built (see blobParams).
-func (a *RESTAdapter) substituteBlobHandles(ctx context.Context, tool *dadl.ToolDef, params map[string]any) (map[string]any, error) {
+// the arguments of a tool while its request is built (see blobParams). done
+// is to be called when the call has ended.
+func (a *RESTAdapter) substituteBlobHandles(ctx context.Context, tool *dadl.ToolDef, params map[string]any) (sent map[string]any, done func(), err error) {
 	return a.resolveToolBlobs(ctx, tool, params, false)
 }
 
@@ -213,25 +251,34 @@ func (a *RESTAdapter) substituteBlobHandles(ctx context.Context, tool *dadl.Tool
 // tool. Top-level file_url parameters are skipped: the file_url pipeline
 // accepts bare handles natively and streams them (see openBlobHandle). An
 // argument the tool does not declare is left to the parameter check.
-func (a *RESTAdapter) resolveToolBlobs(ctx context.Context, tool *dadl.ToolDef, params map[string]any, show bool) (map[string]any, error) {
+func (a *RESTAdapter) resolveToolBlobs(ctx context.Context, tool *dadl.ToolDef, params map[string]any, show bool) (out map[string]any, done func(), err error) {
 	bp := newBlobParams(a.blobStore, show, a.effectiveMaxBodySize(tool))
-	return bp.resolve(ctx, params, func(name string) (blobUse, bool) {
+	out, err = bp.resolve(ctx, params, func(name string) (blobUse, bool) {
 		def, ok := tool.Params[name]
 		if !ok || def.Type == dadl.ParamTypeFileURL {
 			return blobUse{}, false
 		}
 		return blobUse{inline: def.In == paramInBody}, true
 	})
+	return out, bp.done, err
 }
 
 // resolve replaces the handles in the parameters use names, and returns
-// params itself when there are none. params is not changed.
+// params itself when there are none. params is not changed. When the values
+// are to be sent, the caller has to call done, also after an error.
 func (bp *blobParams) resolve(ctx context.Context, params map[string]any, use func(name string) (blobUse, bool)) (map[string]any, error) {
 	bp.counting = true
 	if _, err := bp.walk(ctx, params, use); err != nil {
 		return nil, err
 	}
 	bp.counting = false
+	if !bp.show && bp.taken > freeInlineBytes {
+		n := bp.taken
+		if err := inlineInFlight.Acquire(ctx, n); err != nil {
+			return nil, fmt.Errorf("the blob handles of this call expand to %s, and other calls that send large files left no room for them in time: %w", dadl.FormatByteSize(n), err)
+		}
+		bp.release = func() { inlineInFlight.Release(n) }
+	}
 	return bp.walk(ctx, params, use)
 }
 
@@ -338,7 +385,7 @@ func (bp *blobParams) handle(ctx context.Context, handle string, use blobUse) (s
 	if err != nil {
 		return "", err
 	}
-	if err := checkScriptBlob(ctx, info); err != nil {
+	if err := checkScriptBlob(ctx, info, ref.Fragment); err != nil {
 		return "", err
 	}
 	prefix := ""
@@ -411,6 +458,7 @@ func (bp *blobParams) take(n int64) error {
 		return fmt.Errorf("the blob handles of this call expand to more than the call may send inline (limit %s, or the tool's max_body_size); pass fewer or smaller blobs, or use #url", dadl.FormatByteSize(maxInlineTotalBytes))
 	}
 	bp.left -= n
+	bp.taken += n
 	return nil
 }
 
@@ -461,7 +509,7 @@ func (a *RESTAdapter) openBlobHandle(ctx context.Context, paramName, rawURL stri
 	if err != nil {
 		return nil, fmt.Errorf("file parameter %q: %w", paramName, err)
 	}
-	if err := checkScriptBlob(ctx, info); err != nil {
+	if err := checkScriptBlob(ctx, info, fragment); err != nil {
 		_ = rc.Close()
 		return nil, fmt.Errorf("file parameter %q: %w", paramName, err)
 	}

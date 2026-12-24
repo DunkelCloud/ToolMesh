@@ -73,6 +73,8 @@ const testRocketID = "rbAXPnMktTFbNpwtJ"
 const (
 	testAdmin  = "administrator"
 	testPhrase = "correct horse"
+	// testSession is the value of a session cookie.
+	testSession = "0123456789abcdef"
 )
 
 // TestSentCredentials_Values pins what is searched for: no short value, no
@@ -94,8 +96,20 @@ func TestSentCredentials_Values(t *testing.T) {
 		{"named: a session ID", func(s *SentCredentials) { s.addLogin("", "session_id", testRocketID) }, testRocketID, RedactedPlaceholder},
 		{"named: a password", func(s *SentCredentials) { s.addLogin("", "portal_password", testPhrase) }, testPhrase, RedactedPlaceholder},
 		{"cookies", func(s *SentCredentials) {
-			s.addCookies([]*http.Cookie{{Name: "theme", Value: "darkmode"}, {Name: "SESSION", Value: "0123456789abcdef"}}) //nolint:gosec // G124: only the values matter
+			s.addCookies([]*http.Cookie{{Name: "theme", Value: "darkmode"}, {Name: "SESSION", Value: testSession}}) //nolint:gosec // G124: only the values matter
 		}, "darkmode 0123456789abcdef", "darkmode [REDACTED]"},
+		{"cookies that hold a setting or a name", func(s *SentCredentials) {
+			s.addCookies([]*http.Cookie{
+				{Name: "timezone", Value: "America/New_York"},     //nolint:gosec // G124: only the values matter
+				{Name: "last_page", Value: "/dashboard/projects"}, //nolint:gosec // G124: only the values matter
+				{Name: "username", Value: "john.doe@example.com"}, //nolint:gosec // G124: only the values matter
+				{Name: "user_session", Value: testSession},        //nolint:gosec // G124: only the values matter
+			})
+		}, "America/New_York /dashboard/projects john.doe@example.com 0123456789abcdef", "America/New_York /dashboard/projects john.doe@example.com [REDACTED]"},
+		{"a name and the secret after a colon", func(s *SentCredentials) { s.addHeader("ApiKey ", "administrator:aaaa-bbbb-cccc") }, "administrator: aaaa-bbbb-cccc", testAdmin + ": " + RedactedPlaceholder},
+		{"a token name and the secret after a colon", func(s *SentCredentials) { s.addHeader("", "PBSAPIToken=root@pam!mesh:aaaa-bbbb-cccc") }, "root@pam: aaaa-bbbb-cccc", "root@pam: [REDACTED]"},
+		{"a URL in a header", func(s *SentCredentials) { s.addHeader("", "https://api.example.com/x 0a1b2c3d4e") }, "https://api.example.com/x: 0a1b2c3d4e", "https://api.example.com/x: [REDACTED]"},
+		{"a pair in Base64 without padding", func(s *SentCredentials) { s.addHeader("", "Basic YWRtaW5pc3RyYXRvcjpjb3JyZWN0IGhvcnNlcw") }, "administrator, correct horses", "administrator, [REDACTED]"},
 		{"password in the URL", func(s *SentCredentials) {
 			s.addUserinfo(&url.URL{User: url.UserPassword("somebody", testPhrase)})
 		}, testPhrase, RedactedPlaceholder},
@@ -136,6 +150,34 @@ func TestSentCredentials_Values(t *testing.T) {
 	none.Add("a credential")
 	if got := none.RedactString("a credential"); got != "a credential" {
 		t.Errorf("nil: %q", got)
+	}
+}
+
+// TestSentCredentials_ManyCookies pins that an API which sets any number of
+// cookies does not make the search as long as it likes, and that the ones
+// with the name of a secret are searched for first.
+func TestSentCredentials_ManyCookies(t *testing.T) {
+	s := &SentCredentials{}
+	value := func(i int) string { return fmt.Sprintf("value-of-cookie-%04d", i) }
+	for request := range 3 {
+		cookies := make([]*http.Cookie, 0, 1001)
+		for i := range 1000 {
+			cookies = append(cookies, &http.Cookie{Name: fmt.Sprintf("c%d", i), Value: value(request*1000 + i)}) //nolint:gosec // G124: only the values matter
+		}
+		s.addCookies(append(cookies, &http.Cookie{Name: "PHPSESSID", Value: testSession})) //nolint:gosec // G124: only the values matter
+	}
+	if n := len(s.searched()); n != maxSentCookies {
+		t.Errorf("%d texts searched for, want %d", n, maxSentCookies)
+	}
+	if got := s.RedactString(testSession + " " + value(2000) + " " + value(0)); got != "[REDACTED] [REDACTED] "+value(0) {
+		t.Errorf("got %q", got)
+	}
+	// One that is sent again stays among the last ones.
+	for i := range 2 * maxSentCookies {
+		s.addCookies([]*http.Cookie{{Name: "PHPSESSID", Value: testSession}, {Name: "n", Value: value(i)}}) //nolint:gosec // G124: only the values matter
+	}
+	if got := s.RedactString(testSession); got != RedactedPlaceholder {
+		t.Errorf("the session cookie: %q", got)
 	}
 }
 

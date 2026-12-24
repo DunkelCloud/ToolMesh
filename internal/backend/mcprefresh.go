@@ -236,7 +236,7 @@ func (a *MCPAdapter) sessionEnded(conn *backendConn, session *mcp.ClientSession)
 func (a *MCPAdapter) dropSession(conn *backendConn, session *mcp.ClientSession) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.closed || conn.session != session {
+	if a.closed || session == nil || conn.session != session {
 		return
 	}
 	conn.session, conn.ended = nil, false
@@ -687,7 +687,7 @@ const (
 // backend that sends an error under one of the codes of the SDK is taken at
 // its word, which can cost only its own session.
 func answeredByBackend(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, errAnswerTooLarge) {
 		return true
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {

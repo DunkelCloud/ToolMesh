@@ -15,9 +15,11 @@
 package backend
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"sync/atomic"
 	"time"
@@ -202,10 +204,49 @@ func (t *sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		return nil, err
 	}
 	t.note(req, resp.StatusCode)
+	if err := boundAnswer(resp); err != nil {
+		release()
+		return nil, err
+	}
 	// The request lasts until its answer has been read: reading the body is
 	// part of it, and of what the timeout bounds.
 	resp.Body = &releasingBody{ReadCloser: resp.Body, release: release}
 	return resp, nil
+}
+
+// maxMCPAnswerBytes is the size of the largest message a backend may send:
+// what the SDK takes in one event of a stream, and in one line of a stdio
+// backend.
+const maxMCPAnswerBytes = mcp.DefaultMaxEventSize
+
+// errAnswerTooLarge is the error of a request whose answer is larger.
+var errAnswerTooLarge = toolerr.WithClass(toolerr.ClassTarget, fmt.Errorf("the answer of the backend is larger than %d MB", maxMCPAnswerBytes>>20))
+
+// boundAnswer reads the body of an answer the SDK would read whole, however
+// large it is or unpacks to: a JSON document, and the body of a refusal,
+// which is cut off at the limit. A document over the limit is the error of
+// its request alone; an error while the SDK reads the body would end the
+// session, and the calls of all callers with it. A stream is left alone: the
+// SDK bounds each of its events.
+func boundAnswer(resp *http.Response) error {
+	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	ok := resp.StatusCode/100 == 2
+	if ok && mediaType != "application/json" {
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMCPAnswerBytes+1))
+	_ = resp.Body.Close()
+	if ok && err != nil {
+		return fmt.Errorf("read the answer: %w", err)
+	}
+	if len(body) > maxMCPAnswerBytes {
+		if ok {
+			return errAnswerTooLarge
+		}
+		body = body[:maxMCPAnswerBytes]
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	return nil
 }
 
 // isNotificationStream reports whether a request opens a stream a server

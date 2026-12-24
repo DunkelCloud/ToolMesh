@@ -520,9 +520,10 @@ func TestMCPAdapter_LaterReadingsRunTheStartupChecks(t *testing.T) {
 	if len(promoted) != 1 || promoted[0].Canonical != short+"_"+later {
 		t.Errorf("promoted tools = %+v", promoted)
 	}
-	if logs := tr.logs.String(); !strings.Contains(logs, "routed to another backend") {
-		t.Errorf("the shadowed tool was not reported:\n%s", logs)
-	}
+	// The reading is reported after its list is in place.
+	rfEventually(t, "the shadowed tool is reported", func() bool {
+		return strings.Contains(tr.logs.String(), "routed to another backend")
+	})
 }
 
 // While one backend takes its time to answer a listing, calls to another

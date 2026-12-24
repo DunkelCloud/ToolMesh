@@ -16,7 +16,6 @@ package backend
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -295,29 +294,6 @@ func TestMCPAdapter_HTTPTransport_MissingCredential(t *testing.T) {
 	})
 	if err == nil {
 		t.Error("expected error for missing credential")
-	}
-}
-
-func TestIsConnectionClosed(t *testing.T) {
-	tests := []struct {
-		err  string
-		want bool
-	}{
-		{"connection closed: calling \"tools/call\": client is closing", true},
-		{"client is closing: sending \"tools/call\"", true},
-		{"write: broken pipe", true},
-		{"read: connection reset by peer", true},
-		{"use of closed network connection", true},
-		{"timeout waiting for response", false},
-		{"backend returned 500", false},
-	}
-	for _, tt := range tests {
-		if got := isConnectionClosed(fmt.Errorf("%s", tt.err)); got != tt.want {
-			t.Errorf("isConnectionClosed(%q) = %v, want %v", tt.err, got, tt.want)
-		}
-	}
-	if isConnectionClosed(nil) {
-		t.Error("isConnectionClosed(nil) should be false")
 	}
 }
 

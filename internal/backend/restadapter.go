@@ -837,12 +837,19 @@ func (a *RESTAdapter) Execute(ctx context.Context, toolName string, params map[s
 	ctx, sent := dadl.WithSentCredentials(ctx)
 	result, err := a.executeForAccount(ctx, toolName, params)
 	redactSentCredentials(result, sent)
-	if err != nil {
-		if text := err.Error(); sent.RedactString(text) != text {
-			err = &redactedError{text: sent.RedactString(text), err: err}
-		}
+	return result, redactSentError(err, sent)
+}
+
+// redactSentError returns err without the credentials in its text.
+func redactSentError(err error, sent *dadl.SentCredentials) error {
+	if err == nil {
+		return nil
 	}
-	return result, err
+	text := err.Error()
+	if redacted := sent.RedactString(text); redacted != text {
+		return &redactedError{text: redacted, err: err}
+	}
+	return err
 }
 
 // redactedError is an error whose text was redacted. It still unwraps to the
@@ -885,6 +892,10 @@ func redactSentIn(v any, sent *dadl.SentCredentials) any {
 	case []any:
 		for i, child := range val {
 			val[i] = redactSentIn(child, sent)
+		}
+	case []string:
+		for i, text := range val {
+			val[i] = sent.RedactString(text)
 		}
 	}
 	return v

@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/DunkelCloud/ToolMesh/internal/credentials"
+	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"gopkg.in/yaml.v3"
@@ -234,6 +235,10 @@ type MCPAdapter struct {
 	backends map[string]*backendConn
 	creds    credentials.CredentialStore
 	logger   *slog.Logger
+
+	// sent holds the keys that go out with the requests to HTTP backends,
+	// which a server may quote in an answer.
+	sent dadl.SentCredentials
 
 	// flagged holds what has been reported about a backend already, so that
 	// a deprecated feature is logged once and not on every reconnect.
@@ -620,6 +625,7 @@ func (a *MCPAdapter) createHTTPTransport(ctx context.Context, entry BackendEntry
 		if err != nil {
 			return nil, toolerr.WithClass(toolerr.ClassAuth, fmt.Errorf("credential lookup for %s: %w", entry.APIKeyEnv, err))
 		}
+		a.sent.Add(apiKey)
 		httpClient.Transport = &bearerTransport{
 			base:   httpClient.Transport,
 			token:  apiKey,
@@ -989,6 +995,13 @@ func (a *MCPAdapter) validateSurfaceConfig(name string, conn *backendConn, upstr
 // backend names match, the longest wins (see matchBackend); a call that this
 // backend refuses fails and is never sent to another one.
 func (a *MCPAdapter) Execute(ctx context.Context, toolName string, params map[string]any) (*ToolResult, error) {
+	result, err := a.call(ctx, toolName, params)
+	redactSentCredentials(result, &a.sent)
+	return result, redactSentError(err, &a.sent)
+}
+
+// call is Execute without the search for credentials in the result.
+func (a *MCPAdapter) call(ctx context.Context, toolName string, params map[string]any) (*ToolResult, error) {
 	a.mu.RLock()
 	// Debug: log all registered backend names for matching
 	registeredNames := make([]string, 0, len(a.backends))

@@ -16,11 +16,18 @@ package dadl
 
 import (
 	"encoding/json"
+	"fmt"
 	"html"
+	"io"
+	"log/slog"
+	"math/rand/v2"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf16"
 )
 
 // TestSentCredentials_Forms pins the forms a credential is found in.
@@ -44,10 +51,12 @@ func TestSentCredentials_Forms(t *testing.T) {
 		"query, lower case":    "/x?key=" + sigV4LowerPercent(url.QueryEscape(value)),
 		"path":                 "/x/" + url.PathEscape(value) + "/y",
 		"every byte escaped":   sigV4Escape(value),
+		"HTML, a letter":       "&#97;" + html.EscapeString(value)[1:],
+		"JSON in a query":      url.QueryEscape(string(quoted)),
 		"inside a longer text": "the key " + value + " is not valid",
 	} {
 		s := &SentCredentials{}
-		s.add(value)
+		s.Add(value)
 		if got := s.RedactString(text); !strings.Contains(got, RedactedPlaceholder) || strings.Contains(got, "ab") {
 			t.Errorf("%s: %q became %q", name, text, got)
 		}
@@ -60,29 +69,60 @@ func TestSentCredentials_Forms(t *testing.T) {
 // testRocketID is an ID of the kind a login returns beside its token.
 const testRocketID = "rbAXPnMktTFbNpwtJ"
 
+// Who logs in, and with what.
+const (
+	testAdmin  = "administrator"
+	testPhrase = "correct horse"
+)
+
 // TestSentCredentials_Values pins what is searched for: no short value, no
 // name of a user, and a value that contains another one as a whole.
 func TestSentCredentials_Values(t *testing.T) {
+	const oneMember = `{"a":"[REDACTED]"}`
 	tests := []struct {
 		name       string
 		add        func(s *SentCredentials)
 		text, want string
 	}{
-		{"short value", func(s *SentCredentials) { s.add("1234567") }, "id 1234567", "id 1234567"},
-		{"8 bytes", func(s *SentCredentials) { s.add("12345678") }, "id 12345678", "id [REDACTED]"},
-		{"longest first", func(s *SentCredentials) { s.add("abcdefgh", "abcdefghijkl") }, "abcdefghijkl abcdefgh", "[REDACTED] [REDACTED]"},
-		{"basic", func(s *SentCredentials) { s.addBasic("administrator", "correct horse") }, "administrator / correct horse / Basic YWRtaW5pc3RyYXRvcjpjb3JyZWN0IGhvcnNl", "administrator / [REDACTED] / Basic [REDACTED]"},
+		{"short value", func(s *SentCredentials) { s.Add("1234567") }, "id 1234567", "id 1234567"},
+		{"8 bytes", func(s *SentCredentials) { s.Add("12345678") }, "id 12345678", "id [REDACTED]"},
+		{"longest first", func(s *SentCredentials) { s.Add("abcdefgh", "abcdefghijkl") }, "abcdefghijkl abcdefgh", "[REDACTED] [REDACTED]"},
+		{"basic", func(s *SentCredentials) { s.addBasic(testAdmin, testPhrase) }, "administrator / correct horse / Basic YWRtaW5pc3RyYXRvcjpjb3JyZWN0IGhvcnNl", "administrator / [REDACTED] / Basic [REDACTED]"},
 		{"key as the user name", func(s *SentCredentials) { s.addBasic("key-as-the-user", "") }, "key-as-the-user", RedactedPlaceholder},
-		{"named: a user name", func(s *SentCredentials) { s.addNamed("portal_username", "administrator") }, "administrator", "administrator"},
-		{"named: an ID", func(s *SentCredentials) { s.addNamed("userId", testRocketID) }, testRocketID, testRocketID},
-		{"named: a session ID", func(s *SentCredentials) { s.addNamed("session_id", testRocketID) }, testRocketID, RedactedPlaceholder},
-		{"named: a password", func(s *SentCredentials) { s.addNamed("portal_password", "correct horse") }, "correct horse", RedactedPlaceholder},
+		{"named: a user name", func(s *SentCredentials) { s.addLogin("", "portal_username", testAdmin) }, testAdmin, testAdmin},
+		{"named: an ID", func(s *SentCredentials) { s.addLogin("", "userId", testRocketID) }, testRocketID, testRocketID},
+		{"named: a session ID", func(s *SentCredentials) { s.addLogin("", "session_id", testRocketID) }, testRocketID, RedactedPlaceholder},
+		{"named: a password", func(s *SentCredentials) { s.addLogin("", "portal_password", testPhrase) }, testPhrase, RedactedPlaceholder},
 		{"cookies", func(s *SentCredentials) {
 			s.addCookies([]*http.Cookie{{Name: "theme", Value: "darkmode"}, {Name: "SESSION", Value: "0123456789abcdef"}}) //nolint:gosec // G124: only the values matter
 		}, "darkmode 0123456789abcdef", "darkmode [REDACTED]"},
 		{"password in the URL", func(s *SentCredentials) {
-			s.addUserinfo(&url.URL{User: url.UserPassword("somebody", "correct horse")})
-		}, "correct horse", RedactedPlaceholder},
+			s.addUserinfo(&url.URL{User: url.UserPassword("somebody", testPhrase)})
+		}, testPhrase, RedactedPlaceholder},
+		{"key in the URL", func(s *SentCredentials) { s.addUserinfo(&url.URL{User: url.User("key-as-the-user")}) }, "key-as-the-user", RedactedPlaceholder},
+		{"key as the user name, a word as the password", func(s *SentCredentials) { s.addBasic("key-as-the-user", "token") }, "key-as-the-user token", "[REDACTED] token"},
+		{"key as the user name, a documented password", func(s *SentCredentials) { s.addBasic("key-as-the-user", "api_token") }, "key-as-the-user api_token", "[REDACTED] api_token"},
+		{"a pair in Base64", func(s *SentCredentials) { s.addHeader("", "Basic YWRtaW5pc3RyYXRvcjpjb3JyZWN0IGhvcnNl") }, "YWRtaW5pc3RyYXRvcjpjb3JyZWN0IGhvcnNl: administrator, correct horse", "[REDACTED]: administrator, [REDACTED]"},
+		{"a pair in Base64 after a prefix", func(s *SentCredentials) { s.addHeader("Basic ", "YWRtaW5pc3RyYXRvcjpjb3JyZWN0IGhvcnNl") }, "administrator, correct horse", "administrator, [REDACTED]"},
+		{"a user name and a secret", func(s *SentCredentials) { s.addHeader("", "administrator 0a1b2c3d4e") }, "administrator: 0a1b2c3d4e", testAdmin + ": " + RedactedPlaceholder},
+		{"named parts of a header", func(s *SentCredentials) { s.addHeader("Custom ", `user=administrator, token="0a1b2c3d4e=="`) }, "administrator: 0a1b2c3d4e==", testAdmin + ": " + RedactedPlaceholder},
+		{"a name and an ID before the secret", func(s *SentCredentials) { s.addHeader("", "PVEAPIToken=root@pam!mesh=aaaa-bbbb-cccc") }, "root@pam: aaaa-bbbb-cccc", "root@pam: [REDACTED]"},
+		{"login: the field is the password's", func(s *SentCredentials) { s.addLogin("password", "shop_login", testPhrase) }, testPhrase, RedactedPlaceholder},
+		{"login: the field is the user's", func(s *SentCredentials) { s.addLogin("user", "shop_auth", testAdmin) }, testAdmin, testAdmin},
+		{"login: a database", func(s *SentCredentials) { s.addLogin("params", "shop_db", "production") }, "production", "production"},
+		{"login: a JSON object", func(s *SentCredentials) {
+			s.addObject([]byte(`{"user":"administrator","keys":[{"api_key":"0a1b2c3d4e"}]}`))
+		}, "administrator: 0a1b2c3d4e", testAdmin + ": " + RedactedPlaceholder},
+		{"an escaped tilde", func(s *SentCredentials) { s.Add("abc~defghijkl") }, "?k=abc%7Edefghijkl", "?k=[REDACTED]"},
+		{"a value that looks escaped", func(s *SentCredentials) { s.Add(`ab%2Bcd"efgh`) }, `ab%2Bcd\"efgh ab%252Bcd%22efgh`, "[REDACTED] [REDACTED]"},
+		{"digits within a longer number", func(s *SentCredentials) { s.Add("12345678") }, "012345678 123456789 12345678", "012345678 123456789 [REDACTED]"},
+		{"digits after an escape", func(s *SentCredentials) { s.Add("12345678") }, "?q=a%2012345678", "?q=a%20[REDACTED]"},
+		{"a number in JSON", func(s *SentCredentials) { s.Add("12345678") }, `{"a\"":[12345678,-12345678.5],"b":"\"12345678"}`, `{"a\"":["[REDACTED]","[REDACTED]"],"b":"\"[REDACTED]"}`},
+		{"an object in JSON", func(s *SentCredentials) { s.Add(`{"key":"abc"}`) }, `{"a":{"key":"abc"}}`, oneMember},
+		{"the end of an escape", func(s *SentCredentials) { s.Add("nsecretvalue") }, `{"a":"\nsecretvalue"}`, oneMember},
+		{"a backslash at the end", func(s *SentCredentials) { s.Add(`secretvalue\`) }, `{"a":"secretvalue\\"}`, oneMember},
+		{"part of the placeholder", func(s *SentCredentials) { s.Add("REDACTED") }, "REDACTED", "REDACTED"},
+		{"hex", func(s *SentCredentials) { s.addWithHex("abcdefgh") }, "6162636465666768 61 62 63 64 65 66 67 68 x61 61 62 63 64 65 66 67 68", "[REDACTED] [REDACTED] x61 [REDACTED]"},
 		{"none", func(*SentCredentials) {}, "unchanged", "unchanged"},
 	}
 	for _, tt := range tests {
@@ -93,8 +133,124 @@ func TestSentCredentials_Values(t *testing.T) {
 		}
 	}
 	var none *SentCredentials
-	none.add("a credential")
+	none.Add("a credential")
 	if got := none.RedactString("a credential"); got != "a credential" {
 		t.Errorf("nil: %q", got)
+	}
+}
+
+// TestSentCredentials_AnyEscaping checks the search against random
+// credentials in random surroundings, each character escaped in one way or
+// another, up to three times: nothing of the credential is left, the text
+// around it is, and JSON stays JSON.
+func TestSentCredentials_AnyEscaping(t *testing.T) {
+	rnd := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // G404: test data
+	const letters = `kK1z+/=&%"'<> ~üñ😀;#`
+	pick := func(n int) string {
+		runes := []rune(letters)
+		var b strings.Builder
+		for range n {
+			b.WriteRune(runes[rnd.IntN(len(runes))])
+		}
+		return b.String()
+	}
+	inJSON := func(s string) string {
+		var b strings.Builder
+		for _, r := range s {
+			switch {
+			case r == '"' || r == '\\' || r > 126 || rnd.IntN(4) == 0:
+				for _, unit := range utf16.Encode([]rune{r}) {
+					fmt.Fprintf(&b, `\u%04x`, unit)
+				}
+			default:
+				b.WriteRune(r)
+			}
+		}
+		return b.String()
+	}
+	escapers := []func(string) string{
+		inJSON,
+		html.EscapeString,
+		url.QueryEscape,
+		url.PathEscape,
+		func(s string) string { b, _ := json.Marshal(s); return strings.Trim(string(b), `"`) },
+	}
+	for range 3000 {
+		value := "k" + pick(8+rnd.IntN(12)) + "z"
+		text := "before:" + value + ":after"
+		for range rnd.IntN(3) {
+			text = escapers[rnd.IntN(len(escapers))](text)
+		}
+		text = `{"t":"` + inJSON(text) + `"}`
+		s := &SentCredentials{}
+		s.Add(value)
+		got := s.RedactString(text)
+		var answer struct{ T string }
+		if err := json.Unmarshal([]byte(got), &answer); err != nil {
+			t.Fatalf("%q: %v in %s, made of %s", value, err, got, text)
+		}
+		plain := answer.T
+		for range maxDecodings {
+			plain = decodeEscapes(plain)
+		}
+		if plain != "before:"+RedactedPlaceholder+":after" {
+			t.Fatalf("%q: %s became %s", value, text, got)
+		}
+	}
+}
+
+// TestSentCredentials_HostileValues pins that a credential an API chose, such
+// as the token of a login, and the answer it stands in cannot make the
+// search fail or take long.
+func TestSentCredentials_HostileValues(t *testing.T) {
+	const size = 1 << 20
+	for name, value := range map[string]string{
+		"one character":     strings.Repeat("+", size/2),
+		"nearly itself":     strings.Repeat("+", size/4) + "x",
+		"digits":            strings.Repeat("1", 9),
+		"many digits":       strings.Repeat("1", size/4),
+		"escapes":           strings.Repeat("%25", size/8),
+		"entities":          strings.Repeat("&amp;", size/8),
+		"unfinished escape": strings.Repeat("&", size/4),
+	} {
+		start := time.Now()
+		s := &SentCredentials{}
+		s.addWithHex(value)
+		for _, text := range []string{strings.Repeat(value, size/len(value)+1) + "y", strings.Repeat("+", size) + "x", strings.Repeat("1", size), strings.Repeat("2b", size/2), strings.Repeat("&", size), strings.Repeat(`\`, size)} {
+			s.RedactString(text)
+		}
+		if d := time.Since(start); d > 20*time.Second {
+			t.Errorf("%s: the searches took %v", name, d)
+		} else {
+			t.Logf("%s: %v", name, d)
+		}
+	}
+}
+
+// TestRestAuth_LongAuthAnswer pins that the answer of a login or token
+// request is read up to a limit, and that such a call fails.
+func TestRestAuth_LongAuthAnswer(t *testing.T) {
+	size := maxAuthAnswer
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		const start, end = `{"access_token":"`, `"}`
+		_, _ = io.WriteString(w, start+strings.Repeat("t", size-len(start)-len(end))+end)
+	}))
+	t.Cleanup(srv.Close)
+	for name, cfg := range map[string]AuthConfig{
+		"token request": {Type: authTypeOAuth2, Flow: oauth2FlowClientCredentials, TokenURL: srv.URL + "/token", ClientIDCredential: "id", ClientSecretCredential: "client_key"},
+		"login":         {Type: authTypeSession, Login: &SessionLogin{Method: http.MethodPost, Path: "/open", Extract: map[string]string{"t": "$.access_token"}}, Inject: []InjectRule{{Header: "X-T", Value: "{{t}}"}}},
+	} {
+		for _, over := range []int{0, 1} {
+			size = maxAuthAnswer + over
+			auth := NewRestAuth(cfg, srv.URL, mapCreds{"id": "client", "client_key": "the client's secret"}, slog.New(slog.DiscardHandler))
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/x", http.NoBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = auth.InjectAuth(t.Context(), req)
+			if (err != nil) != (over > 0) || err != nil && !strings.Contains(err.Error(), "longer than") {
+				t.Errorf("%s, %d bytes over the limit: err = %v", name, over, err)
+			}
+		}
 	}
 }

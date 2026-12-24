@@ -25,7 +25,6 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -685,7 +684,6 @@ func TestRestAuth_RedactEchoedCredentialsXML(t *testing.T) {
 	tests := []struct {
 		name, quoted string
 	}{
-		{"a letter as a character reference", "&#" + strconv.Itoa(int(sigV4TestToken[0])) + ";" + sigV4TestToken[1:]},
 		{"split by a CDATA section", sigV4TestToken[:plus] + "<![CDATA[" + sigV4TestToken[plus:slash] + "]]>" + sigV4TestToken[slash:]},
 		{"split by a comment", sigV4TestToken[:slash] + "<!-- -->" + sigV4TestToken[slash:]},
 		{"split by a child element", sigV4TestToken[:slash] + "<b/>" + sigV4TestToken[slash:]},

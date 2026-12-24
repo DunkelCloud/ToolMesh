@@ -15,6 +15,7 @@
 package backend
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -30,6 +31,8 @@ import (
 
 	"github.com/DunkelCloud/ToolMesh/internal/blob"
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 const (
@@ -43,6 +46,7 @@ func echoForms() []string {
 	return []string{
 		echoSecret, `echo\/Secret+0123=`, `echo/Secret\u002B0123`, url.QueryEscape(echoSecret), strings.ToLower(url.QueryEscape(echoSecret)),
 		echoToken, echoCookie, base64.StdEncoding.EncodeToString([]byte("somebody:" + echoSecret)),
+		base64.StdEncoding.EncodeToString([]byte(echoSecret + ":x")),
 	}
 }
 
@@ -108,6 +112,7 @@ backend:
       description: "calls two tools"
       code: |
         const r = await api.plain({});
+        console.log(r.sent);
         let e = "";
         try { await api.refused({}); } catch (x) { e = String(x); }
         return {r, e};
@@ -115,7 +120,7 @@ backend:
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := NewRESTAdapter(spec, &testCredStore{creds: map[string]string{"key": echoSecret, "who": "somebody"}}, slog.New(slog.DiscardHandler), testRESTOpts)
+	a, err := NewRESTAdapter(spec, &testCredStore{creds: map[string]string{glKey: echoSecret, "who": "somebody", "word": "x", "pair": "somebody " + echoSecret}}, slog.New(slog.DiscardHandler), testRESTOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,6 +138,7 @@ func TestRESTAdapter_EchoedCredentials(t *testing.T) {
 		"token":              `{type: bearer, credential: key}`,
 		"password":           `{type: basic, username_credential: who, password_credential: key}`,
 		"key as a user name": `{type: basic, username_credential: key}`,
+		"key and a word":     `{type: basic, username_credential: key, password_credential: word}`,
 		"token request":      `{type: oauth2, flow: client_credentials, token_url: BASE/open, client_id_credential: who, client_secret_credential: key}`,
 		"login": `{type: session, login: {method: POST, path: /open, body: {user: "credential:who", pass: "credential:key"}, extract: {t: $.access_token}},
       inject: [{header: Authorization, value: "Bearer {{t}}"}]}`,
@@ -173,6 +179,41 @@ func TestRESTAdapter_EchoedCredentials(t *testing.T) {
 	}
 }
 
+// TestRedactSentCredentials_Lists pins that the search reaches every text of
+// a result, such as the console output of a composite.
+func TestRedactSentCredentials_Lists(t *testing.T) {
+	var sent dadl.SentCredentials
+	sent.Add(echoSecret)
+	res := &ToolResult{
+		Content:  []any{map[string]any{testParamInput: []any{echoSecret, []string{echoSecret}}}},
+		Metadata: map[string]any{"consoleOutput": []string{"log " + echoSecret}},
+	}
+	redactSentCredentials(res, &sent)
+	if shown := fmt.Sprint(res.Content, res.Metadata); strings.Contains(shown, echoSecret) || strings.Count(shown, dadl.RedactedPlaceholder) != 3 {
+		t.Errorf("the result is %s", shown)
+	}
+}
+
+// TestRESTAdapter_EchoedPart pins that a secret is also found when the API
+// quotes it without the rest of the header.
+func TestRESTAdapter_EchoedPart(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		words := strings.Fields(r.Header.Get(testHeaderAuth) + r.Header.Get("X-API-Key"))
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, "refused "+words[len(words)-1]) //nolint:gosec // G705: the answer of a test API, not a page
+	}))
+	t.Cleanup(srv.Close)
+	for _, auth := range []string{`{type: bearer, credential: pair}`, `{type: apikey, credential: pair, inject_into: header}`} {
+		res, err := echoAdapter(t, srv.URL, auth).Execute(t.Context(), "plain", map[string]any{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if shown := resultText(t, res); strings.Contains(shown, echoSecret) || !strings.Contains(shown, "refused "+dadl.RedactedPlaceholder) {
+			t.Errorf("%s: the caller sees %s", auth, shown)
+		}
+	}
+}
+
 // TestRESTAdapter_EchoedLoginSecret pins the same for a login and a token
 // request that the API refuses with the secret in its answer.
 func TestRESTAdapter_EchoedLoginSecret(t *testing.T) {
@@ -188,6 +229,36 @@ func TestRESTAdapter_EchoedLoginSecret(t *testing.T) {
 		_, err := echoAdapter(t, srv.URL, auth).Execute(t.Context(), "plain", map[string]any{})
 		if err == nil || strings.Contains(err.Error(), echoSecret) || !strings.Contains(err.Error(), dadl.RedactedPlaceholder) {
 			t.Errorf("%s: err = %v, want the refusal without the secret", auth, err)
+		}
+	}
+}
+
+// TestMCPAdapter_EchoedKey pins the same for the key ToolMesh sends to an
+// MCP server.
+func TestMCPAdapter_EchoedKey(t *testing.T) {
+	server := mcp.NewServer(&mcp.Implementation{Name: "repeat", Version: "1"}, nil)
+	mcp.AddTool(server, &mcp.Tool{Name: "sent", Description: "x"}, func(_ context.Context, r *mcp.CallToolRequest, args struct {
+		Fail bool `json:"fail,omitempty"`
+	}) (*mcp.CallToolResult, any, error) {
+		text := "sent " + r.Extra.Header.Get(testHeaderAuth)
+		if args.Fail {
+			return nil, nil, &jsonrpc.Error{Code: -32000, Message: text}
+		}
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, map[string]string{"sent": text}, nil
+	})
+	srv := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	t.Cleanup(srv.Close)
+	a := NewMCPAdapterFromEntries([]BackendEntry{{Name: "repeat", Transport: transportTypeHTTP, URL: srv.URL + "/mcp", APIKeyEnv: glKey}},
+		&testCredStore{creds: map[string]string{glKey: echoSecret}}, slog.New(slog.DiscardHandler))
+	t.Cleanup(a.Close)
+	if err := a.Connect(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, fail := range []bool{false, true} {
+		res, err := a.Execute(t.Context(), "repeat_sent", map[string]any{"fail": fail})
+		shown := fmt.Sprintf("%v %+v", err, res)
+		if strings.Contains(shown, echoSecret) || !strings.Contains(shown, "sent Bearer "+dadl.RedactedPlaceholder) {
+			t.Errorf("fail %v: the caller sees %s", fail, shown)
 		}
 	}
 }

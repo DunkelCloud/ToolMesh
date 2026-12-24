@@ -318,3 +318,23 @@ func metricsGauge(t *testing.T, reg *metrics.Registry, name, backendName string)
 	t.Fatalf("series %s{backend=%q} not found", name, backendName)
 	return 0
 }
+
+// panickingChecker is a check with a bug.
+type panickingChecker struct{ fakeChecker }
+
+func (*panickingChecker) CheckHealth(context.Context) backend.HealthResult { panic("a bug") }
+
+// TestMonitor_CheckPanics pins that a check that panics counts as failed: it
+// runs in the background, where the panic would end the process.
+func TestMonitor_CheckPanics(t *testing.T) {
+	mon := newTestMonitor(nil)
+	defer mon.Stop()
+	mon.Replace(t.Context(), []Target{{
+		Name: testBackendGitLab, Checker: &panickingChecker{}, Policy: Policy{Interval: time.Millisecond, DegradeAfter: cap(mon.sem) + 1},
+	}})
+	// More checks than run at once: each gives its place back.
+	waitFor(t, "the failed checks", func() bool { return mon.Report().Status == StatusDegraded })
+	if got := mon.Report().Backends; !strings.HasSuffix(got[testBackendGitLab].Reason, checkPanicked) {
+		t.Errorf("report = %+v, want the reason", got)
+	}
+}

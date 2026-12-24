@@ -136,7 +136,20 @@ var urlInText = regexp.MustCompile("(?i)\\bhttps?://[^\\s\"'<>`]+")
 func Text(s string) string {
 	return urlInText.ReplaceAllStringFunc(s, func(raw string) string {
 		u, err := url.Parse(raw)
-		if err != nil || u.Host == "" {
+		if err != nil {
+			// Such as a URL in which a credential was replaced: the same
+			// parts are cut off by their delimiters.
+			scheme, rest, _ := strings.Cut(raw, "://")
+			if end := strings.IndexAny(rest, "?#"); end >= 0 {
+				rest = rest[:end]
+			}
+			host, path := rest, ""
+			if end := strings.IndexByte(rest, '/'); end >= 0 {
+				host, path = rest[:end], rest[end:]
+			}
+			return scheme + "://" + host[strings.LastIndexByte(host, '@')+1:] + path
+		}
+		if u.Host == "" {
 			return raw
 		}
 		if u.User == nil && u.RawQuery == "" && u.Fragment == "" && !u.ForceQuery {

@@ -36,9 +36,14 @@ for the full narrative and details.
 - A credential that an API quotes in its answer no longer reaches the
   caller: ToolMesh replaces what it sent with the call by `[REDACTED]` in
   results, error texts and metadata, for every `auth.type` and every status,
-  not only a `sigv4` session token in an error answer. Downloaded files stay
-  as sent. See
+  not only a `sigv4` session token in an error answer. The key sent to an
+  MCP server (`api_key_env`) is replaced in the server's answers too.
+  Downloaded files stay as sent. A credential that is an ordinary word is
+  replaced wherever that word stands: use generated ones. See
   [Requests to REST backends](docs/configuration.md#requests-to-rest-backends).
+- The answer to a login or token request may have 1 MiB at most, and a
+  health check that fails inside ToolMesh counts as failed instead of ending
+  the process.
 - The audit trail records more of what happened and less of what it must not
   hold:
   - A call is recorded also when the caller closed the connection before it

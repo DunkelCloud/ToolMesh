@@ -16,21 +16,16 @@ package dadl
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/base64"
-	"encoding/hex"
-	"fmt"
-	"html"
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
-	"unicode/utf16"
-	"unicode/utf8"
+	"unicode"
 )
 
 const (
@@ -50,20 +45,10 @@ const (
 // again before the caller sees it. A nil *SentCredentials holds none.
 type SentCredentials struct {
 	mu sync.Mutex
-	// values are searched for, the longest first, so that a value that is
-	// part of another one does not leave the rest of it behind.
-	values []*sentValue
-}
-
-// sentValue is one credential and how it is found in a text.
-type sentValue struct {
-	value string
-	// core is the longest part of the value that no escaping changes. A
-	// text without it does not hold the value.
-	core string
-	// pattern matches the value in every form Redact replaces; built when
-	// the core is found for the first time.
-	pattern func() *regexp.Regexp
+	// have holds the values collected, needles what is searched for in
+	// their place.
+	have    map[string]bool
+	needles []credNeedle
 }
 
 type sentCredentialsKey struct{}
@@ -86,58 +71,72 @@ func sentCredentials(ctx context.Context) *SentCredentials {
 	return s
 }
 
-// add collects secret values. One that is too short to be told from
+// Add collects secret values. One that is too short to be told from
 // ordinary text is left out.
-func (s *SentCredentials) add(values ...string) {
+func (s *SentCredentials) Add(values ...string) {
 	for _, v := range values {
 		if len(v) >= minSentCredential {
-			s.addValue(v, longestPlainRun(v), func() *regexp.Regexp { return escapedForms(v) })
+			s.addNeedles(v, func() []credNeedle { return needlesFor(v) })
 		}
 	}
 }
 
-// addWithHex is add for a value the API may also quote as hex bytes, as S3
+// addWithHex is Add for a value the API may also quote as hex bytes, as S3
 // does with the session token in the canonical request of an error answer.
 func (s *SentCredentials) addWithHex(v string) {
 	if len(v) < minSentCredential {
 		return
 	}
-	s.add(v)
-	digits := hex.EncodeToString([]byte(v))
-	s.addValue(digits, "", func() *regexp.Regexp {
-		var b strings.Builder
-		b.WriteString("(?i)")
-		for i := 0; i < len(digits); i += 2 {
-			if i > 0 {
-				b.WriteString(" ?")
-			}
-			b.WriteString(digits[i : i+2])
-		}
-		return regexp.MustCompile(b.String())
-	})
+	s.Add(v)
+	s.addNeedles("hex:"+v, func() []credNeedle { return []credNeedle{hexNeedle(v)} })
 }
 
-// addValue collects a value with its core and its pattern.
-func (s *SentCredentials) addValue(value, core string, pattern func() *regexp.Regexp) {
+// addNeedles collects what to search for in place of value, once.
+func (s *SentCredentials) addNeedles(value string, needles func() []credNeedle) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if slices.ContainsFunc(s.values, func(have *sentValue) bool { return have.value == value }) {
+	if s.have[value] {
 		return
 	}
+	if s.have == nil {
+		s.have = make(map[string]bool)
+	}
+	s.have[value] = true
 	// A new slice: a search that runs keeps the one it has.
-	s.values = append(slices.Clone(s.values), &sentValue{value: value, core: core, pattern: sync.OnceValue(pattern)})
-	slices.SortStableFunc(s.values, func(a, b *sentValue) int { return cmp.Compare(len(b.value), len(a.value)) })
+	s.needles = append(slices.Clip(s.needles), needles()...)
 }
 
-// addNamed is add for a value of which only the name tells whether it is a
-// secret: what a login sends or returns also holds names and IDs, which the
-// answers of the API are full of.
-func (s *SentCredentials) addNamed(name, value string) {
-	if !namesIdentity(name) {
-		s.add(value)
+// addHeader collects a credential that is sent as the value of a header,
+// after prefix. The API may take the value apart and quote only the part it
+// refuses, so the secrets in it count too: what follows the scheme in
+// "Basic <pair>", or the name in `Token token="<secret>"`. The first word is
+// the scheme or a user name.
+func (s *SentCredentials) addHeader(prefix, credential string) {
+	s.Add(credential)
+	words := strings.FieldsFunc(prefix+credential, func(r rune) bool { return unicode.IsSpace(r) || r == ',' })
+	for i, word := range words {
+		if i > 0 {
+			s.Add(strings.Trim(word, `"'`))
+		}
+		for {
+			name, value, ok := strings.Cut(word, "=")
+			if !ok || strings.Trim(value, "=") == "" { // the padding of Base64
+				break
+			}
+			if !namesIdentity(name) {
+				s.Add(strings.Trim(value, `"'`))
+			}
+			word = value
+		}
+	}
+	if len(words) == 2 && strings.EqualFold(words[0], "basic") {
+		if pair, err := base64.StdEncoding.DecodeString(words[1]); err == nil {
+			username, password, _ := strings.Cut(string(pair), ":")
+			s.addBasic(username, password)
+		}
 	}
 }
 
@@ -145,39 +144,91 @@ func (s *SentCredentials) addNamed(name, value string) {
 func (s *SentCredentials) addCookies(cookies []*http.Cookie) {
 	for _, c := range cookies {
 		if len(c.Value) >= minSentCookie {
-			s.add(c.Value)
+			s.Add(c.Value)
 		}
 	}
 }
 
-// addUserinfo collects the password of a request URL.
+// addUserinfo collects the user name and password of a request URL.
 func (s *SentCredentials) addUserinfo(u *url.URL) {
 	if u == nil || u.User == nil {
 		return
 	}
-	if password, ok := u.User.Password(); ok {
-		s.addBasic(u.User.Username(), password)
-	}
+	password, _ := u.User.Password()
+	s.addBasic(u.User.Username(), password)
 }
 
 // addBasic collects a user name and password sent as basic auth. APIs that
-// take a key this way often take it as the user name, without a password.
+// take a key this way often take it as the user name, without a password or
+// with a word of theirs in its place.
 func (s *SentCredentials) addBasic(username, password string) {
-	s.add(password, base64.StdEncoding.EncodeToString([]byte(username+":"+password)))
-	if password == "" {
-		s.add(username)
+	s.Add(base64.StdEncoding.EncodeToString([]byte(username + ":" + password)))
+	if placeholderPassword(password) {
+		s.Add(username)
+		return
+	}
+	s.Add(password)
+}
+
+// placeholderPasswords are words that APIs document as the password beside a
+// key that is sent as the user name.
+var placeholderPasswords = []string{"api_token", "api-token", "apitoken", "x-oauth-basic", "anystring", "password"}
+
+// placeholderPassword reports whether a password is no secret: none, one of
+// placeholderPasswords, or a word too short to be searched for.
+func placeholderPassword(password string) bool {
+	word := !strings.ContainsFunc(password, func(r rune) bool { return r != '-' && r != '_' && !unicode.IsLetter(r) })
+	return word && len(password) < minSentCredential || slices.Contains(placeholderPasswords, strings.ToLower(password))
+}
+
+// addLogin collects a credential that a login sends in the field of its body
+// with this name, which is empty for an element of a list. A login also sends
+// who logs in and where, which the answers of the API are full of: the name
+// of the field tells, or else that of the credential.
+func (s *SentCredentials) addLogin(field, credential, value string) {
+	if secretField.MatchString(field) || !namesIdentity(field) && !namesIdentity(credential) {
+		s.Add(value)
 	}
 }
 
-// identityNames are the endings of the names under which a login sends or
-// returns who somebody is, not what proves it.
-var identityNames = []string{
-	"user", "username", "loginname", "email",
-	"userid", "accountid", "tenantid", "orgid", "organizationid", "organisationid", "companyid",
-	"customerid", "siteid", "projectid", "workspaceid", "teamid", "groupid", "clientid",
+// addObject collects the secrets among the members of a credential whose
+// value is a JSON object.
+func (s *SentCredentials) addObject(object json.RawMessage) {
+	var v any
+	if s == nil || json.Unmarshal(object, &v) != nil {
+		return
+	}
+	var walk func(field string, v any)
+	walk = func(field string, v any) {
+		switch val := v.(type) {
+		case string:
+			s.addLogin(field, "", val)
+		case map[string]any:
+			for name, child := range val {
+				walk(name, child)
+			}
+		case []any:
+			for _, child := range val {
+				walk(field, child)
+			}
+		}
+	}
+	walk("", v)
 }
 
-// namesIdentity reports whether name is the name of a user name or an ID.
+// secretField matches the names of login fields that hold a secret whatever
+// the credential is called.
+var secretField = regexp.MustCompile(`(?i)pass|pwd|secret|token|key|credential|(?:^|[_-])(?:pin|code|otp|auth|hash|signature)$`)
+
+// identityNames are the endings of the names under which a login sends or
+// returns who somebody is or where, not what proves it.
+var identityNames = strings.Fields(`
+	user login name email mail userid accountid tenantid orgid organizationid organisationid
+	companyid customerid siteid projectid workspaceid teamid groupid clientid db database
+	number domain tenant company customer realm region shop host language locale`)
+
+// namesIdentity reports whether name is the name of a user name, an ID or
+// the like.
 func namesIdentity(name string) bool {
 	plain := strings.NewReplacer("_", "", "-", "", ".", "").Replace(strings.ToLower(name))
 	return slices.ContainsFunc(identityNames, func(end string) bool { return strings.HasSuffix(plain, end) })
@@ -186,97 +237,30 @@ func namesIdentity(name string) bool {
 // Redact returns text with every collected credential replaced by
 // RedactedPlaceholder: as sent, and as JSON, HTML and URLs escape it.
 func (s *SentCredentials) Redact(text []byte) []byte {
-	for _, v := range s.searched() {
-		if bytes.Contains(text, []byte(v.core)) {
-			text = v.pattern().ReplaceAllLiteral(text, []byte(RedactedPlaceholder))
-		}
+	needles := s.searched()
+	if len(needles) == 0 {
+		return text
+	}
+	plain := string(text)
+	if redacted := redactNeedles(plain, needles); redacted != plain {
+		return []byte(redacted)
 	}
 	return text
 }
 
 // RedactString is Redact for a string.
 func (s *SentCredentials) RedactString(text string) string {
-	for _, v := range s.searched() {
-		if strings.Contains(text, v.core) {
-			text = v.pattern().ReplaceAllLiteralString(text, RedactedPlaceholder)
-		}
-	}
-	return text
+	return redactNeedles(text, s.searched())
 }
 
-// searched returns the values to search for, none for a nil s.
-func (s *SentCredentials) searched() []*sentValue {
+// searched returns what to search for, nothing for a nil s.
+func (s *SentCredentials) searched() []credNeedle {
 	if s == nil {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.values
-}
-
-// plainByte reports whether c stands for itself in JSON, HTML and URLs.
-func plainByte(c byte) bool {
-	return c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '-' || c == '_' || c == '.' || c == '~'
-}
-
-// longestPlainRun returns the longest part of v that no escaping changes.
-func longestPlainRun(v string) string {
-	longest, start := "", 0
-	for i := 0; i <= len(v); i++ {
-		if i < len(v) && plainByte(v[i]) {
-			continue
-		}
-		if i-start > len(longest) {
-			longest = v[start:i]
-		}
-		start = i + 1
-	}
-	return longest
-}
-
-// escapedForms returns a pattern that matches v with each of its characters
-// as it is, as a JSON escape, as an HTML character reference or
-// percent-encoded, also when a text was escaped twice, as JSON in a JSON
-// string is. Which characters are escaped, and how, differs between the
-// libraries that write such texts: one escapes the slash, another the plus
-// or the equals sign.
-func escapedForms(v string) *regexp.Regexp {
-	var b strings.Builder
-	for _, r := range v {
-		if r < utf8.RuneSelf && plainByte(byte(r)) { //nolint:gosec // G115: checked against RuneSelf
-			b.WriteString(regexp.QuoteMeta(string(r)))
-			continue
-		}
-		// As it is, with the backslash JSON puts before some characters.
-		b.WriteString(`(?:\\*` + regexp.QuoteMeta(string(r)))
-		// JSON: \u002b, also for the two halves of a surrogate pair.
-		b.WriteString(`|(?i:`)
-		for _, unit := range utf16.Encode([]rune{r}) {
-			fmt.Fprintf(&b, `\\+u%04x`, unit)
-		}
-		// URL: %2B, twice encoded %252B.
-		b.WriteByte('|')
-		for _, c := range []byte(string(r)) {
-			fmt.Fprintf(&b, `%%(?:25)*%02x`, c)
-		}
-		// HTML: &#43; and &#x2B;.
-		fmt.Fprintf(&b, `|&(?:amp;)*#0*%d;|&(?:amp;)*#x0*%x;`, r, r)
-		if named := strings.Trim(html.EscapeString(string(r)), "&;"); len(named) > 1 && named[0] != '#' {
-			b.WriteString(`|&(?:amp;)*` + named + `;`)
-		}
-		switch r {
-		case ' ':
-			b.WriteString(`|\+|%(?:25)*2b`)
-		case '"':
-			b.WriteString(`|&(?:amp;)*quot;`)
-		case '\'':
-			b.WriteString(`|&(?:amp;)*apos;`)
-		case '\t', '\n', '\r':
-			b.WriteString(`|\\+` + strings.Trim(strconv.QuoteRune(r), `'\`))
-		}
-		b.WriteString(`))`)
-	}
-	return regexp.MustCompile(b.String())
+	return s.needles
 }
 
 // RedactEchoedCredentials replaces, in the body of an answer, the

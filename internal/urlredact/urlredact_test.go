@@ -29,6 +29,8 @@ func TestText(t *testing.T) {
 		{"see https://u:p@h.example/p#frag now", "see https://h.example/p now"},
 		{"plain https://h.example/p stays", "plain https://h.example/p stays"},
 		{"no url here", "no url here"},
+		{"https://user:[REDACTED]@h.example/p?x=SECRET#f", "https://h.example/p"},
+		{"https://h.example/%zz?x=SECRET", "https://h.example/%zz"},
 	}
 	for _, c := range cases {
 		if got := Text(c.in); got != c.want {

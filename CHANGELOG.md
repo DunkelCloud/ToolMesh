@@ -53,7 +53,8 @@ for the full narrative and details.
   JSON and as one event of a stream, like those over `stdio` were before, and
   a tool list at 5000 tools and 16 MiB, with at most 256 KiB for one tool. An
   answer and a tool list may have about a million JSON values, over every
-  transport, and a notification with more is ignored.
+  transport. A notification with more is ignored, or fails the call on whose
+  stream it comes.
 - An `execute_code` run answers at most 10 MB: a larger return value fails
   the run, and of the calls it lists, those that no longer fit appear with
   the size of their result. The arguments of one call in a script have at
@@ -63,11 +64,11 @@ for the full narrative and details.
   answers of one user that wait to be read may take 64 MB, tool lists
   included: beyond that a call ends with an error which says that it ran and
   that its result is left out.
-- A gate policy looks only at a call or a result that takes about 128 MB as
-  objects of the policy at most, which is some 170,000 lists and objects.
-  Others are refused: ten megabytes of empty lists took more than 2 GB. Large
-  ones of one user wait for each other. The 5 seconds a policy may run begin
-  when it starts, no longer while its `ctx` is built.
+- **Behavior change:** with a policy loaded, a call or a result that would take
+  more than about 128 MB as objects of the policy is refused, which is some
+  100,000 lists and objects or 500,000 numbers. Long texts are not concerned.
+  Large ones of one user wait for each other. The 5 seconds a policy may run
+  begin when it starts, no longer while its `ctx` is built.
 - The `id` of a request to the MCP endpoint is a number or a string of at most
   1024 bytes, as the answer repeats it. Any other is refused with `-32600`.
 - **Behavior change:** a policy that sets `ctx.response.content` or
@@ -99,8 +100,9 @@ for the full narrative and details.
   now, a data URL carries the media type of the file without parameters, and
   the handles of one call together may expand to 50 MB or the tool's
   `max_body_size`, those of all calls at a time to 100 MB and those of one
-  user to 50 MB: a further call waits. The same holds for the files a
-  `multipart/form-data` request carries, counted for themselves. The script of a composite or unit tool
+  user to 50 MB: a further call waits. The requests that carry files as
+  `multipart/form-data` may take 100 MB for one user and 200 MB for all in the
+  same way. The script of a composite or unit tool
   may send the files its arguments name with a handle of their own, not those
   whose handle it takes out of a longer text. See
   [File handles in tool arguments](docs/configuration.md#file-handles-in-tool-arguments).

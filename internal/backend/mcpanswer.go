@@ -281,6 +281,7 @@ func (t *sessionTransport) takeAnswer(req *http.Request, resp *http.Response) er
 	if status, own := req.Context().Value(refusedKey{}).(*atomic.Int32); own && !ok {
 		status.Store(int32(resp.StatusCode)) //nolint:gosec // three digits
 	}
+	id, method, answer := messageOf(first)
 	switch {
 	case isResume(first):
 		takeRest(resp, trace)
@@ -291,6 +292,8 @@ func (t *sessionTransport) takeAnswer(req *http.Request, resp *http.Response) er
 			// The SDK bounds the events, and boundedConnection their values.
 		case ok && mediaTypeOf(resp) == contentTypeEvents:
 			resp.Body = newEventBody(resp.Body, nil, nil)
+		case ok && id != nil:
+			resp.Body = &documentBody{ReadCloser: resp.Body, id: id}
 		case ok:
 			resp.Body = limitBody(resp.Body)
 		default:
@@ -301,15 +304,12 @@ func (t *sessionTransport) takeAnswer(req *http.Request, resp *http.Response) er
 		return nil
 	}
 
-	id, method, answer := messageOf(first)
-	if trace != nil || answer {
+	unawaited := isUnawaited(trace, id, method, answer)
+	if trace != nil || unawaited {
 		// The SDK ends the session when an answer names another one.
 		resp.Header.Del(mcpSessionHeader)
 	}
-	if !ok && (answer || trace != nil && id == nil) {
-		// What ToolMesh answered to a request of the server, or the notice
-		// that a caller has given up a call. Nobody waits for what becomes
-		// of either.
+	if !ok && unawaited {
 		emptyBody(resp)
 		resp.StatusCode, resp.Status = http.StatusAccepted, "202 Accepted"
 		return nil
@@ -351,6 +351,38 @@ func (t *sessionTransport) takeAnswer(req *http.Request, resp *http.Response) er
 		resp.Body = limitBody(resp.Body)
 	}
 	return nil
+}
+
+// isUnawaited reports whether a message, as messageOf describes it, is one
+// that nobody waits for the outcome of: what ToolMesh answered to a request of
+// the server, or the notice that it has given up a request. trace is that of
+// the call the message is sent for.
+func isUnawaited(trace *callTrace, id json.RawMessage, method string, answer bool) bool {
+	return answer || id == nil && (trace != nil || method == mcpMethodCancelled)
+}
+
+// documentBody is a JSON document that is looked at when it is read, not
+// before: whoever waits for the header does not wait for its end. One with too
+// many values becomes an error for the request with the given ID.
+type documentBody struct {
+	io.ReadCloser
+	id  json.RawMessage
+	doc io.Reader // nil before the first Read
+}
+
+// Read implements io.Reader.
+func (b *documentBody) Read(p []byte) (int, error) {
+	if b.doc == nil {
+		doc, err := io.ReadAll(limitBody(b.ReadCloser))
+		if err != nil {
+			return 0, err
+		}
+		if tooManyValues(doc) {
+			doc = errorDocument(b.id, errAnswerTooManyValues)
+		}
+		b.doc = bytes.NewReader(doc)
+	}
+	return b.doc.Read(p)
 }
 
 // takeDocument is takeAnswer for a JSON document.

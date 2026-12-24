@@ -55,11 +55,12 @@ const (
 
 var inlineInFlight = userlimit.New(maxInlineTotalBytes, maxInlineInFlight, 0)
 
-// filesInFlight caps in the same way what the files of multipart requests
-// take, whose bodies are built in memory. It is a limit of its own: a call
-// may hold room for its handles while it waits for that of its files, and
-// never the other way round.
-var filesInFlight = userlimit.New(maxInlineTotalBytes, maxInlineInFlight, 0)
+// filesInFlight caps in the same way what the multipart requests that carry
+// files take, whose bodies are built in memory: one user may have the largest
+// request there is, and all users two of them. It is a limit of its own: a
+// call may hold room for its handles while it waits for that of its files,
+// and never the other way round.
+var filesInFlight = userlimit.New(maxUploadBytes, 2*maxUploadBytes, 0)
 
 type filesRoomKey struct{}
 

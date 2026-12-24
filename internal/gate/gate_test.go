@@ -20,13 +20,19 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/DunkelCloud/ToolMesh/internal/audit"
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
+	"github.com/DunkelCloud/ToolMesh/internal/jsonsize"
 	"github.com/DunkelCloud/ToolMesh/internal/userctx"
+	"github.com/dop251/goja"
 )
 
 const gojaEvaluatorName = "goja"
@@ -1332,6 +1338,9 @@ func TestGate_Evaluate_ListsThatGrowInPlace(t *testing.T) {
 		if got, _ := json.Marshal(result.Content); string(got) != tc.want {
 			t.Errorf("%s\n got %s\nwant %s", tc.policy, got, tc.want)
 		}
+		if after := string(out.Modifications[0].After); after != tc.want {
+			t.Errorf("%s\nrecorded %s\nwant %s", tc.policy, after, tc.want)
+		}
 	}
 	dir := t.TempDir()
 	writePolicy(t, dir, "params.js", `ctx.params.cc.push("compliance@example.com"); ctx.params.filters.push({tenant: "own", max: 7});`)
@@ -1354,8 +1363,8 @@ func TestGate_Evaluate_ListsThatGrowInPlace(t *testing.T) {
 // out as it is or not at all.
 func TestGate_Evaluate_NumbersStayExact(t *testing.T) {
 	for value, want := range map[string]any{
-		`7`: float64(7), `-0.5`: -0.5, `1e21`: 1e21, `9007199254740992`: float64(1 << 53), `7n`: float64(7), `9007199254740992n`: float64(1 << 53),
-		`9007199254740993n`: nil, `12345678901234567890n`: nil, `10n ** 400n`: nil,
+		`7`: float64(7), `-0.5`: -0.5, `1e21`: 1e21, `9007199254740992`: float64(1 << 53), `7n`: float64(7), `9007199254740992n`: float64(1 << 53), `2n ** 60n`: float64(1 << 60), `-(2n ** 60n)`: -float64(1 << 60),
+		`9007199254740993n`: nil, `2n ** 60n + 1n`: nil, `12345678901234567890n`: nil, `10n ** 400n`: nil,
 	} {
 		dir := t.TempDir()
 		writePolicy(t, dir, "id.js", `ctx.params.ids = [{id: `+value+`}];`)
@@ -1435,6 +1444,83 @@ func TestGate_Evaluate_MemoryIsBounded(t *testing.T) {
 			t.Errorf("%d users still hold room", n)
 		}
 	})
+}
+
+// TestGate_Evaluate_MemoryEstimate compares the estimate a call counts with to
+// all the memory its evaluation allocates, which is more than it has at any
+// time: a shape of arguments that costs much more than the others needs
+// another estimate.
+func TestGate_Evaluate_MemoryEstimate(t *testing.T) {
+	dir := t.TempDir()
+	writePolicy(t, dir, "any.js", `var x = 1;`)
+	g, err := New(dir, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 20_000
+	list := func(item any) any { return slices.Repeat([]any{item}, n) }
+	members := func(name string) any {
+		object := make(map[string]any, n)
+		for i := range n {
+			object[name+strconv.Itoa(i)] = 1.5
+		}
+		return object
+	}
+	for name, arg := range map[string]any{
+		"lists": list([]any{}), "objects": list(map[string]any{}), "objects with a member": list(map[string]any{"a": 1.5}), "numbers": list(1.5),
+		"truth": list(true), "short texts": list("ab"), "members": members("k"), "indexes": members(""),
+	} {
+		params := map[string]any{"arg": arg}
+		doc, err := json.Marshal(params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		containers, separators := jsonsize.Count(doc)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		out, err := g.Evaluate(GateContext{User: userctx.UserContext{UserID: "u1", Authenticated: true}, Tool: testToolName, Phase: PhasePre, Params: params})
+		runtime.ReadMemStats(&after)
+		if err != nil || !out.Allowed {
+			t.Fatalf("%s: %+v, %v", name, out, err)
+		}
+		estimate := float64(containers*ctxContainerBytes + separators*ctxMemberBytes)
+		ratio := float64(after.TotalAlloc-before.TotalAlloc) / estimate
+		t.Logf("%s: estimate %.1f MB, allocated %.1f times that", name, estimate/(1<<20), ratio)
+		if ratio > 3 {
+			t.Errorf("%s: allocated %.1f times the estimate", name, ratio)
+		}
+	}
+}
+
+// TestNativeValue_Indexes pins that an object whose names are indexes costs
+// what another one does: its names are in the order the runtime wants.
+func TestNativeValue_Indexes(t *testing.T) {
+	vm := goja.New()
+	if err := vm.Set("o", nativeValue(vm, map[string]any{"0": 1, "10": 1, "2": 1, "9": 1, "a": 1, "01": 1, "1.5": 1, "4294967294": 1, "4294967295": 1})); err != nil {
+		t.Fatal(err)
+	}
+	names, err := vm.RunString(`Object.keys(o).join()`)
+	if want := "0,2,9,10,4294967294,01,1.5,4294967295,a"; err != nil || names.String() != want {
+		t.Errorf("got %v, %v, want %s", names, err, want)
+	}
+	cost := func(prefix string) time.Duration {
+		object := map[string]any{}
+		for i := range 120_000 {
+			object[prefix+strconv.Itoa(i)] = 1.5
+		}
+		best := time.Hour
+		for range 2 {
+			began := time.Now()
+			_ = nativeValue(vm, object).Export()
+			best = min(best, time.Since(began))
+		}
+		return best
+	}
+	indexes, others := cost(""), cost("k")
+	t.Logf("indexes %s, other names %s", indexes, others)
+	if indexes > 3*others {
+		t.Errorf("indexes take %s, other names %s", indexes, others)
+	}
 }
 
 // Reading what a policy left runs its code when it left a getter there. One

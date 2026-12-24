@@ -629,12 +629,17 @@ func (a *MCPAdapter) createHTTPTransport(ctx context.Context, entry BackendEntry
 	httpClient := &http.Client{
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			err := mcpRedirectPolicy(req, via)
-			if trace := traceOf(req.Context()); err != nil && trace != nil {
+			if err == nil {
+				return nil
+			}
+			trace := traceOf(req.Context())
+			if trace != nil {
 				trace.unusable.Store(true)
-				if events {
-					// The other transport marks these errors itself.
-					err = fmt.Errorf("%w: %w", errCallCutOff, err)
-				}
+			}
+			id, method, answer := messageOf(firstRequest(req))
+			if events && (trace != nil || isUnawaited(trace, id, method, answer)) {
+				// The other transport marks these errors itself.
+				err = fmt.Errorf("%w: %w", errCallCutOff, err)
 			}
 			return err
 		},

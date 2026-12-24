@@ -2183,9 +2183,11 @@ func (a *RESTAdapter) buildMultipartBody(ctx context.Context, tool *dadl.ToolDef
 			size += file.Size
 		}
 	}
+	began := time.Now()
 	if err := takeFilesRoom(ctx, min(size, maxBody)); err != nil {
 		return nil, "", err
 	}
+	waited := time.Since(began)
 
 	buf := &boundedBuffer{max: maxBody}
 	writer := multipart.NewWriter(buf)
@@ -2207,6 +2209,10 @@ func (a *RESTAdapter) buildMultipartBody(ctx context.Context, tool *dadl.ToolDef
 			buf.Grow(int(file.Size) + multipartOverhead)
 		}
 		if _, err := io.Copy(part, file.Body); err != nil {
+			if waited > time.Second {
+				// The host of the file may have closed the connection meanwhile.
+				err = fmt.Errorf("%w (the call had waited %s before for other calls that send files)", err, waited.Round(time.Second))
+			}
 			return nil, "", fmt.Errorf("copy file for parameter %q: %w", name, err)
 		}
 	}

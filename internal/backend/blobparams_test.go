@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -533,7 +534,7 @@ func TestFilesInFlight(t *testing.T) {
 	defer srv.Close()
 	file := dadl.ParamDef{Type: dadl.ParamTypeFileURL, In: paramInBody}
 	a, err := NewRESTAdapter(&dadl.Spec{Spec: testDADLSpecURL, Backend: dadl.BackendDef{Name: testBackendNameTestAPI, Type: transportTypeREST, BaseURL: srv.URL,
-		Tools: map[string]dadl.ToolDef{upTool: {Method: http.MethodPut, Path: "/up", ContentType: dadl.ContentTypeMultipartForm, MaxBodySize: "50MB",
+		Tools: map[string]dadl.ToolDef{upTool: {Method: http.MethodPut, Path: "/up", ContentType: dadl.ContentTypeMultipartForm,
 			Params: map[string]dadl.ParamDef{"a": file, "b": file},
 			Errors: &dadl.ErrorConfig{RetryOn: []int{http.StatusServiceUnavailable}, RetryStrategy: &dadl.RetryStrategyConfig{MaxRetries: 1, InitialDelay: testDelay1ms}}}}}},
 		&testCredStore{}, slog.New(slog.DiscardHandler), testRESTOpts)
@@ -552,7 +553,7 @@ func TestFilesInFlight(t *testing.T) {
 		}
 		return blob.Handle(id)
 	}
-	half := handle(maxInlineTotalBytes/2 + 1)
+	half := handle(maxUploadBytes/2 + 1)
 	call := func(ctx context.Context, args map[string]any) chan *ToolResult {
 		done := make(chan *ToolResult, 1)
 		go func() {
@@ -571,7 +572,7 @@ func TestFilesInFlight(t *testing.T) {
 	free := func() bool {
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel()
-		give, err := filesInFlight.Acquire(ctx, maxInlineTotalBytes)
+		give, err := filesInFlight.Acquire(ctx, maxUploadBytes)
 		if err == nil {
 			give()
 		}
@@ -609,6 +610,40 @@ func TestFilesInFlight(t *testing.T) {
 	}
 	if !free() {
 		t.Error("a call that ended still takes room")
+	}
+}
+
+// A file whose host closes the connection while the call waits for room fails
+// the call with an error that says so.
+func TestFilesInFlight_HostOfTheFileDoesNotWait(t *testing.T) {
+	files := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(2*freeInlineBytes))
+		_, _ = io.WriteString(w, "the beginning")
+		_ = http.NewResponseController(w).Flush()
+	}))
+	defer files.Close()
+	a, err := NewRESTAdapter(&dadl.Spec{Spec: testDADLSpecURL, Backend: dadl.BackendDef{Name: testBackendNameTestAPI, Type: transportTypeREST, BaseURL: files.URL,
+		Tools: map[string]dadl.ToolDef{upTool: {Method: http.MethodPut, Path: "/up", ContentType: dadl.ContentTypeMultipartForm,
+			Params: map[string]dadl.ParamDef{"a": {Type: dadl.ParamTypeFileURL, In: paramInBody}}}}}},
+		&testCredStore{}, slog.New(slog.DiscardHandler), testRESTOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wait := range []bool{false, true} {
+		if wait {
+			give, err := filesInFlight.Acquire(t.Context(), maxUploadBytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			time.AfterFunc(1100*time.Millisecond, give)
+		}
+		res, err := a.Execute(t.Context(), upTool, map[string]any{"a": files.URL})
+		if err != nil {
+			res = errorToolResult(err)
+		}
+		if text := fmt.Sprint(res.Content); !res.IsError || strings.Contains(text, "had waited 1s") != wait {
+			t.Errorf("wait = %v: %s", wait, text)
+		}
 	}
 }
 

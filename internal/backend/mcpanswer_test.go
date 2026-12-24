@@ -425,7 +425,7 @@ func TestMCPAdapter_RefusedCancellationKeepsTheSession(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			server := rfServer(rfSilent(), rfFirst)
-			host := newAnswerHost(t, newRFHost(t, false, server), "notifications/cancelled") //nolint:misspell // the name MCP gives the notice
+			host := newAnswerHost(t, newRFHost(t, false, server), mcpMethodCancelled)
 			host.set(answer)
 			withOther(t, server, host.entry(), func(tr *rfTracked) {
 				ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
@@ -737,6 +737,32 @@ func TestTakeAnswer_NotificationStream(t *testing.T) {
 		_ = resp.Body.Close()
 		if err != nil || string(got) != want {
 			t.Errorf("eventsOnly = %v: got %.100q, %v, want %.100q", eventsOnly, got, err, want)
+		}
+	}
+}
+
+// So is the JSON document in place of the stream a request asked for, once it
+// is read.
+func TestTakeAnswer_DocumentInPlaceOfTheStream(t *testing.T) {
+	for doc, want := range map[string]string{
+		"{}":         "{}",
+		manyValues(): string(errorDocument(json.RawMessage("7"), errAnswerTooManyValues)),
+	} {
+		req := callRequest(t, t.Context(), http.MethodPost)
+		req.Header.Set(mcpMethodHeader, mcpMethodListen)
+		body, end := io.Pipe()
+		resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{testHeaderContentType: {contentTypeJSON}}, Body: body}
+		if err := (&sessionTransport{}).takeAnswer(req, resp); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			_, _ = io.WriteString(end, doc)
+			_ = end.Close()
+		}()
+		got, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil || string(got) != want {
+			t.Errorf("got %.200q, %v, want %.200q", got, err, want)
 		}
 	}
 }

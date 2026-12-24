@@ -526,6 +526,18 @@ func TestSessionTransport_AnswersUnderWay(t *testing.T) {
 			}
 			go send(call)
 			synctest.Wait()
+			// http.Client follows a 302 with a GET that has no body.
+			first, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://backend.test", strings.NewReader(answer))
+			if err != nil {
+				t.Fatal(err)
+			}
+			redirected := first.Clone(t.Context())
+			redirected.Method, redirected.Body, redirected.GetBody, redirected.Response = http.MethodGet, nil, nil, &http.Response{Request: first}
+			if resp, err := transport.RoundTrip(redirected); err != nil || resp.StatusCode != http.StatusAccepted {
+				t.Errorf("a redirected answer: %+v, %v", resp, err)
+			} else {
+				_ = resp.Body.Close()
+			}
 			if got := sent.Load(); got != maxAnswersUnderWay+1 {
 				t.Errorf("%d requests under way, want %d answers and the call", got, maxAnswersUnderWay)
 			}
@@ -605,8 +617,21 @@ func TestMCPAdapter_PingRefusedAlone(t *testing.T) {
 
 // TestMCPAdapter_BrokenAnswerOverSSE pins that the session of a backend of
 // the older transport goes on when the connection breaks over which ToolMesh
-// answers a request of the server.
+// answers a request of the server, or leads to another host.
 func TestMCPAdapter_BrokenAnswerOverSSE(t *testing.T) {
+	t.Run("broken", func(t *testing.T) { testLostAnswerOverSSE(t, hangUp) })
+	t.Run("redirected", func(t *testing.T) {
+		testLostAnswerOverSSE(t, func(w http.ResponseWriter, _ *http.Request, _ json.RawMessage) {
+			w.Header().Set("Location", "https://login.example.test/")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		})
+	})
+}
+
+// testLostAnswerOverSSE is that test for a server that takes the answers of
+// ToolMesh with lose.
+func testLostAnswerOverSSE(t *testing.T, lose func(http.ResponseWriter, *http.Request, json.RawMessage)) {
+	t.Helper()
 	server := rfServer(rfSilent(), rfFirst)
 	const ask = "ask"
 	server.AddTool(&mcp.Tool{Name: ask, InputSchema: json.RawMessage(`{"type":"object"}`)}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -622,7 +647,7 @@ func TestMCPAdapter_BrokenAnswerOverSSE(t *testing.T) {
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		if r.Method == http.MethodPost && bytes.Contains(body, []byte(`"result"`)) {
 			broken.Add(1)
-			hangUp(w, r, nil)
+			lose(w, r, nil)
 			return
 		}
 		handler.ServeHTTP(w, r)
@@ -655,6 +680,70 @@ func TestMCPAdapter_RestOfAnAnswerTakesTooLong(t *testing.T) {
 	defer cancel()
 	go func() { _, _ = tr.Execute(ctx, rfLiveFirst, map[string]any{}) }()
 	rfEventually(t, "ToolMesh gives up waiting for the rest", func() bool { return ended.Load() > 0 })
+}
+
+// TestSessionTransport_LastTryForTheRest pins that the call fails, and not
+// the session, when the last request for the rest of its answer ends without
+// one. When the caller has given up, the SDK learns it.
+func TestSessionTransport_LastTryForTheRest(t *testing.T) {
+	for _, givenUp := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			transport := &sessionTransport{scope: t.Context(), timeout: time.Second, base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			})}
+			trace := &callTrace{id: json.RawMessage("7")}
+			ctx, cancel := context.WithCancel(context.WithValue(t.Context(), callTraceKey{}, trace))
+			defer cancel()
+			if givenUp {
+				time.AfterFunc(maxResumes*time.Second-time.Millisecond, cancel)
+			}
+			for try := 1; try <= maxResumes; try++ {
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://backend.test", http.NoBody)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set(lastEventHeader, "1")
+				resp, err := transport.RoundTrip(req)
+				if failed := err != nil; failed != (try < maxResumes || givenUp) {
+					t.Errorf("given up = %v, try %d: %v", givenUp, try, err)
+				}
+				if err != nil {
+					continue
+				}
+				got, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if want := string(errorEvent(trace.id, errNoRest)); string(got) != want {
+					t.Errorf("got %q, want %q", got, want)
+				}
+			}
+		})
+	}
+}
+
+// TestMCPAdapter_NoticeOfOwnPingRefused pins that a server which leaves the
+// pings of ToolMesh unanswered keeps its session when it also refuses the
+// notice that a ping was given up.
+func TestMCPAdapter_NoticeOfOwnPingRefused(t *testing.T) {
+	notices := newAnswerHost(t, newRFHost(t, false, rfServer(rfSilent(), rfFirst)), mcpMethodCancelled)
+	notices.set(always(http.StatusBadRequest, testTextPlain, "no"))
+	pings := newAnswerHost(t, notices.Config.Handler, mcpMethodPing)
+	pings.set(func(_ http.ResponseWriter, r *http.Request, _ json.RawMessage) { <-r.Context().Done() })
+	pace := rfPace()
+	pace.ping = 50 * time.Millisecond
+	tr := rfConnected(t, pace, pings.entry())
+	conn := tr.backends[rfLive]
+	session := tr.currentSession(conn)
+	for want := range int64(3) {
+		tr.wakeWatcher(conn)
+		rfEventually(t, "the server got the notice", func() bool { return notices.asked.Load() > want })
+	}
+	if _, err := tr.Execute(t.Context(), rfLiveFirst, map[string]any{}); err != nil {
+		t.Error(err)
+	}
+	if tr.currentSession(conn) != session {
+		t.Errorf("the session was replaced:\n%s", tr.logs.String())
+	}
 }
 
 // A call whose answer breaks off has the watcher ask the backend, like one

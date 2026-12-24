@@ -19,16 +19,20 @@ package gate
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/DunkelCloud/ToolMesh/internal/audit"
@@ -407,6 +411,10 @@ func (g *Gate) evalPolicy(p policy, gctx GateContext) ([]audit.PolicyModificatio
 	if err != nil {
 		return nil, err
 	}
+	if ctx.Err() != nil {
+		// The runtime is not interrupted in code of its own.
+		return nil, fmt.Errorf("gate policy %s: execution timeout exceeded", p.name)
+	}
 	afterParams, err := marshalForDiff(exported["params"])
 	if err != nil {
 		return nil, fmt.Errorf("snapshot params after %s: %w", p.name, err)
@@ -429,7 +437,10 @@ func (g *Gate) evalPolicy(p policy, gctx GateContext) ([]audit.PolicyModificatio
 		} else {
 			err = decodeChanged(afterResponseContent, &content)
 			// A block that was deleted leaves a hole, which is null in JSON.
-			content = slices.DeleteFunc(content, func(block any) bool { return block == nil })
+			if err == nil && slices.Contains(content, nil) {
+				content = slices.DeleteFunc(content, func(block any) bool { return block == nil })
+				afterResponseContent, err = marshalForDiff(content)
+			}
 		}
 		if err != nil {
 			return nil, fmt.Errorf("read response.content after %s: %w", p.name, err)
@@ -494,11 +505,11 @@ func (g *Gate) evalPolicy(p policy, gctx GateContext) ([]audit.PolicyModificatio
 }
 
 // A policy gets ctx as objects of its runtime, which take many times the
-// memory of their JSON. These are estimates of what they take, on the high
-// side: for a list or an object, and for each member.
+// memory of their JSON. These are estimates of what a run takes at its peak:
+// for a list or an object, and for each comma and colon in it.
 const (
-	ctxContainerBytes = 750
-	ctxMemberBytes    = 40
+	ctxContainerBytes = 1000
+	ctxMemberBytes    = 250
 )
 
 const (
@@ -573,12 +584,27 @@ func floatNumbers(v any) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if again, err := json.Marshal(f); err != nil || string(again) != v.String() {
+		if !isExactly(f, v.String()) {
 			return nil, fmt.Errorf("the number %s is not exact; use a string", v)
 		}
 		return f, nil
 	}
 	return v, nil
+}
+
+// isExactly reports whether f is the number that text, a JSON number of the
+// runtime, stands for: the shortest text of a float, or a BigInt with all of
+// its digits.
+func isExactly(f float64, text string) bool {
+	if again, err := json.Marshal(f); err == nil && string(again) == text {
+		return true
+	}
+	whole, ok := new(big.Int).SetString(text, 10)
+	if !ok {
+		return false
+	}
+	exact, _ := big.NewFloat(f).Int(nil)
+	return exact.Cmp(whole) == 0
 }
 
 // exportCtx returns the post-run ctx object as a map, or an empty map when
@@ -613,7 +639,7 @@ func nativeValue(vm *goja.Runtime, v any) goja.Value {
 	switch v := v.(type) {
 	case map[string]any:
 		obj := vm.NewObject()
-		for _, key := range slices.Sorted(maps.Keys(v)) {
+		for _, key := range slices.SortedFunc(maps.Keys(v), byProperty) {
 			// Defined, not set: "__proto__" is a key like any other here.
 			_ = obj.DefineDataProperty(key, nativeValue(vm, v[key]), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
 		}
@@ -627,6 +653,35 @@ func nativeValue(vm *goja.Runtime, v any) goja.Value {
 	default:
 		return vm.ToValue(v)
 	}
+}
+
+// byProperty is the order JavaScript has for the properties of an object:
+// first those that are indexes, as numbers, then the others, here as text.
+// The runtime brings them into it when it lists them, which takes time
+// quadratic to the number of indexes that are out of place.
+func byProperty(a, b string) int {
+	i, aIndex := propertyIndex(a)
+	j, bIndex := propertyIndex(b)
+	switch {
+	case aIndex && bIndex:
+		return cmp.Compare(i, j)
+	case aIndex:
+		return -1
+	case bIndex:
+		return 1
+	default:
+		return cmp.Compare(a, b)
+	}
+}
+
+// propertyIndex returns the index a property name is, such as "0" or "17",
+// but not "01".
+func propertyIndex(name string) (index uint64, ok bool) {
+	if name == "" || name[0] < '0' || name[0] > '9' {
+		return 0, false
+	}
+	index, err := strconv.ParseUint(name, 10, 32)
+	return index, err == nil && index < math.MaxUint32 && (len(name) == 1 || name[0] != '0')
 }
 
 // contentAfter returns ctx.response.content as a policy left it. One that sets

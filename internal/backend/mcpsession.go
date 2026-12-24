@@ -51,8 +51,12 @@ const (
 	mcpMethodListen = "subscriptions/listen"
 )
 
-// mcpMethodPing is the method that asks whether the other side answers.
-const mcpMethodPing = "ping"
+// mcpMethodPing is the method that asks whether the other side answers, and
+// mcpMethodCancelled that of the notice that a request was given up.
+const (
+	mcpMethodPing      = "ping"
+	mcpMethodCancelled = "notifications/cancelled" //nolint:misspell // the name MCP gives the notice
+)
 
 // sessionScope is the context of one connection to a backend.
 type sessionScope struct {
@@ -204,10 +208,13 @@ func (t *sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		cancel context.CancelFunc
 		first  = firstRequest(req)
 	)
-	_, _, answer := messageOf(first)
+	id, method, answer := messageOf(first)
 	if answer && t.answering.Add(1) > maxAnswersUnderWay {
 		t.answering.Add(-1)
-		_ = req.Body.Close()
+		if req.Body != nil {
+			// A redirect can have made it a GET without one.
+			_ = req.Body.Close()
+		}
 		return accepted(req), nil
 	}
 	if t.timeout > 0 && (isResume(first) || !isNotificationStream(first)) {
@@ -244,12 +251,12 @@ func (t *sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	resp, err := t.base.RoundTrip(req.WithContext(ctx))
 	if err != nil {
 		t.note(req, 0)
-		if last && ctx.Err() == nil {
+		if last && req.Context().Err() == nil && t.scope.Err() == nil {
 			release()
 			return noRest(req, trace), nil
 		}
 		release()
-		if t.eventsOnly && (trace != nil || answer) {
+		if t.eventsOnly && (trace != nil || isUnawaited(trace, id, method, answer)) {
 			// The other transport marks these errors itself.
 			err = fmt.Errorf("%w: %w", errCallCutOff, err)
 		}

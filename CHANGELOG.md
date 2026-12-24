@@ -30,8 +30,12 @@ for the full narrative and details.
   backend. Both count as `access: write` and belong to no backend: callers
   with `all_tools`, `access: [write]` or a grant that names the tools may
   call them, others may not any more, such as plan `free` of the preset
-  `team` or a caller whose grants only list backends. The audit entry of
-  `upload_file` names the host of the URL and leaves its query out. See
+  `team` or a caller whose grants only list backends. With an own OpenFGA
+  server the store needs `can_execute` on `tool:upload_file` and
+  `tool:create_upload_url`. The policies decide about every redirect of
+  `upload_file` too. Its audit entry names the hosts of the URL and of the
+  redirects and leaves the query out. Scripts reach both tools as
+  `toolmesh.upload_file()` and `toolmesh.create_upload_url()`. See
   [Rights of the file tools](docs/configuration.md#rights-of-the-file-tools).
 - A credential that an API quotes in its answer no longer reaches the
   caller: ToolMesh replaces what it sent with the call by `[REDACTED]` in

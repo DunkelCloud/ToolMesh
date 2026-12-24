@@ -105,10 +105,15 @@ func (e *Executor) SetCallWatcher(w CallWatcher) { e.watcher = w }
 func (e *Executor) RecordPolicySnapshots() { e.policySnapshots = true }
 
 // recordedModifications is the modifications as an audit entry holds them.
-func (e *Executor) recordedModifications(mods []audit.PolicyModification) []audit.PolicyModification {
+func (e *Executor) recordedModifications(mods []audit.PolicyModification, builtin *BuiltinTool) []audit.PolicyModification {
 	out := make([]audit.PolicyModification, len(mods))
 	for i, mod := range mods {
-		out[i] = mod.Recorded(e.policySnapshots)
+		if builtin != nil && mod.Target == audit.ModificationTargetParams {
+			mod.Before, mod.After = builtin.shownRaw(mod.Before), builtin.shownRaw(mod.After)
+		}
+		// The answer of a built-in tool may hold a credential of the caller,
+		// such as an upload URL.
+		out[i] = mod.Recorded(e.policySnapshots && builtin == nil)
 	}
 	return out
 }
@@ -297,6 +302,10 @@ func (e *Executor) execute(ctx context.Context, req ExecuteToolRequest, builtin 
 	// The routed backend is resolved once as well. A built-in tool states its
 	// class itself and has no backend.
 	toolAccess, routed, audited := "", "", auditBackendBuiltin
+	if req.Params == nil {
+		// A policy reads ctx.params.<name>, which null has not.
+		req.Params = map[string]any{}
+	}
 	if builtin != nil {
 		toolAccess = builtin.Access
 	} else {
@@ -469,7 +478,7 @@ func (e *Executor) execute(ctx context.Context, req ExecuteToolRequest, builtin 
 			return backend.RefusalResult(toolerr.CodeGateRejected, traceID, msg), nil
 		}
 		if len(pre.Modifications) > 0 {
-			entry.Modifications = append(entry.Modifications, e.recordedModifications(pre.Modifications)...)
+			entry.Modifications = append(entry.Modifications, e.recordedModifications(pre.Modifications, builtin)...)
 			if builtin != nil {
 				// What the entry says about the call holds for the
 				// arguments the tool gets.
@@ -503,6 +512,7 @@ func (e *Executor) execute(ctx context.Context, req ExecuteToolRequest, builtin 
 	var err error
 	if builtin != nil {
 		result, err = builtin.Run(execCtx, req.Params)
+		auditResult(&entry, result)
 	} else {
 		result, err = e.backend.Execute(execCtx, req.ToolName, req.Params)
 	}
@@ -572,7 +582,7 @@ func (e *Executor) execute(ctx context.Context, req ExecuteToolRequest, builtin 
 				fmt.Sprintf("Gate rejected (post-execution): %s", err)), nil
 		}
 		if len(post.Modifications) > 0 {
-			entry.Modifications = append(entry.Modifications, e.recordedModifications(post.Modifications)...)
+			entry.Modifications = append(entry.Modifications, e.recordedModifications(post.Modifications, builtin)...)
 		}
 		e.logger.DebugContext(ctx, "gate post-execution passed", "tool", req.ToolName)
 	}
@@ -637,16 +647,21 @@ func callFailure(traceID string, err error) *toolerr.Error {
 // toolName is the canonical "<backend>_<tool>" name so it matches the
 // authorization object and gate classification used on the direct path.
 func (e *Executor) CheckChild(ctx context.Context, toolName string, params map[string]any) error {
+	return e.check(ctx, toolName, e.routedBackend(toolName), e.lookupToolAccess(toolName), params)
+}
+
+// check authorizes and pre-gates a call that a running call makes, of a tool
+// of routed, "" for a built-in tool.
+func (e *Executor) check(ctx context.Context, toolName, routed, toolAccess string, params map[string]any) error {
 	uc := userctx.FromContext(ctx)
 	if uc == nil {
 		return fmt.Errorf("no user context for child tool %s", toolName)
 	}
 
-	toolAccess := e.lookupToolAccess(toolName)
 	holding := e.heldKits(ctx, uc)
 	var kit string
 	if e.authorizer != nil {
-		authzReq := authzRequest(uc, toolName, e.routedBackend(toolName), toolAccess, holding)
+		authzReq := authzRequest(uc, toolName, routed, toolAccess, holding)
 		allowed, err := e.authorizer.Check(ctx, authzReq)
 		if err != nil {
 			return toolerr.WithClass(toolerr.ClassPolicy, fmt.Errorf("authz check failed for child tool %s: %w", toolName, err))

@@ -67,7 +67,7 @@ func rightsToolDefinition() ToolDefinition {
 	return ToolDefinition{
 		Name: toolTellMeMyRights,
 		Description: "Tells you what you may do in ToolMesh. Information only: every call is still checked when it runs. " +
-			"Without arguments: per backend, how many tools you may call and how many a kit would add. " +
+			"Without arguments: per backend, how many tools you may call and how many a kit would add, and the verdict for upload_file and create_upload_url. " +
 			"backend:\"<name>\": the verdict for each tool of one backend. " +
 			"tools:[...]: preflight. Pass every tool your task will need and get one verdict per tool (allowed; escalatable, with the kits that would allow it; denied) " +
 			"plus the smallest set of kits that covers everything escalatable. " +
@@ -434,6 +434,17 @@ func (h *Handler) overviewRights(ctx context.Context, uc *userctx.UserContext, a
 			}
 			kitsUsed[k] = true
 		}
+	}
+	// The file broker's tools belong to no backend: each has its verdict.
+	for _, r := range h.executor.AssessTools(ctx, uc, h.fileTools(), true) {
+		if !visible(r) {
+			continue
+		}
+		rt := toRightsTool(r.Tool, r)
+		for _, k := range rt.Kits {
+			kitsUsed[k] = true
+		}
+		answer.Tools = append(answer.Tools, rt)
 	}
 	for _, b := range byBackend {
 		slices.Sort(b.Kits)

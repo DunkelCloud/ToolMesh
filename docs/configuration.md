@@ -1045,6 +1045,12 @@ and reports it in the security-posture summary on every start: every
 authenticated caller may still call every tool. The record stays until you set
 `TOOLMESH_AUTHZ_PRESET` or write a grants file.
 
+An installation that ran with its own OpenFGA server
+(`TOOLMESH_AUTHZ_MODE=external`) had authorization. Versions after 0.7.0
+record that in the data directory (`.authz-bootstrap`), so that a later change
+to the embedded engine is no upgrade. For one that ran up to 0.7.0 only, set
+`TOOLMESH_AUTHZ_PRESET` with the change.
+
 An installation whose callers only ever used API keys and whose audit trail
 goes to the log has neither file. It starts with the
 [default preset](#presets), so callers from `apikeys.yaml` get the rights of
@@ -1095,7 +1101,8 @@ Next to `discover_tools` and `execute_code`, ToolMesh lists the meta-tool
 every call is checked again when it runs.
 
 - Without arguments: per backend, how many tools the caller may call, how
-  many a kit would add, and which kits.
+  many a kit would add, and which kits; for `upload_file` and
+  `create_upload_url`, which belong to no backend, the verdict.
 - `backend: "<name>"`: the verdict for each tool of that backend.
 - `tools: [...]`, the preflight (at most 500 tools): one verdict per tool,
   `allowed`, `escalatable` with the kits that would allow it, or `denied`,
@@ -2109,7 +2116,7 @@ A `ToolError` is an `Error` (`e instanceof ToolError` holds, and so does
 | `message` | What failed, as text. Starts with the call: `toolmesh.<tool> failed: ...`. Cut after 4096 bytes; the response lists the whole error result |
 | `tool` | Canonical name of the tool, `<backend>_<tool>` |
 | `backend` | Name of the backend that owns the tool; empty for a built-in tool such as `request_grant` |
-| `trace_id` | ID of the call in the log and in the audit trail. Empty when the call failed before it was recorded (arguments that could not be coerced) and for a built-in tool other than `create_upload_url` |
+| `trace_id` | ID of the call in the log and in the audit trail. Empty when the call failed before it was recorded (arguments that could not be coerced) and for a built-in tool other than `upload_file` and `create_upload_url` |
 | `code` | What kind of failure it is, see the next table |
 | `http_status` | The status the API answered with. Only for an API's answer |
 | `provider_code` | The API's own error code (`errors.code_path` of the DADL). Only when the API gave one |
@@ -2227,7 +2234,7 @@ The two quota limits must be plain integers of bytes, `0` or more, and the file 
 
 `upload_file` requests a URL that the caller chooses, and both it and `create_upload_url` store a file. They therefore go through the same steps as the tools of a backend: [authorization](#authorization), the [gate policies](#gate-policies) in both phases, and the audit trail.
 
-- **Grants.** Both count as `access: write` and belong to no backend. A caller with `all_tools`, with `access: [write]` or with the tool by name may call them; a grant on `backends` does not cover them. With the preset `team`, plan `free` may not. `tools/list` shows them only to callers who may call them. To give them to everyone:
+- **Grants.** Both count as `access: write` and belong to no backend. A caller with `all_tools`, with `access: [write]` or with the tool by name may call them; a grant on `backends` does not cover them. With the preset `team`, plan `free` may not. `tools/list` shows them only to callers who may call them. `tell_me_my_rights` names the kits that would add them. To give them to everyone:
 
   ```yaml
   grants:
@@ -2236,9 +2243,10 @@ The two quota limits must be plain integers of bytes, `0` or more, and the file 
   ```
 
   With an own OpenFGA server (`TOOLMESH_AUTHZ_MODE=external`) the store needs `can_execute` on `tool:upload_file` and `tool:create_upload_url`.
-- **Policies.** `ctx.tool` is `upload_file` or `create_upload_url` and `ctx.toolAccess` is `write`. `ctx.params.url` is the whole URL, so a policy can limit the hosts `upload_file` may reach:
+- **Policies.** `ctx.tool` is `upload_file` or `create_upload_url` and `ctx.toolAccess` is `write`. `ctx.params.url` is the whole URL, so a policy can limit the hosts `upload_file` may reach. When a server answers with a redirect, the policies are asked again with the URL it leads to, and a policy that refuses or changes that URL ends the call. A kit that covers `upload_file` replaces the policies as for any tool; the directive in the first line keeps this one in force:
 
   ```javascript
+  // toolmesh: enforce-with-kit
   if (ctx.phase === "pre" && ctx.tool === "upload_file" && ctx.params.url) {
     if (!/^https:\/\/([a-z0-9-]+\.)*example\.com\//i.test(ctx.params.url)) {
       throw "upload_file may only fetch from example.com";
@@ -2246,7 +2254,7 @@ The two quota limits must be plain integers of bytes, `0` or more, and the file 
   }
   ```
 
-- **Audit.** Every call has an entry, also one that was refused or whose fetch failed, with `toolmesh` as the backend. For `upload_file` the metadata names the host of the URL (`url_host`), and the URL is recorded without userinfo, query and fragment, which often carry a credential.
+- **Audit.** Every call has an entry, also one that was refused or whose fetch failed, with `toolmesh` as the backend. For `upload_file` the metadata names the host of the URL (`url_host`) and those that redirects led to (`redirect_hosts`), and the URL is recorded without userinfo, query and fragment, which often carry a credential.
 - **`POST /files/upload`** is no tool: every authenticated caller may store a file of its own there, within the quota. ToolMesh requests nothing for it.
 
 ### File handles in tool arguments

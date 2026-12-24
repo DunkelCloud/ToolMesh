@@ -15,10 +15,14 @@
 package executor
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 
 	"github.com/DunkelCloud/ToolMesh/internal/audit"
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
+	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 )
 
 const (
@@ -38,7 +42,9 @@ type BuiltinTool struct {
 	Name string
 	// Access is the access classification the tool counts under.
 	Access string
-	// Run does the work, with the arguments as the policies left them.
+	// Run does the work, with the arguments as the policies left them. The
+	// strings of a map[string]string under MetadataKeyAudit in the metadata
+	// of its result go into the metadata of the audit entry.
 	Run func(ctx context.Context, params map[string]any) (*backend.ToolResult, error)
 	// Audit returns the arguments as the audit entry shows them, and
 	// metadata of the entry. nil: as for the tool of a backend.
@@ -59,6 +65,43 @@ func (e *Executor) ExecuteBuiltin(ctx context.Context, tool *BuiltinTool, params
 	return e.execute(ctx, ExecuteToolRequest{ToolName: tool.Name, Params: params}, tool)
 }
 
+// MetadataKeyAudit is the key under which the result of a built-in tool
+// carries what its audit entry records about the run. The caller does not
+// get it.
+const MetadataKeyAudit = "audit"
+
+// auditResult moves what a built-in tool records about its run from the
+// result to the audit entry.
+func auditResult(entry *audit.AuditEntry, result *backend.ToolResult) {
+	if result == nil {
+		return
+	}
+	recorded, _ := result.Metadata[MetadataKeyAudit].(map[string]string)
+	delete(result.Metadata, MetadataKeyAudit)
+	for key, value := range recorded {
+		addMetadata(entry, key, value)
+	}
+}
+
+// CheckBuiltin checks other arguments for a call of a built-in tool that
+// runs: upload_file asks for the URL that a redirect leads to. As before the
+// call, the caller needs the right to the tool, and the pre-execution
+// policies see the arguments. A policy that would change them refuses them
+// here, as the tool cannot follow.
+func (e *Executor) CheckBuiltin(ctx context.Context, tool *BuiltinTool, params map[string]any) error {
+	before, err := json.Marshal(params)
+	if err != nil {
+		return fmt.Errorf("check %s: %w", tool.Name, err)
+	}
+	if err := e.check(ctx, tool.Name, "", tool.Access, params); err != nil {
+		return err
+	}
+	if after, err := json.Marshal(params); err != nil || !bytes.Equal(before, after) {
+		return toolerr.New(toolerr.CodeGateRejected, "a policy changes the arguments")
+	}
+	return nil
+}
+
 // auditParams sets the arguments of the audit entry within limit, and for a
 // built-in tool the metadata that describes them.
 func auditParams(entry *audit.AuditEntry, builtin *BuiltinTool, params map[string]any, limit audit.ParamLimit) {
@@ -71,4 +114,22 @@ func auditParams(entry *audit.AuditEntry, builtin *BuiltinTool, params map[strin
 	for key, value := range metadata {
 		addMetadata(entry, key, value)
 	}
+}
+
+// shownRaw returns arguments given as JSON as the audit entry shows them,
+// nothing for ones that cannot be read.
+func (t *BuiltinTool) shownRaw(raw json.RawMessage) json.RawMessage {
+	if t.Audit == nil {
+		return raw
+	}
+	var params map[string]any
+	if err := json.Unmarshal(raw, &params); err != nil {
+		return nil
+	}
+	shown, _ := t.Audit(params)
+	out, err := json.Marshal(shown)
+	if err != nil {
+		return nil
+	}
+	return out
 }

@@ -904,13 +904,21 @@ func (h *Handler) BuildToolList(ctx context.Context) ([]ToolDefinition, error) {
 	return tools, nil
 }
 
+// listAuthzTimeout bounds the authorization checks for the file broker's
+// tools in tools/list.
+const listAuthzTimeout = 5 * time.Second
+
 // fileToolDefinitions returns the definitions of the file broker's tools
 // that the caller may call, as promotedToolDefinitions does for those of
 // backends.
 func (h *Handler) fileToolDefinitions(ctx context.Context) []ToolDefinition {
 	tools := h.fileTools()
 	if uc := userctx.FromContext(ctx); uc != nil && h.executor != nil && len(tools) > 0 {
-		tools = h.executor.FilterAuthorizedTools(ctx, uc, tools)
+		// An authorization server that does not answer must not hold up the
+		// list for long: it then lacks these tools.
+		checkCtx, cancel := context.WithTimeout(ctx, listAuthzTimeout)
+		defer cancel()
+		tools = h.executor.FilterAuthorizedTools(checkCtx, uc, tools)
 	}
 	out := make([]ToolDefinition, 0, len(tools))
 	for _, t := range tools {

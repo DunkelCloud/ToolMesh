@@ -523,7 +523,7 @@ func TestRefresh_ExpiredRefreshTokenRefused(t *testing.T) {
 				}
 			}
 			left := func(ti *auth.TokenInfo) bool {
-				return slices.ContainsFunc(keys(ti), ts.redis.Exists)
+				return slices.ContainsFunc(keys(ti), func(key string) bool { return redisHolds(ts.redis, key) })
 			}
 			return plant, left
 		}},

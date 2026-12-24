@@ -452,7 +452,8 @@ func main() {
 
 	var tokenStore auth.TokenStore = fileStore
 	var rateLimiter *auth.DCRRateLimiter
-	var redisClient *redis.Client // nil unless Redis is connected
+	var redisClient *redis.Client    // nil unless Redis is connected
+	var unreachedRedis *redis.Client // the client of a Redis that did not answer
 
 	if cfg.RedisURL != "" && cfg.RedisURL != "none" {
 		redisOpts, err := redis.ParseURL(cfg.RedisURL)
@@ -468,6 +469,7 @@ func main() {
 				// start. The file store keeps a record of the ones revoked
 				// or spent from now on, for the start that reaches Redis.
 				fileStore.RememberRemovals()
+				unreachedRedis = rdb
 			} else {
 				logger.Info("Redis connected, using hybrid token store")
 				redisStore := auth.NewRedisTokenStore(rdb)
@@ -556,18 +558,15 @@ func main() {
 	go authReload.run(ctx, authReloadInterval)
 
 	// Kit grants (embedded authorization only, where kits exist): requests
-	// and grants live in Redis when it is connected, so that they survive a
+	// and grants live in Redis when there is one, so that they survive a
 	// restart and are shared between instances, otherwise in process memory.
 	var grantService *grants.Service
 	if authzEngine.embedded != nil {
-		var grantStore grants.Store = grants.NewMemoryStore()
-		grantStoreName := "process-local"
+		grantStore, grantStoreName := newGrantStore(ctx, cfg, redisClient, unreachedRedis, logger)
 		// Refused signatures on the approval page are counted like failed
 		// logins, in a namespace of their own and shared through Redis.
 		var approvalThrottle *auth.LoginThrottle
 		if redisClient != nil {
-			grantStore = grants.NewRedisStore(redisClient)
-			grantStoreName = "redis"
 			approvalThrottle = auth.NewLoginThrottle(grants.ApprovalThrottleConfig, redisClient, logger)
 		}
 		// Links to the approval page need the address approvers reach this
@@ -1319,4 +1318,18 @@ func loadUnits(ctx context.Context, unitsDir, dadlDir string, creds credentials.
 		logger.Info("unit loaded", "name", name, "dir", d)
 	}
 	return units, adapters
+}
+
+// newGrantStore returns the store for kit requests and grants, and its name
+// for the log. A Redis the operator named is used or waited for, never
+// replaced by process memory: a grant it holds could not be revoked then.
+func newGrantStore(ctx context.Context, cfg *config.Config, connected, unreached *redis.Client, logger *slog.Logger) (store grants.Store, name string) {
+	switch {
+	case connected != nil:
+		return grants.NewRedisStore(connected), "redis"
+	case cfg.RedisNamed():
+		logger.Warn("kits cannot be requested, granted or revoked until Redis answers; REDIS_URL=none keeps them in process memory instead")
+		return grants.AwaitRedis(ctx, unreached, logger), "redis, not reached yet"
+	}
+	return grants.NewMemoryStore(), "process-local"
 }

@@ -127,6 +127,8 @@ func (s *Service) handleApprovePage(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, ErrNotFound):
 			status = http.StatusNotFound
 			data.Summary = "This request is no longer pending: it lapsed or was decided."
+		case errors.Is(err, ErrUnavailable):
+			status = http.StatusServiceUnavailable
 		default:
 			s.logger.ErrorContext(r.Context(), "approval page: grant store failed", "error", err)
 			status = http.StatusInternalServerError

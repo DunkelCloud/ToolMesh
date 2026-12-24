@@ -366,8 +366,11 @@ func (s *FileTokenStore) removeAccess(accessToken string, remember bool) *TokenI
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ti := s.accessTokens[accessToken]
+	if ti == nil {
+		return nil
+	}
 	delete(s.accessTokens, accessToken)
-	if ti != nil && (remember || s.restoredStandaloneLocked(accessToken)) {
+	if remember || s.restoredStandaloneLocked(accessToken) {
 		s.removed.mark(removedAccess, accessToken, ti.ExpiresAt, time.Now())
 	}
 	delete(s.fromDisk, accessToken)
@@ -450,7 +453,8 @@ func (s *FileTokenStore) isRemoved(kind removedKind, token string) bool {
 // its data, so tokens stored in the file store are immediately available
 // in the primary store without waiting for a read-through fallback.
 // Refresh tokens that have expired but were not cleaned up yet are not
-// copied, so a restart cannot bring one back. Removals that dst was not told
+// copied, so a restart cannot bring one back; neither is a token that
+// another instance revoked or used, which is dropped here as well. Removals that dst was not told
 // about while it was unreachable are applied to it, so a token revoked or
 // spent during an outage does not come back with dst either. From then on
 // Cleanup keeps dst told about removals.
@@ -481,12 +485,16 @@ func (s *FileTokenStore) WarmUp(ctx context.Context, dst TokenStore) {
 		}
 	}
 	for _, t := range tokens {
-		if err := dst.SaveToken(ctx, t); err != nil {
+		if err := dst.SaveToken(ctx, t); errors.Is(err, errRemoved) {
+			s.removeAccess(t.AccessToken, false)
+		} else if err != nil {
 			slog.Warn("warm-up: failed to copy access token to primary store", "error", err)
 		}
 	}
 	for _, t := range refreshTokens {
-		if err := dst.SaveRefreshToken(ctx, t); err != nil {
+		if err := dst.SaveRefreshToken(ctx, t); errors.Is(err, errRemoved) {
+			s.removeRefresh(t.RefreshToken, false)
+		} else if err != nil {
 			slog.Warn("warm-up: failed to copy refresh token to primary store", "error", err)
 		}
 	}

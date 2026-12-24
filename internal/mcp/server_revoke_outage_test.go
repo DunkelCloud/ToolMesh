@@ -89,7 +89,65 @@ func TestRevoke_HoldsAfterRedisOutage(t *testing.T) {
 	if _, err := store.ConsumeRefreshToken(ctx, ti.RefreshToken); !errors.Is(err, auth.ErrNotFound) {
 		t.Errorf("the revoked refresh token is honored again after the outage: %v", err)
 	}
-	if mr.Exists(accessKey) || mr.Exists(refreshKey) {
+	if redisHolds(mr, accessKey) || redisHolds(mr, refreshKey) {
 		t.Error("Redis still holds a revoked token after it was presented")
+	}
+}
+
+// redisHolds reports whether Redis has a token or code under key, and not
+// only the mark that it was removed.
+func redisHolds(mr *miniredis.Miniredis, key string) bool {
+	val, err := mr.Get(key)
+	return err == nil && strings.HasPrefix(val, "{")
+}
+
+// TestRevoke_HoldsAtEveryInstance pins a revocation that a load balancer
+// sends to another instance than the one that issued the token.
+func TestRevoke_HoldsAtEveryInstance(t *testing.T) {
+	mr := miniredis.RunT(t)
+	instance := func() (auth.TokenStore, http.Handler) {
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		t.Cleanup(func() { _ = rdb.Close() })
+		file, err := auth.NewFileTokenStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := auth.NewHybridTokenStore(auth.NewRedisTokenStore(rdb), file)
+		mb := &mockTestBackend{}
+		handler := NewHandler(executor.New(nil, nil, mb, nil, nil, time.Minute, logger, nil, nil), mb, nil, "", nil, logger, false)
+		mux := http.NewServeMux()
+		NewServer(handler, loginTestConfig(), logger, store, nil, nil, auth.NewLocalDCRRateLimiter(), nil, nil).SetupRoutes(mux)
+		return store, mux
+	}
+	issuer, _ := instance()
+	_, other := instance()
+
+	now := time.Now()
+	for _, byRefresh := range []bool{false, true} {
+		ti := &auth.TokenInfo{
+			AccessToken: generateID(), RefreshToken: generateID(), ClientID: "c1", UserID: testLoginOwner,
+			ExpiresAt: now.Add(time.Hour), RefreshExpiresAt: now.Add(24 * time.Hour),
+		}
+		if err := errors.Join(issuer.SaveToken(t.Context(), ti), issuer.SaveRefreshToken(t.Context(), ti)); err != nil {
+			t.Fatal(err)
+		}
+		token := ti.AccessToken
+		if byRefresh {
+			token = ti.RefreshToken
+		}
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, pathRevoke, strings.NewReader(url.Values{oauthRevokeToken: {token}}.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		other.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("revoke: %d", w.Code)
+		}
+		if _, err := issuer.GetToken(t.Context(), ti.AccessToken); !errors.Is(err, auth.ErrNotFound) {
+			t.Errorf("by refresh token %v: the issuer honors the revoked access token: %v", byRefresh, err)
+		}
+		if _, err := issuer.ConsumeRefreshToken(t.Context(), ti.RefreshToken); !errors.Is(err, auth.ErrNotFound) {
+			t.Errorf("by refresh token %v: the issuer honors the revoked refresh token: %v", byRefresh, err)
+		}
 	}
 }

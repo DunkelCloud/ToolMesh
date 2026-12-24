@@ -137,8 +137,8 @@ func (s *Service) ApproveSigned(ctx context.Context, id string, sa SignedApprova
 			err = invalidf("the signature does not approve this request: %s", verr)
 		}
 	}
-	if errors.Is(err, ErrNotFound) {
-		return Grant{}, err
+	if err != nil && !errors.Is(err, ErrInvalid) && !errors.Is(err, ErrForbidden) {
+		return Grant{}, err // no such request, or a store that failed
 	}
 	if err != nil {
 		entry := s.entry(auditApprove, start, Grant{ID: id})

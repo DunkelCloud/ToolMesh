@@ -444,7 +444,7 @@ An access token lives one hour, a refresh token seven days; every refresh issues
 - **Ending every session.** Clear the stored tokens while ToolMesh is stopped:
   - **Without Redis:** delete `oauth-state.json` in the data directory (`TOOLMESH_DATA_DIR`). It also holds the registered OAuth clients, so clients register again and every user signs in again.
   - **With Redis:** delete both the Redis keys `oauth:token:*` and `oauth:refresh:*` (for example `redis-cli --scan --pattern 'oauth:token:*' | xargs -r redis-cli del`, and the same for `oauth:refresh:*`; with the shipped Compose file, run `keydb-cli` inside the `keydb` service) and `oauth-state.json` in the data directory. Clearing only one of them is not enough: at startup ToolMesh copies the tokens from `oauth-state.json` back into Redis, and while running it reads Redis first. The registered clients stay in Redis and are written back to the file.
-- **Revocation.** `POST /revoke` ([RFC 7009](https://www.rfc-editor.org/rfc/rfc7009)) takes `token=<access or refresh token>` and revokes both tokens of the pair. It answers `200` also for an unknown token. Holding a token is enough to revoke it; the metadata advertises the endpoint as `revocation_endpoint`. Because the endpoint takes no credential, it answers one client address (an IPv6 address counts as its /64) at most 60 times a minute; further requests get `429` with `Retry-After`, unless the token is one the instance holds, which is revoked whatever the count. The count lives in Redis when it is connected, and in process memory otherwise and while Redis cannot be reached. A revocation holds through an outage of Redis: when a token is revoked, or a refresh token or authorization code is used, while Redis cannot be reached, ToolMesh notes it in `oauth-state.json`, does not honor the copy Redis kept once Redis answers again, and removes that copy within half a minute, or at the next start. The same holds when ToolMesh was started while Redis did not answer and runs on its file store alone until the next start. Logins, token refreshes and client registrations keep working during the outage: what is written then is kept in `oauth-state.json` and found there afterwards. A Redis that accepts connections but does not answer is left alone for five seconds after a call to it timed out, so a request waits for it once and not for every call it makes. All this covers the tokens an instance holds in its own `oauth-state.json`.
+- **Revocation.** `POST /revoke` ([RFC 7009](https://www.rfc-editor.org/rfc/rfc7009)) takes `token=<access or refresh token>` and revokes both tokens of the pair. It answers `200` also for an unknown token. Holding a token is enough to revoke it; the metadata advertises the endpoint as `revocation_endpoint`. Because the endpoint takes no credential, it answers one client address (an IPv6 address counts as its /64) at most 60 times a minute; further requests get `429` with `Retry-After`, unless the token is one the instance holds, which is revoked whatever the count. The count lives in Redis when it is connected, and in process memory otherwise and while Redis cannot be reached. A revocation holds through an outage of Redis: when a token is revoked, or a refresh token or authorization code is used, while Redis cannot be reached, ToolMesh notes it in `oauth-state.json`, does not honor the copy Redis kept once Redis answers again, and removes that copy within half a minute, or at the next start. The same holds when ToolMesh was started while Redis did not answer and runs on its file store alone until the next start. Logins, token refreshes and client registrations keep working during the outage: what is written then is kept in `oauth-state.json` and found there afterwards. A Redis that accepts connections but does not answer is left alone for five seconds after a call to it timed out, so a request waits for it once and not for every call it makes. All this covers the tokens an instance holds in its own `oauth-state.json`. With **several instances** on one Redis, a token revoked or used at one instance is refused at every other: Redis keeps a mark in its place (a value that starts with `removed:`) for as long as the token would have lived, and an instance that finds it drops its own copy. That takes a Redis that answers and keeps its data: while an instance cannot reach Redis, and after Redis has lost its data, it does not learn what was revoked at another instance and honors its own copy until the token expires.
 
 Registrations are limited to 5 per hour from one client address (an IPv6 address counts as its /64). The counters live in Redis, so the limit holds across replicas. Without Redis they live in process memory and the limit applies per process, which the startup log reports as `dynamic client registration (/register) is rate-limited per process`. When Redis cannot be reached for a check, the count in process memory decides, which includes the registrations this process has seen in the current hour: an outage of Redis neither stops new connections nor lifts the limit. Each such registration is logged at `WARN` as `dcr rate limit: redis unavailable, registrations counted in process memory` with `error` and `remote`.
 
@@ -802,9 +802,17 @@ over a part as over a kit.
 
 **Where grants live.** In Redis when ToolMesh is connected to one
 ([`REDIS_URL`](#redis)): requests and grants survive a restart and are shared
-between instances. Otherwise in process memory: a restart ends all requests
+between instances. Without one (`REDIS_URL=none`, or no `REDIS_URL` and no
+Redis on the same host) in process memory: a restart ends all requests
 and grants, and every caller is back to its steady-state rights. A store that
 fails is logged and contributes no kits.
+
+When `REDIS_URL` names a Redis that does not answer at the start, kits are not
+available until it does: a request, an approval, a denial and a revocation
+fail, on the approver API with `503`, and nobody holds a kit. Redis may hold
+grants from before, and a revocation that found nothing to revoke would let
+them come back. ToolMesh tries every 5 seconds and logs `Redis reached, kits
+can be requested and granted`.
 
 **Audit.** Every request, approval, denial and revocation is recorded, with
 backend `toolmesh` and the tool `request_grant`, `grant_approve`,
@@ -1259,7 +1267,7 @@ a kit that covers the tool, which is how `tell_me_my_rights` tells
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `REDIS_URL` | `redis://keydb:6379/0` | KeyDB/Redis connection URL (Docker Compose service name: `keydb`). Also holds kit requests and grants (see [Granting kits](#granting-kits)) |
+| `REDIS_URL` | `redis://keydb:6379/0` | KeyDB/Redis connection URL (Docker Compose service name: `keydb`). Also holds kit requests and grants (see [Granting kits](#granting-kits)). `none` runs ToolMesh without Redis; when the variable is not set, ToolMesh tries `redis://localhost:6379/0` |
 
 ## Credential Store
 

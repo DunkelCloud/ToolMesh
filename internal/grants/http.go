@@ -200,6 +200,8 @@ func (s *Service) fail(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, ErrInvalid):
 		writeError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, ErrUnavailable):
+		writeError(w, http.StatusServiceUnavailable, err.Error())
 	default:
 		s.logger.ErrorContext(r.Context(), "grant API failed", "path", r.URL.Path, "error", err)
 		writeError(w, http.StatusInternalServerError, "the grant store failed; see the ToolMesh log")

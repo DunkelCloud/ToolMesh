@@ -78,10 +78,10 @@ var errPrimaryPaused = errors.New("primary store is paused after a call to it hu
 //
 // This covers the entries the file store holds itself, which is every entry
 // this process wrote. With several processes on one primary store, each
-// with a file store of its own, an entry is reliably removed only at the
-// process that wrote it: the others know it through the primary store
-// alone, and the writer falls back to its own copy when the primary store
-// no longer has the entry.
+// with a file store of its own, a removal by one of them reaches the writer
+// of the entry through the primary store, which keeps a mark in its place
+// (errRemoved). While that store does not answer, or when it lost its data,
+// the writer knows nothing of the removal and goes on with its copy.
 type HybridTokenStore struct {
 	primary TokenStore
 	file    *FileTokenStore
@@ -230,6 +230,8 @@ func (h *HybridTokenStore) ConsumeAuthCode(ctx context.Context, code string) (*A
 		h.file.removed.setApplied(removedCode, code, h.now())
 	}
 	switch {
+	case errors.Is(err, errRemoved):
+		// Used at another instance: a copy held here does not count.
 	case held != nil:
 		return held, nil
 	case err == nil && !h.file.isRemoved(removedCode, code):
@@ -256,6 +258,11 @@ func (h *HybridTokenStore) GetToken(ctx context.Context, accessToken string) (*T
 		ti, err = h.primary.GetToken(ctx, accessToken)
 		return err
 	})
+	if errors.Is(err, errRemoved) {
+		// Deleted, maybe by another instance: a copy held here goes as well.
+		h.file.removeAccess(accessToken, false)
+		return nil, ErrNotFound
+	}
 	if err != nil {
 		return h.file.GetToken(ctx, accessToken)
 	}
@@ -307,9 +314,9 @@ func (h *HybridTokenStore) SaveRefreshToken(ctx context.Context, ti *TokenInfo) 
 
 // ConsumeRefreshToken hands a refresh token out once, whichever store holds
 // it and whether or not the primary store can be asked. The request that
-// takes the file store's copy is the one that gets the token; a copy the
-// primary store hands out for a token that is on record as consumed is
-// dropped, not honored.
+// takes the file store's copy is the one that gets the token, unless another
+// instance consumed it; a copy the primary store hands out for a token that
+// is on record as consumed is dropped, not honored.
 func (h *HybridTokenStore) ConsumeRefreshToken(ctx context.Context, refreshToken string) (*TokenInfo, error) {
 	held := h.file.removeRefresh(refreshToken, h.primaryMayHold(string(removedRefresh)+refreshToken))
 	var ti *TokenInfo
@@ -321,6 +328,9 @@ func (h *HybridTokenStore) ConsumeRefreshToken(ctx context.Context, refreshToken
 		h.file.removed.setApplied(removedRefresh, refreshToken, h.now())
 	}
 	switch {
+	case errors.Is(err, errRemoved):
+		// Used or revoked at another instance: a copy held here does not
+		// count.
 	case held != nil:
 		return held, nil
 	case err == nil && !h.file.isRemoved(removedRefresh, refreshToken):

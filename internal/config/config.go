@@ -185,6 +185,8 @@ type Config struct {
 
 	// Redis
 	RedisURL string
+	// redisNamed says that the operator named a Redis; see RedisNamed.
+	redisNamed bool
 
 	// Logging
 	LogLevel  string
@@ -393,6 +395,7 @@ func Load() (*Config, error) {
 		AuthzPreset:             envStr("TOOLMESH_AUTHZ_PRESET", ""),
 		AuthzConfigPath:         envStr("TOOLMESH_AUTHZ_CONFIG", "/app/config/authz.yaml"),
 		RedisURL:                envStr(envRedisURL, "redis://localhost:6379/0"),
+		redisNamed:              os.Getenv(envRedisURL) != "",
 		LogLevel:                envStr("LOG_LEVEL", "info"), // default "info"; set LOG_LEVEL=debug to trace requests (debug logs include full request URLs, which may contain query-string credentials)
 		LogFormat:               envStr("LOG_FORMAT", "json"),
 		DebugBackends:           envStr("DEBUG_BACKENDS", ""),
@@ -1171,9 +1174,16 @@ func (c *Config) ApplySecrets(lookup func(key string) (string, bool)) []string {
 		if v, ok := lookup(s.name); ok && v != "" {
 			*s.dst = v
 			applied = append(applied, s.name)
+			c.redisNamed = c.redisNamed || s.name == envRedisURL
 		}
 	}
 	return applied
+}
+
+// RedisNamed reports whether REDIS_URL names a Redis, as opposed to the
+// default, which only tries whether one runs on this host, and to "none".
+func (c *Config) RedisNamed() bool {
+	return c.redisNamed && c.RedisURL != "none"
 }
 
 // AuthRolesList returns the simple-mode auth roles as a string slice.

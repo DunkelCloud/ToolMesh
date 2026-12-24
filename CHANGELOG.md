@@ -13,6 +13,15 @@ for the full narrative and details.
 
 ### Security
 
+- With several instances on one Redis, a token revoked, or a refresh token or
+  authorization code used, at one instance is refused at all of them, also at
+  the one that issued it. An instance that cannot reach Redis does not learn
+  what was revoked at another; `SECURITY.md` and the documentation say so.
+- When `REDIS_URL` names a Redis that does not answer at the start, kits
+  cannot be requested, granted or revoked until it does, and the approver API
+  answers `503`. Before, they were kept in process memory meanwhile: a
+  revocation found nothing, and the grant in Redis was in force again after
+  the next start. `REDIS_URL=none` keeps them in process memory.
 - An error an MCP backend sends no longer replaces the session all callers
   share, and no longer has the call sent a second time, whatever words or
   code it has. A call whose HTTP connection breaks is not sent again either,

@@ -41,12 +41,13 @@ for the full narrative and details.
   the next start. `REDIS_URL=none` keeps them in process memory.
 - An error an MCP backend sends no longer replaces the session all callers
   share, and no longer has the call sent a second time, whatever words or
-  code it has. A call whose HTTP connection breaks is not sent again either,
-  since the backend may have run it. While a lost session is replaced, it
-  stays in place until the new one stands.
-- Answers of MCP backends over HTTP are bounded at 16 MiB after unpacking,
-  as those over event streams and `stdio` were before, and a tool list at
-  5000 tools and 16 MiB, with at most 256 KiB for one tool.
+  code it has. Nor does a call that an HTTP backend refuses with a status
+  alone, such as `413` for a large argument, or answers with something that
+  is no MCP message: only that call fails. A call whose HTTP connection
+  breaks is not sent again either, since the backend may have run it.
+- Answers of MCP backends over HTTP are bounded at 16 MiB after unpacking, as
+  JSON and as one event of a stream, like those over `stdio` were before, and
+  a tool list at 5000 tools and 16 MiB, with at most 256 KiB for one tool.
 - An `execute_code` run answers at most 10 MB: a larger return value fails
   the run, and of the calls it lists, those that no longer fit appear with
   the size of their result. The arguments of one call in a script have at

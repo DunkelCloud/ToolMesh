@@ -100,9 +100,10 @@ const (
 	// for the children of stdio backends to end before it cuts them off.
 	mcpCloseGrace = 5 * time.Second
 	// mcpMaxCursorPages is how many pages asked for with a cursor a session
-	// of the stateless revision serves before it is replaced; see
-	// renewSession.
+	// of the stateless revision serves before it is replaced, and
+	// mcpMaxCursorBytes how large they may be together; see renewSession.
 	mcpMaxCursorPages = 1000
+	mcpMaxCursorBytes = 64 << 20
 
 	// maxLoggedToolNames bounds how many names one log line about a changed
 	// tool list carries per kind of change, and maxLoggedToolNameLen how
@@ -136,6 +137,7 @@ type mcpPace struct {
 	stable         time.Duration
 	closeGrace     time.Duration
 	maxCursorPages int
+	maxCursorBytes int
 }
 
 // currentPace returns the timing in force: the defaults, with the interval
@@ -157,6 +159,7 @@ func (a *MCPAdapter) currentPace() mcpPace {
 		stable:         mcpStableSession,
 		closeGrace:     mcpCloseGrace,
 		maxCursorPages: mcpMaxCursorPages,
+		maxCursorBytes: mcpMaxCursorBytes,
 	}
 }
 
@@ -331,7 +334,8 @@ func usesListCache(session *mcp.ClientSession) bool {
 }
 
 // renewSession replaces the session of a backend with a new one once the
-// session has served more pages of tool lists than the pace allows.
+// session has served more pages of tool lists, or larger ones, than the pace
+// allows.
 //
 // In the stateless revision the SDK keeps every page of a tool list it has
 // read, under the cursor the page was asked for with, and lets go of a page
@@ -342,13 +346,15 @@ func usesListCache(session *mcp.ClientSession) bool {
 // starts empty, and the old one ends when the calls running on it have
 // returned.
 func (a *MCPAdapter) renewSession(ctx context.Context, name string, conn *backendConn) {
-	conn.op.Lock()
-	defer conn.op.Unlock()
-	if conn.cursorPages <= a.currentPace().maxCursorPages {
+	if conn.op.lock(ctx) != nil {
+		return
+	}
+	defer conn.op.unlock()
+	if pace := a.currentPace(); conn.cursorPages <= pace.maxCursorPages && conn.cursorBytes <= pace.maxCursorBytes {
 		return
 	}
 	a.logger.Info("replacing the session of backend: it has read many pages of tool lists",
-		"name", name, "pages", conn.cursorPages)
+		"name", name, "pages", conn.cursorPages, "bytes", conn.cursorBytes)
 	if err := a.connectLocked(ctx, name, conn); err != nil && ctx.Err() == nil {
 		a.logger.Warn("replacing the session of backend failed, keeping the one it has",
 			"name", name, "error", a.loggable(err))
@@ -541,6 +547,8 @@ func (a *MCPAdapter) watchBackend(ctx context.Context, name string, conn *backen
 					"name", name, "error", a.loggable(err))
 			}
 			failing = true
+			// The pages read before the error are kept as well.
+			a.renewSession(ctx, name, conn)
 		}
 	}
 }
@@ -687,7 +695,7 @@ const (
 // backend that sends an error under one of the codes of the SDK is taken at
 // its word, which can cost only its own session.
 func answeredByBackend(err error) bool {
-	if err == nil || errors.Is(err, errAnswerTooLarge) {
+	if err == nil {
 		return true
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
@@ -914,11 +922,13 @@ func (a *MCPAdapter) closingSession(conn *backendConn) bool {
 // for the lock to connect the backend again would wait that long, whatever
 // its deadline.
 func (a *MCPAdapter) dropSilentSession(ctx context.Context, name string, conn *backendConn, session *mcp.ClientSession, quiet time.Duration, pace mcpPace) {
-	conn.op.Lock()
+	if conn.op.lock(ctx) != nil {
+		return
+	}
 	a.mu.Lock()
 	if a.closed || conn.session != session {
 		a.mu.Unlock()
-		conn.op.Unlock()
+		conn.op.unlock()
 		return
 	}
 	conn.session, conn.ended, conn.closing = nil, false, true
@@ -928,7 +938,7 @@ func (a *MCPAdapter) dropSilentSession(ctx context.Context, name string, conn *b
 		_ = session.Close()
 	})
 	a.mu.Unlock()
-	conn.op.Unlock()
+	conn.op.unlock()
 
 	a.logger.Warn("backend did not answer on its session, connecting it again once that session is closed",
 		"name", name, "quiet", quiet.Round(time.Millisecond).String())

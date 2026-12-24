@@ -84,7 +84,11 @@ func stdioEntry(t *testing.T, credEnv map[string]string) BackendEntry {
 
 func commandOf(t *testing.T, tr mcp.Transport) *mcp.CommandTransport {
 	t.Helper()
-	ct, ok := tr.(*mcp.CommandTransport)
+	traced, ok := tr.(*tracedTransport)
+	if !ok {
+		t.Fatalf("transport is %T, want *tracedTransport", tr)
+	}
+	ct, ok := traced.Transport.(*mcp.CommandTransport)
 	if !ok {
 		t.Fatalf("transport is %T, want *mcp.CommandTransport", tr)
 	}

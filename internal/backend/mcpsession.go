@@ -15,12 +15,11 @@
 package backend
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
-	"mime"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -162,6 +161,9 @@ type sessionTransport struct {
 	base    http.RoundTripper
 	scope   context.Context
 	timeout time.Duration
+	// eventsOnly says that the connection is one of the HTTP+SSE transport:
+	// every answer comes over the one stream it keeps open.
+	eventsOnly bool
 	// status is the HTTP status of the latest answer to a POST, 0 when it
 	// got none. Until the first POST any request counts: the HTTP+SSE
 	// transport begins with a GET. Later ones do not, because the SDK still
@@ -186,7 +188,7 @@ func (t *sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		ctx    context.Context
 		cancel context.CancelFunc
 	)
-	if t.timeout > 0 && !isNotificationStream(req) {
+	if t.timeout > 0 && !isNotificationStream(firstRequest(req)) {
 		ctx, cancel = context.WithTimeout(req.Context(), t.timeout)
 	} else {
 		ctx, cancel = context.WithCancel(req.Context())
@@ -197,14 +199,22 @@ func (t *sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		cancel()
 	}
 
+	trace := traceOf(ctx)
+	if trace != nil {
+		trace.sent.Store(true)
+	}
 	resp, err := t.base.RoundTrip(req.WithContext(ctx))
 	if err != nil {
 		t.note(req, 0)
 		release()
+		if t.eventsOnly && trace != nil {
+			// The other transport marks these errors itself.
+			err = fmt.Errorf("%w: %w", errCallNotDelivered, err)
+		}
 		return nil, err
 	}
 	t.note(req, resp.StatusCode)
-	if err := boundAnswer(resp); err != nil {
+	if err := t.takeAnswer(req, resp); err != nil {
 		release()
 		return nil, err
 	}
@@ -212,41 +222,6 @@ func (t *sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	// part of it, and of what the timeout bounds.
 	resp.Body = &releasingBody{ReadCloser: resp.Body, release: release}
 	return resp, nil
-}
-
-// maxMCPAnswerBytes is the size of the largest message a backend may send:
-// what the SDK takes in one event of a stream, and in one line of a stdio
-// backend.
-const maxMCPAnswerBytes = mcp.DefaultMaxEventSize
-
-// errAnswerTooLarge is the error of a request whose answer is larger.
-var errAnswerTooLarge = toolerr.WithClass(toolerr.ClassTarget, fmt.Errorf("the answer of the backend is larger than %d MB", maxMCPAnswerBytes>>20))
-
-// boundAnswer reads the body of an answer the SDK would read whole, however
-// large it is or unpacks to: a JSON document, and the body of a refusal,
-// which is cut off at the limit. A document over the limit is the error of
-// its request alone; an error while the SDK reads the body would end the
-// session, and the calls of all callers with it. A stream is left alone: the
-// SDK bounds each of its events.
-func boundAnswer(resp *http.Response) error {
-	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	ok := resp.StatusCode/100 == 2
-	if ok && mediaType != "application/json" {
-		return nil
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMCPAnswerBytes+1))
-	_ = resp.Body.Close()
-	if ok && err != nil {
-		return fmt.Errorf("read the answer: %w", err)
-	}
-	if len(body) > maxMCPAnswerBytes {
-		if ok {
-			return errAnswerTooLarge
-		}
-		body = body[:maxMCPAnswerBytes]
-	}
-	resp.Body = io.NopCloser(bytes.NewReader(body))
-	return nil
 }
 
 // isNotificationStream reports whether a request opens a stream a server
@@ -269,3 +244,33 @@ func (b *releasingBody) Close() error {
 	b.release()
 	return err
 }
+
+// opLock is a mutex whose holder may take long: whoever waits for it can
+// give up. The zero value is ready to use.
+type opLock struct {
+	once sync.Once
+	slot chan struct{}
+}
+
+func (l *opLock) init() {
+	l.once.Do(func() { l.slot = make(chan struct{}, 1) })
+}
+
+// lock waits until the lock is free or ctx ends, and returns the error of
+// ctx when it did.
+func (l *opLock) lock(ctx context.Context) error {
+	l.init()
+	select {
+	case l.slot <- struct{}{}:
+		return nil
+	default:
+	}
+	select {
+	case l.slot <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l *opLock) unlock() { <-l.slot }

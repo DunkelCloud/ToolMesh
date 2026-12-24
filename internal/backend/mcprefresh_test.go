@@ -158,12 +158,13 @@ func (h *rfHost) entry(name string) BackendEntry {
 func rfPace() mcpPace {
 	return mcpPace{
 		minGap:         20 * time.Millisecond,
-		list:           5 * time.Second,
+		list:           30 * time.Second,
 		handshake:      mcpHandshakeTimeout,
 		retryMin:       20 * time.Millisecond,
 		retryMax:       100 * time.Millisecond,
 		closeGrace:     2 * time.Second,
 		maxCursorPages: mcpMaxCursorPages,
+		maxCursorBytes: mcpMaxCursorBytes,
 	}
 }
 

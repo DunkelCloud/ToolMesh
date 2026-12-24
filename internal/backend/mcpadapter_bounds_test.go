@@ -252,7 +252,7 @@ func TestMCPAdapter_AnswerIsBounded(t *testing.T) {
 	}{
 		{"under the limit", http.StatusOK, over - 1024, ""},
 		{"over the limit", http.StatusOK, over, "larger than 16 MB"},
-		{"a refusal over the limit", http.StatusServiceUnavailable, over, http.StatusText(http.StatusServiceUnavailable)},
+		{"a refusal over the limit", http.StatusRequestEntityTooLarge, over, http.StatusText(http.StatusRequestEntityTooLarge)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rfGenerations(t, func(t *testing.T, stateless bool) {
@@ -299,16 +299,32 @@ func (b *endlessBody) Read(p []byte) (int, error) {
 
 func (*endlessBody) Close() error { return nil }
 
-// No more of an answer is read than the limit, whatever its status.
-func TestBoundAnswer_StopsReading(t *testing.T) {
-	for _, status := range []int{http.StatusOK, http.StatusNotFound} {
+// No more of an answer is read than the limit, whatever its status, its type
+// and the request.
+func TestTakeAnswer_StopsReading(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, mediaType string
+		status                  int
+	}{
+		{"a document", http.MethodPost, contentTypeJSON, http.StatusOK},
+		{"a refusal", http.MethodPost, contentTypeJSON, http.StatusNotFound},
+		{"an event", http.MethodPost, contentTypeEvents, http.StatusOK},
+		{"another type", http.MethodPost, "text/html", http.StatusOK},
+		{"no stream", http.MethodGet, contentTypeJSON, http.StatusOK},
+		{"a stream refused", http.MethodGet, contentTypeEvents, http.StatusInternalServerError},
+	} {
 		body := &endlessBody{}
-		resp := &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Body: body}
-		if err := boundAnswer(resp); (err != nil) != (status == http.StatusOK) {
-			t.Errorf("status %d: error = %v", status, err)
+		req := callRequest(t, context.Background(), tc.method)
+		resp := &http.Response{StatusCode: tc.status, Header: http.Header{"Content-Type": {tc.mediaType}}, Body: body}
+		if err := (&sessionTransport{}).takeAnswer(req, resp); err != nil {
+			t.Errorf("%s: %v", tc.name, err)
 		}
-		if body.read > maxMCPAnswerBytes+1 {
-			t.Errorf("status %d: %d bytes read", status, body.read)
+		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+		// The event stream is read through a buffer of 4 KiB.
+		if body.read > maxMCPAnswerBytes+8192 {
+			t.Errorf("%s: %d bytes read", tc.name, body.read)
 		}
 	}
 }
@@ -390,5 +406,121 @@ func TestMCPAdapter_ToolListIsBounded(t *testing.T) {
 				t.Errorf("no log line %q: %.1000s", tc.wantLog, logs.String())
 			}
 		})
+	}
+}
+
+// TestMCPAdapter_LeftOutPartsOfAListCount pins that a page counts with all
+// that was read of it: a backend cannot have ToolMesh read on by sending
+// what is not kept, tools over the limit or metadata.
+func TestMCPAdapter_LeftOutPartsOfAListCount(t *testing.T) {
+	const pageSize = 5 << 20
+	pad := strings.Repeat("A", pageSize)
+	for _, tc := range []struct{ name, page string }{
+		{"a tool over the limit", `{"resultType":"complete","ttlMs":0,"cacheScope":"private","tools":[{"name":"big","description":"%s","inputSchema":{"type":"object"}}],"nextCursor":"c%d"}`},
+		{"metadata", `{"resultType":"complete","ttlMs":0,"cacheScope":"private","_meta":{"x":"%s"},"tools":[],"nextCursor":"c%d"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var pages atomic.Int64
+			ts := rfFake(t, func(_ *http.Request, method, _ string) string {
+				switch method {
+				case rfMethodDiscover:
+					return fakeDiscoverResult
+				case testMethodToolsList:
+					return fmt.Sprintf(tc.page, pad, pages.Add(1))
+				}
+				return ""
+			})
+			tr := rfAdapter(t, rfPace(), BackendEntry{Name: rfLive, Transport: transportTypeHTTP, URL: ts.URL})
+			conn := tr.backends[rfLive]
+			if err := tr.connectBackend(t.Context(), rfLive, conn); err != nil {
+				t.Fatal(err)
+			}
+			if got := pages.Load(); got != 4 {
+				t.Errorf("%d pages read, want 4 of %d MiB", got, pageSize>>20)
+			}
+			if !strings.Contains(tr.logs.String(), pgWarnCutOff) {
+				t.Error("the cut is not logged")
+			}
+			// The SDK keeps the three pages that were asked for with a cursor.
+			if conn.cursorPages != 3 || conn.cursorBytes < 3*pageSize {
+				t.Errorf("%d pages of %d bytes counted for the session", conn.cursorPages, conn.cursorBytes)
+			}
+			first := tr.currentSession(conn)
+			conn.cursorBytes = mcpMaxCursorBytes
+			tr.renewSession(t.Context(), rfLive, conn)
+			if tr.currentSession(conn) != first {
+				t.Error("the session was replaced at the limit")
+			}
+			conn.cursorBytes++
+			tr.renewSession(t.Context(), rfLive, conn)
+			if tr.currentSession(conn) == first {
+				t.Error("the session was not replaced over the limit")
+			}
+			if conn.cursorPages != 3 {
+				t.Errorf("%d pages counted for the new session, want 3", conn.cursorPages)
+			}
+		})
+	}
+}
+
+// The pages a session has read before a listing failed count for its
+// replacement too, and the session is replaced although no listing succeeds.
+func TestMCPAdapter_PagesOfFailedListingsCount(t *testing.T) {
+	var cursors atomic.Int64
+	var failing atomic.Bool
+	ts := rfFake(t, func(_ *http.Request, method, cursor string) string {
+		switch method {
+		case rfMethodDiscover:
+			return fakeDiscoverResult
+		case testMethodToolsList:
+			switch {
+			case !failing.Load():
+				return fmt.Sprintf(rfFakePage, "")
+			case strings.HasSuffix(cursor, "-last"):
+				return "" // an error
+			case cursor != "":
+				return fmt.Sprintf(rfFakePage, fmt.Sprintf(`,"nextCursor":"c%d-last"`, cursors.Add(1)))
+			}
+			return fmt.Sprintf(rfFakePage, fmt.Sprintf(`,"nextCursor":"c%d"`, cursors.Add(1)))
+		}
+		return ""
+	})
+	pace := rfPace()
+	pace.refresh = 20 * time.Millisecond
+	pace.maxCursorPages = 3
+	tr := rfConnected(t, pace, BackendEntry{Name: rfLive, Transport: transportTypeHTTP, URL: ts.URL})
+	conn := tr.backends[rfLive]
+	first := tr.currentSession(conn)
+	failing.Store(true)
+	rfEventually(t, "the session is replaced", func() bool {
+		s := tr.currentSession(conn)
+		return s != nil && s != first
+	})
+}
+
+// A tool that is left out for its size is reported when it appears, also
+// when the tools that are kept have not changed, and not with every reading.
+func TestMCPAdapter_ToolLeftOutLaterIsReported(t *testing.T) {
+	const line = "tools left out for their size"
+	server := rfServer(rfSilent(), rfFirst)
+	tr := rfConnected(t, rfPace(), newRFHost(t, false, server).entry(rfLive))
+	conn := tr.backends[rfLive]
+	read := func(want int) {
+		t.Helper()
+		if err := tr.discoverTools(t.Context(), rfLive, conn); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Count(tr.logs.String(), line); got != want {
+			t.Errorf("reported %d times, want %d", got, want)
+		}
+	}
+	read(0)
+	rfAddTool(server, "heavy", strings.Repeat("d", maxListedToolBytes))
+	read(1)
+	read(1)
+	rfAddTool(server, "heavier", strings.Repeat("d", maxListedToolBytes))
+	read(2)
+	if !strings.Contains(tr.logs.String(), "heavier") {
+		t.Error("the log does not name the tool")
 	}
 }

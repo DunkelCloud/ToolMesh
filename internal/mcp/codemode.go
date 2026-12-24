@@ -15,9 +15,13 @@
 package mcp
 
 import (
+	"context"
 	"fmt"
+	"regexp"
+	"regexp/syntax"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -48,12 +52,57 @@ const (
 	discoverQueryLimit = 25
 
 	// The search compares every word of the query, and the pattern, with
-	// every tool.
+	// every tool. What a pattern costs goes by its compiled size, which a
+	// few characters can make large, as .{0,1000} does.
 	maxDiscoverQueryBytes   = 500
-	maxDiscoverPatternBytes = 4096
+	maxDiscoverPatternBytes = 500
+	maxDiscoverPatternInsts = 1000
+	maxDiscoverMatchTime    = 5 * time.Second
 
 	summaryDescMax = 140
 )
+
+// compilePattern compiles the pattern of discover_tools, which ignores case,
+// or says why it is refused.
+func compilePattern(pattern string) (re *regexp.Regexp, refused string) {
+	if len(pattern) > maxDiscoverPatternBytes {
+		return nil, fmt.Sprintf("The pattern has %d bytes, at most %d are allowed", len(pattern), maxDiscoverPatternBytes)
+	}
+	parsed, err := syntax.Parse("(?i)"+pattern, syntax.Perl)
+	if err == nil {
+		var prog *syntax.Prog
+		if prog, err = syntax.Compile(parsed.Simplify()); err == nil && len(prog.Inst) > maxDiscoverPatternInsts {
+			return nil, "The pattern takes too much work to match: use fewer or smaller repeat counts, such as .* in place of .{0,500}"
+		}
+	}
+	if err == nil {
+		re, err = regexp.Compile("(?i)" + pattern)
+	}
+	if err != nil {
+		return nil, fmt.Sprintf("Invalid regex pattern %q: %s", pattern, err)
+	}
+	return re, ""
+}
+
+// matchTools returns the tools that re matches, by the description and by
+// both spellings of the name: the canonical one and the sanitized form every
+// result tier actually prints (see sanitizeName — "tabula-wiki_read" renders
+// as "tabula_wiki_read"). Matching only the canonical name made discovery
+// contradict itself: copying a name straight out of a result into the next
+// pattern returned nothing, for every backend whose name carries a character
+// that is not a JavaScript identifier. It ends with ctx.
+func matchTools(ctx context.Context, re *regexp.Regexp, tools []backend.ToolDescriptor) ([]backend.ToolDescriptor, error) {
+	matched := make([]backend.ToolDescriptor, 0, len(tools))
+	for _, t := range tools {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if re.MatchString(t.Name) || re.MatchString(sanitizeName(t.Name)) || re.MatchString(t.Description) {
+			matched = append(matched, t)
+		}
+	}
+	return matched, nil
+}
 
 // autoDetail maps a result count to the output tier used when the caller
 // did not request an explicit detail level.

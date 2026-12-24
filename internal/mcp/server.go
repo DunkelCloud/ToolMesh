@@ -462,7 +462,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.recordRequest(r, &req, eraHandshake, false)
-		s.logger.InfoContext(ctx, "mcp notification", "method", req.Method)
+		s.logger.InfoContext(ctx, "mcp notification", "method", truncateForLog(req.Method))
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
@@ -480,7 +480,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	req.era = era
 	s.recordRequest(r, &req, era, false)
-	s.logger.InfoContext(ctx, "mcp request", "method", req.Method, "id", req.ID, "protocol", metricsProtocol(r, era, false))
+	s.logger.InfoContext(ctx, "mcp request", "method", truncateForLog(req.Method), "id", loggedID(req.ID), "protocol", metricsProtocol(r, era, false))
 
 	switch {
 	case req.Method == methodToolsList:
@@ -505,7 +505,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) rejectRequest(w http.ResponseWriter, r *http.Request, req *jsonRPCRequest, perr *rpcError) {
 	s.recordRequest(r, req, eraHandshake, true)
 	s.logger.InfoContext(r.Context(), "mcp request rejected: protocol",
-		"method", truncateForLog(req.Method), "id", req.ID, oauthCode, perr.code, logKeyReason, perr.message, logKeyRemote, auth.ClientIP(r))
+		"method", truncateForLog(req.Method), "id", loggedID(req.ID), oauthCode, perr.code, logKeyReason, perr.message, logKeyRemote, auth.ClientIP(r))
 	envelope := jsonRPCErrorEnvelope(req.ID, perr.code, perr.message)
 	if perr.data != nil {
 		envelope[outcomeError].(map[string]any)["data"] = perr.data
@@ -534,9 +534,10 @@ func (s *Server) serveToolsCall(w http.ResponseWriter, r *http.Request, ctx cont
 		s.writeError(w, req, codeInvalidParams, "Invalid params")
 		return
 	}
-	if !validToolName(name) && !s.handler.listsTool(name) {
+	if !validToolName(name) && !s.handler.listsTool(s.handler.resolveAlias(name)) {
 		// No tool has the name, and it would go into the audit trail and
 		// the log as it is.
+		s.logger.InfoContext(ctx, "mcp request rejected: tool name", logKeyTool, truncateForLog(name), logKeyRemote, auth.ClientIP(r))
 		s.writeError(w, req, codeInvalidParams, fmt.Sprintf("Invalid tool name: it has up to %d characters of A-Z, a-z, 0-9, _, - and .", maxToolNameBytes))
 		return
 	}
@@ -1244,6 +1245,18 @@ func truncateForLog(v string) string {
 		return v
 	}
 	return strings.ToValidUTF8(v[:maxLoggedValueLen], "") + "…"
+}
+
+// loggedID bounds the ID of a request for the log: the client chooses it.
+func loggedID(id any) any {
+	switch v := id.(type) {
+	case nil, bool, float64:
+		return v
+	case string:
+		return truncateForLog(v)
+	default:
+		return truncateForLog(fmt.Sprint(v))
+	}
 }
 
 func extractBearer(r *http.Request) string {

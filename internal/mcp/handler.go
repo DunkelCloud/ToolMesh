@@ -17,10 +17,10 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -387,9 +387,6 @@ func (h *Handler) handleDiscoverTools(ctx context.Context, params map[string]any
 	}
 
 	queryStr, _ := params[argNameQuery].(string)
-	if len(patternStr) > maxDiscoverPatternBytes {
-		return discoverErrorResult(fmt.Sprintf("The pattern has %d bytes, at most %d are allowed", len(patternStr), maxDiscoverPatternBytes)), nil
-	}
 	if len(queryStr) > maxDiscoverQueryBytes {
 		return discoverErrorResult(fmt.Sprintf("The query has %d bytes, at most %d are allowed: a few words that describe the tool are enough", len(queryStr), maxDiscoverQueryBytes)), nil
 	}
@@ -408,9 +405,9 @@ func (h *Handler) handleDiscoverTools(ctx context.Context, params map[string]any
 
 	limit := discoverLimitParam(params)
 
-	re, err := regexp.Compile("(?i)" + patternStr)
-	if err != nil {
-		return discoverErrorResult(fmt.Sprintf("Invalid regex pattern %q: %s", patternStr, err)), nil
+	re, refused := compilePattern(patternStr)
+	if refused != "" {
+		return discoverErrorResult(refused), nil
 	}
 
 	tools, err := h.backend.ListTools(ctx)
@@ -422,18 +419,14 @@ func (h *Handler) handleDiscoverTools(ctx context.Context, params map[string]any
 	// reaches the other one.
 	tools = h.sandboxTools(tools)
 
-	// Filter tools by pattern, matched against the description and against
-	// both spellings of the name: the canonical one and the sanitized form
-	// every result tier actually prints (see sanitizeName — "tabula-wiki_read"
-	// renders as "tabula_wiki_read"). Matching only the canonical name made
-	// discovery contradict itself: copying a name straight out of a result
-	// into the next pattern returned nothing, for every backend whose name
-	// carries a character that is not a JavaScript identifier.
-	filtered := make([]backend.ToolDescriptor, 0, len(tools))
-	for _, t := range tools {
-		if re.MatchString(t.Name) || re.MatchString(sanitizeName(t.Name)) || re.MatchString(t.Description) {
-			filtered = append(filtered, t)
+	matchCtx, cancel := context.WithTimeout(ctx, maxDiscoverMatchTime)
+	defer cancel()
+	filtered, err := matchTools(matchCtx, re, tools)
+	if err != nil {
+		if ctx.Err() == nil {
+			err = errors.New("the pattern takes too long to match")
 		}
+		return discoverErrorResult(toolDiscoverTools + ": " + err.Error()), nil
 	}
 
 	// Filter through authorization: return the tools the caller can execute
@@ -705,7 +698,7 @@ func (h *Handler) handleExecuteCode(ctx context.Context, params map[string]any) 
 
 	result, err := h.codeRunner.ExecuteWithOptions(ctx, code, ExecuteOptions{IncludeResults: includeResults, Proofs: proofs, OnError: onError})
 	if err != nil {
-		h.logger.WarnContext(ctx, "execute_code failed", outcomeError, err)
+		h.logger.WarnContext(ctx, "execute_code failed", outcomeError, truncateForLog(err.Error()))
 		// If we got a partial result (e.g. some calls succeeded before error),
 		// keep it and append the real error so the caller doesn't only see the
 		// runner's "no tool calls found in code" placeholder.

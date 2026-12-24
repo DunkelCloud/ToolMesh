@@ -2158,9 +2158,9 @@ Three things end a script whatever it catches: a call refused for a missing
 (`TOOLMESH_CODE_TIMEOUT`) and the limit of 50 calls.
 
 `toolmesh.discover()` and `toolmesh.describe()` reach no backend and do not
-count as calls. A script may call them 100 times together. The query of
+count as calls. A script may call them 100 times together; one more ends the run. The query of
 `toolmesh.discover()` and of `discover_tools` has at most 500 bytes, the
-`pattern` of `discover_tools` at most 4096.
+`pattern` of `discover_tools` too, and a pattern that is expensive to match, by large repeat counts such as `.{0,1000}`, is refused.
 
 In the response every failed call is listed with its arguments (`params`,
 secrets redacted) and with `toolError`, an object with the properties above

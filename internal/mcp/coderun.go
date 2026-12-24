@@ -51,7 +51,8 @@ type codeRun struct {
 	results  []any
 	console  int // lines the script logged
 	failed   map[failedCall]struct{}
-	// stopped is what the run was stopped for: a *hintStop or errCallLimit.
+	// stopped is what the run was stopped for: a *hintStop, errCallLimit or
+	// errLookupLimit.
 	stopped any
 	// scanned: the process has reported the static analysis, so the script
 	// parsed.
@@ -442,14 +443,20 @@ func (c *codeRun) lookup(name string, args json.RawMessage, req any) (refused *c
 	if !c.cleared() {
 		return refuse("the call could not be read")
 	}
+	if c.stoppedRun() != nil {
+		return &codeReply{Kind: replyUndefined}
+	}
 	c.lookups++
 	switch {
 	case c.lookups > maxCodeLookups:
-		return refuse(fmt.Sprintf("a script may call discover and describe %d times together", maxCodeLookups))
+		// As with the calls of tools: a script that catches the failure of
+		// every lookup would run on.
+		reply := c.stop(errLookupLimit)
+		return &reply
 	case c.ctx.Err() != nil:
 		return refuse(c.ctx.Err().Error())
 	case len(args) > maxLookupArgBytes:
-		return refuse(fmt.Sprintf("the argument is too long, at most %d bytes are allowed", maxDiscoverQueryBytes))
+		return refuse(fmt.Sprintf("the argument is too long, at most %d bytes of JSON are allowed", maxLookupArgBytes))
 	case json.Unmarshal(args, req) != nil:
 		return refuse("the call could not be read")
 	}

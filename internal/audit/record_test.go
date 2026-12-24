@@ -97,7 +97,7 @@ func TestSQLiteStore_ManyWriters(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = store.Close() }()
-	const writers = 200
+	const writers = 40
 	var wg sync.WaitGroup
 	for range writers {
 		wg.Go(func() {

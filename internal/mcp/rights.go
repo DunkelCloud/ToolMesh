@@ -177,7 +177,7 @@ func (h *Handler) handleTellMeMyRights(ctx context.Context, params map[string]an
 	if err != nil {
 		return discoverErrorResult(fmt.Sprintf("%s: %s", toolTellMeMyRights, err))
 	}
-	h.logger.InfoContext(ctx, toolTellMeMyRights, "tools", len(answer.Tools), "backends", len(answer.Backends), "backend", answer.Backend)
+	h.logger.InfoContext(ctx, toolTellMeMyRights, "tools", len(answer.Tools), "backends", len(answer.Backends), "backend", truncateForLog(answer.Backend))
 	return &backend.ToolResult{Content: []any{map[string]any{contentKeyType: contentKeyText, contentKeyText: string(body)}}}
 }
 
@@ -389,7 +389,7 @@ func (h *Handler) preflight(ctx context.Context, uc *userctx.UserContext, all, l
 // the tools routed to it are assessed, since the policies are asked about
 // every tool assessed.
 func (h *Handler) backendRights(ctx context.Context, uc *userctx.UserContext, all []backend.ToolDescriptor, name string, answer *rightsAnswer, kitsUsed map[string]bool) {
-	answer.Backend = name
+	answer.Backend = echoValue(name)
 	var tools []backend.ToolDescriptor
 	for _, t := range all {
 		if h.executor.BackendOf(t.Name) == name {

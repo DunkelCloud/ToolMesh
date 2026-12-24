@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -569,6 +568,9 @@ func (r *CodeRunner) ExecuteWithOptions(ctx context.Context, code string, opts E
 		return run.refusal, nil
 	}
 	if end.Error != "" {
+		if len(end.Error) > maxScriptErrorBytes {
+			end.Error = strings.ToValidUTF8(end.Error[:maxScriptErrorBytes], "") + "…"
+		}
 		return fail(errors.New(end.Error))
 	}
 	if err := run.stoppedRun(); err != nil {
@@ -685,6 +687,13 @@ func firstLines(text string, n int) string {
 // errCallLimit interrupts a script that makes more tool calls than a run
 // may make.
 var errCallLimit = fmt.Errorf("exceeded maximum %d tool calls", maxCodeCalls)
+
+// errLookupLimit is the same for calls of discover and describe.
+var errLookupLimit = fmt.Errorf("exceeded maximum %d calls of toolmesh.discover and toolmesh.describe", maxCodeLookups)
+
+// maxScriptErrorBytes bounds the text of the error a script ends with, which
+// goes to the caller and into the audit trail.
+const maxScriptErrorBytes = 16 << 10
 
 // thrownError is a ToolError a run threw: the error object the script got
 // and the failure as text.
@@ -836,12 +845,14 @@ func sandboxCallFailed(name, text string) string {
 // members of the toolmesh object, in the order of their first mention.
 func (v *toolView) namedTools(code string) []string {
 	var tools []string
+	seen := make(map[string]bool)
 	for _, m := range toolRefPattern.FindAllStringSubmatch(code, -1) {
 		for _, name := range m[1:] {
 			if name == "" {
 				continue
 			}
-			if canonical, ok := v.nameMap[name]; ok && !slices.Contains(tools, canonical) {
+			if canonical, ok := v.nameMap[name]; ok && !seen[canonical] {
+				seen[canonical] = true
 				tools = append(tools, canonical)
 			}
 		}

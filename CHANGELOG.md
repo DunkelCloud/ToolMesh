@@ -67,12 +67,14 @@ for the full narrative and details.
   wildcard before a shorter one. Until now the class could differ from request
   to request. A pattern listed under two classes stops the start.
 - What a caller can make ToolMesh keep and search is bounded: a tool name in
-  `tools/call` has the form the MCP specification gives it (at most 128
-  characters of `A-Z a-z 0-9 _ - .`) or is refused, a name no backend lists
-  is counted in the metrics under `tool="unlisted"`, and a discovery query
-  has at most 500 bytes. An `execute_code` script may call
+  `tools/call` that no backend lists has the form the MCP specification gives
+  it (at most 128 characters of `A-Z a-z 0-9 _ - .`) or is refused, and is
+  counted in the metrics under `tool="unlisted"`. A discovery query and the
+  `pattern` of `discover_tools` have at most 500 bytes each, and a pattern
+  with large repeat counts is refused. An `execute_code` script may call
   `toolmesh.discover()` and `toolmesh.describe()` 100 times together, and a
-  search ends with the run.
+  search ends with the run. The log shows long request IDs, method names and
+  script errors cut.
 - An installation counts as upgraded from a version without authorization,
   and gets the preset `open`, only when the data directory holds
   `oauth-state.json` or `audit.db` of an earlier run (or

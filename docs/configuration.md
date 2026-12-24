@@ -569,6 +569,8 @@ Each grant names exactly one subject (`user`, `role`, `plan`, `company`, or
   actually routed to: with the backends `web` and `web_search`, a grant on
   `web` does not cover `web_search_query`.
 - `tools`: single tools by their full name, `<backend>_<tool>`.
+  `upload_file` and `create_upload_url` have no backend and are named as they
+  are.
 - `access`: every tool whose DADL access classification is one of these
   (`read`, `write`, `admin`, `dangerous`, or a custom value). Tools without a
   classification, which includes most tools of MCP backends, are not covered.
@@ -1097,11 +1099,12 @@ approval link and fingerprint, so that the link can be handed over later), and
 describes these kits with their warnings.
 
 The built-in tools ToolMesh lists (`discover_tools`, `execute_code`,
-`tell_me_my_rights`, and `request_grant`, `upload_file` and `create_upload_url`
-where offered) are
+`tell_me_my_rights`, and `request_grant` where offered) are
 `allowed` in a preflight: ToolMesh runs them itself, without the authorization
 step and the gate policies, and checks every tool that `execute_code` calls
-when it calls it. The answer shows only the tools the caller may call or get
+when it calls it. The tools of the file broker, `upload_file` and
+`create_upload_url`, are checked like the tools of a backend and get their
+verdict here (see [Rights of the file tools](#rights-of-the-file-tools)). The answer shows only the tools the caller may call or get
 through a kit. For any other name a preflight says `denied` with the reason
 `unknown tool`, both when no tool has the name and when the caller may not see
 the tool, so that it does not tell whether the tool exists.
@@ -1140,8 +1143,8 @@ A policy sees one object, `ctx`:
 | Field | Content |
 |-------|---------|
 | `ctx.phase` | `"pre"` or `"post"` |
-| `ctx.tool` | The tool's full name, `<backend>_<tool>` |
-| `ctx.toolAccess` | The tool's DADL `access` classification; `""` without one |
+| `ctx.tool` | The tool's full name, `<backend>_<tool>`, or `upload_file` or `create_upload_url` |
+| `ctx.toolAccess` | The tool's DADL `access` classification; `""` without one; `write` for `upload_file` and `create_upload_url` |
 | `ctx.params` | The parameters. Changes made in the pre-execution phase reach the backend and are recorded in the audit entry |
 | `ctx.user` | The caller: `userId`, `companyId`, `roles`, `plan`, `authenticated`, `callerId`, `callerName`, `callerClass` |
 | `ctx.response` | The result, in the post-execution phase; changes to `content` reach the caller and are recorded. `null` in the pre-execution phase |
@@ -2077,7 +2080,7 @@ A `ToolError` is an `Error` (`e instanceof ToolError` holds, and so does
 | `message` | What failed, as text. Starts with the call: `toolmesh.<tool> failed: ...`. Cut after 4096 bytes; the response lists the whole error result |
 | `tool` | Canonical name of the tool, `<backend>_<tool>` |
 | `backend` | Name of the backend that owns the tool; empty for a built-in tool such as `request_grant` |
-| `trace_id` | ID of the call in the log and in the audit trail. Empty when the call failed before it was recorded (arguments that could not be coerced) and for a built-in tool |
+| `trace_id` | ID of the call in the log and in the audit trail. Empty when the call failed before it was recorded (arguments that could not be coerced) and for a built-in tool other than `create_upload_url` |
 | `code` | What kind of failure it is, see the next table |
 | `http_status` | The status the API answered with. Only for an API's answer |
 | `provider_code` | The API's own error code (`errors.code_path` of the DADL). Only when the API gave one |
@@ -2185,6 +2188,32 @@ The two quota limits must be plain integers of bytes, `0` or more, and the file 
 - **What counts.** A file counts from the moment it is written until it is deleted (`DELETE /blobs/<id>`) or removed after its TTL, which happens within a minute of the TTL running out. Uploads through `/files/upload` and `upload_file` count against the user who made the call, and so do binary responses of that user's tool calls.
 - **A file that does not fit is refused.** `/files/upload` answers `507 Insufficient Storage`; `upload_file` and a tool with a binary response return an error. The message names the limit, the bytes already in use, and how to make room. A file of unknown length stops as soon as it reaches the limit, and nothing of it stays on disk. Each refusal is logged at `WARN` as `blob refused: file broker quota exceeded` with the `owner`.
 - **Lowering a limit** keeps the files already stored; it only keeps new ones out until enough of them are gone.
+
+### Rights of the file tools
+
+`upload_file` requests a URL that the caller chooses, and both it and `create_upload_url` store a file. They therefore go through the same steps as the tools of a backend: [authorization](#authorization), the [gate policies](#gate-policies) in both phases, and the audit trail.
+
+- **Grants.** Both count as `access: write` and belong to no backend. A caller with `all_tools`, with `access: [write]` or with the tool by name may call them; a grant on `backends` does not cover them. With the preset `team`, plan `free` may not. `tools/list` shows them only to callers who may call them. To give them to everyone:
+
+  ```yaml
+  grants:
+    - everyone: true
+      tools: [upload_file, create_upload_url]
+  ```
+
+  With an own OpenFGA server (`TOOLMESH_AUTHZ_MODE=external`) the store needs `can_execute` on `tool:upload_file` and `tool:create_upload_url`.
+- **Policies.** `ctx.tool` is `upload_file` or `create_upload_url` and `ctx.toolAccess` is `write`. `ctx.params.url` is the whole URL, so a policy can limit the hosts `upload_file` may reach:
+
+  ```javascript
+  if (ctx.phase === "pre" && ctx.tool === "upload_file" && ctx.params.url) {
+    if (!/^https:\/\/([a-z0-9-]+\.)*example\.com\//i.test(ctx.params.url)) {
+      throw "upload_file may only fetch from example.com";
+    }
+  }
+  ```
+
+- **Audit.** Every call has an entry, also one that was refused or whose fetch failed, with `toolmesh` as the backend. For `upload_file` the metadata names the host of the URL (`url_host`), and the URL is recorded without userinfo, query and fragment, which often carry a credential.
+- **`POST /files/upload`** is no tool: every authenticated caller may store a file of its own there, within the quota. ToolMesh requests nothing for it.
 
 ### File handles in tool arguments
 

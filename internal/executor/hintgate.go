@@ -285,7 +285,7 @@ func (e *Executor) toolsLackingProof(ctx context.Context, tools, proofs []string
 			Error:       errHintProofMissing,
 		}
 		addMetadata(&entry, metaHintRequired, c.info.Name)
-		e.recordAudit(ctx, entry, toolerr.ClassPolicy)
+		e.recordCall(ctx, entry, toolerr.ClassPolicy, false)
 	}
 	return lacking
 }

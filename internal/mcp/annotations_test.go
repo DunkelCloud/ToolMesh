@@ -88,7 +88,7 @@ func allBuiltinTools(t *testing.T) []ToolDefinition {
 	if promoter, ok := s.handler.backend.(backend.ToolPromoter); ok && len(promoter.PromotedTools()) > 0 {
 		t.Fatalf("the backends promote %+v: the tool list holds more than the built-in tools", promoter.PromotedTools())
 	}
-	tools, err := s.handler.BuildToolList(grantCaller(testGrantCaller))
+	tools, err := s.handler.BuildToolList(kitCaller(testKitUserOwner))
 	if err != nil {
 		t.Fatalf("BuildToolList: %v", err)
 	}

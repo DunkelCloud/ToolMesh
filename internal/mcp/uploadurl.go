@@ -46,7 +46,8 @@ func (s *Server) handleUploadURL(w http.ResponseWriter, r *http.Request) {
 	s.blobStore.HandleUploadURL(w, r, s.uploadLimits)
 }
 
-// handleCreateUploadURL implements create_upload_url.
+// handleCreateUploadURL implements create_upload_url, behind the checks of
+// callFileTool.
 func (h *Handler) handleCreateUploadURL(ctx context.Context, params map[string]any) *backend.ToolResult {
 	if h.blobStore == nil {
 		return createUploadURLError("file broker is not configured on this server")

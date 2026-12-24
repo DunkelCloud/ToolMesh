@@ -945,7 +945,7 @@ func warnUnknownPolicyToolRefs(ctx context.Context, be backend.ToolBackend, pipe
 		logger.Warn("policy tool-name check skipped: listing tools failed", "error", err)
 		return
 	}
-	names := make([]string, 0, len(tools))
+	names := mcp.FileToolNames()
 	for _, t := range tools {
 		names = append(names, t.Name)
 	}

@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -114,7 +115,7 @@ func (h *Handler) kitCoverage(ctx context.Context, uc *userctx.UserContext, name
 			h.logger.WarnContext(ctx, toolRequestGrant+": list tools for the coverage of the kit", outcomeError, err)
 			return nil
 		}
-		return h.executor.KitCoverage(ctx, uc, k, all)
+		return h.executor.KitCoverage(ctx, uc, k, slices.Concat(all, h.fileTools()))
 	}
 	return nil
 }

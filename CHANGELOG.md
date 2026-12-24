@@ -21,6 +21,14 @@ for the full narrative and details.
   header parameters these two formats are refused now, and the handles of
   one call together may expand to 50 MB or the tool's `max_body_size`. See
   [File handles in tool arguments](docs/configuration.md#file-handles-in-tool-arguments).
+- **Behavior change:** `upload_file` and `create_upload_url` go through
+  authorization, the gate policies and the audit trail like the tools of a
+  backend. Both count as `access: write` and belong to no backend: callers
+  with `all_tools`, `access: [write]` or a grant that names the tools may
+  call them, others may not any more, such as plan `free` of the preset
+  `team` or a caller whose grants only list backends. The audit entry of
+  `upload_file` names the host of the URL and leaves its query out. See
+  [Rights of the file tools](docs/configuration.md#rights-of-the-file-tools).
 - An installation counts as upgraded from a version without authorization,
   and gets the preset `open`, only when the data directory holds
   `oauth-state.json` or `audit.db` of an earlier run (or

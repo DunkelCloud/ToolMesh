@@ -256,7 +256,8 @@ func (h *Handler) HandleToolCall(ctx context.Context, toolName string, params ma
 	// direct ones from the default branch and individual calls extracted from
 	// inside execute_code's JS body — are recorded by the executor with their
 	// actual backend/tool labels, so instrumenting them here too would double-count.
-	if h.isBuiltinTool(toolName) {
+	// The executor also records the tools of the file broker.
+	if h.isBuiltinTool(toolName) && h.fileTool(toolName) == nil {
 		start := time.Now()
 		defer func() {
 			outcome := outcomeSuccess
@@ -278,13 +279,11 @@ func (h *Handler) HandleToolCall(ctx context.Context, toolName string, params ma
 		// handleRequestGrant reports that kits cannot be granted itself when
 		// there is no grant service; the tool is only advertised with one.
 		return h.handleRequestGrant(ctx, params), nil
-	case toolUploadFile:
-		// handleUploadFile reports a clear "not configured" error itself when
-		// no blob store is set; the tool is only advertised when one is.
-		return h.handleUploadFile(ctx, params)
-	case toolCreateUploadURL:
-		// Like upload_file: an error result without a blob store.
-		return h.handleCreateUploadURL(ctx, params), nil
+	case toolUploadFile, toolCreateUploadURL:
+		// They put data into the file broker and upload_file requests a URL,
+		// so they go through authorization, the gate policies and the audit
+		// trail like the tool of a backend.
+		return h.callFileTool(ctx, toolName, params)
 	case toolDebugEcho:
 		if !h.debugTools {
 			return debugDisabledResult(toolName), nil
@@ -883,9 +882,7 @@ func (h *Handler) BuildToolList(ctx context.Context) ([]ToolDefinition, error) {
 	if h.offersRequestGrant() {
 		tools = append(tools, requestGrantToolDefinition())
 	}
-	if h.blobStore != nil {
-		tools = append(tools, uploadFileToolDefinition(), createUploadURLToolDefinition())
-	}
+	tools = append(tools, h.fileToolDefinitions(ctx)...)
 
 	tools = append(tools, h.promotedToolDefinitions(ctx)...)
 
@@ -894,6 +891,26 @@ func (h *Handler) BuildToolList(ctx context.Context) ([]ToolDefinition, error) {
 	}
 
 	return tools, nil
+}
+
+// fileToolDefinitions returns the definitions of the file broker's tools
+// that the caller may call, as promotedToolDefinitions does for those of
+// backends.
+func (h *Handler) fileToolDefinitions(ctx context.Context) []ToolDefinition {
+	tools := h.fileTools()
+	if uc := userctx.FromContext(ctx); uc != nil && h.executor != nil && len(tools) > 0 {
+		tools = h.executor.FilterAuthorizedTools(ctx, uc, tools)
+	}
+	out := make([]ToolDefinition, 0, len(tools))
+	for _, t := range tools {
+		switch t.Name {
+		case toolUploadFile:
+			out = append(out, uploadFileToolDefinition())
+		case toolCreateUploadURL:
+			out = append(out, createUploadURLToolDefinition())
+		}
+	}
+	return out
 }
 
 // promotedToolDefinitions returns the direct tool definitions for backends

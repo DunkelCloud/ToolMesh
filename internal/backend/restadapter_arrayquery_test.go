@@ -357,7 +357,7 @@ func TestExecute_ArrayQueryParamRefusals(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			args := map[string]any{aqParamCodes: tt.val}
-			if _, err := a.ValidateToolParams(aqToolList, args); err == nil {
+			if _, err := a.ValidateToolParams(t.Context(), aqToolList, args); err == nil {
 				t.Error("ValidateToolParams passed the call to the gate, want a refusal")
 			}
 			result, err := a.Execute(context.Background(), aqToolList, args)

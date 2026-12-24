@@ -211,7 +211,7 @@ func uploadFileError(msg string) *backend.ToolResult {
 func uploadFileToolDefinition() ToolDefinition {
 	return ToolDefinition{
 		Name:        toolUploadFile,
-		Description: "Store a file in the ToolMesh file broker by URL and get back a tm-blob:// handle. ToolMesh fetches the URL server-side — the file content never enters the conversation. Use the returned handle in any tool parameter: bare in file_url parameters, or with an explicit format fragment in string parameters — #base64 (raw Base64), #dataurl (data: URL, e.g. for vision/image inputs), #url (HTTP download URL). Fetches are public-only; from private networks POST the file to /files/upload instead.",
+		Description: "Store a file in the ToolMesh file broker by URL and get back a tm-blob:// handle. ToolMesh fetches the URL server-side — the file content never enters the conversation. Use the returned handle in any tool parameter: bare in file_url parameters, or with an explicit format fragment in string parameters — #base64 (raw Base64) and #dataurl (data: URL, e.g. for vision/image inputs) for content in the request body, #url (HTTP download URL) anywhere. Fetches are public-only; from private networks POST the file to /files/upload instead.",
 		InputSchema: map[string]any{
 			contentKeyType: jsonTypeObject,
 			schemaKeyProperties: map[string]any{

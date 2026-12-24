@@ -107,7 +107,7 @@ func TestSubstituteBlobHandles(t *testing.T) {
 				"link": blob.Handle(id) + "#url",
 			},
 		}
-		out, err := adapter.substituteBlobHandles(&tool, params)
+		out, err := adapter.substituteBlobHandles(t.Context(), &tool, params)
 		if err != nil {
 			t.Fatalf("substituteBlobHandles: %v", err)
 		}
@@ -135,21 +135,21 @@ func TestSubstituteBlobHandles(t *testing.T) {
 	})
 
 	t.Run("bare handle in string param fails", func(t *testing.T) {
-		_, err := adapter.substituteBlobHandles(&tool, map[string]any{testParamModel: blob.Handle(id)})
+		_, err := adapter.substituteBlobHandles(t.Context(), &tool, map[string]any{testParamModel: blob.Handle(id)})
 		if err == nil || !strings.Contains(err.Error(), "explicit format fragment") {
 			t.Errorf("err = %v", err)
 		}
 	})
 
 	t.Run("malformed fragment fails", func(t *testing.T) {
-		_, err := adapter.substituteBlobHandles(&tool, map[string]any{testParamModel: blob.Handle(id) + "#hex"})
+		_, err := adapter.substituteBlobHandles(t.Context(), &tool, map[string]any{testParamModel: blob.Handle(id) + "#hex"})
 		if err == nil || !strings.Contains(err.Error(), "unknown fragment") {
 			t.Errorf("err = %v", err)
 		}
 	})
 
 	t.Run("unknown blob fails", func(t *testing.T) {
-		_, err := adapter.substituteBlobHandles(&tool, map[string]any{testParamModel: "tm-blob://ffffffff#base64"})
+		_, err := adapter.substituteBlobHandles(t.Context(), &tool, map[string]any{testParamModel: "tm-blob://ffffffff#base64"})
 		if err == nil || !strings.Contains(err.Error(), "not found or expired") {
 			t.Errorf("err = %v", err)
 		}
@@ -157,7 +157,7 @@ func TestSubstituteBlobHandles(t *testing.T) {
 
 	t.Run("file_url param keeps bare handle", func(t *testing.T) {
 		fileTool := adapter.spec.Backend.Tools["extract_text"]
-		out, err := adapter.substituteBlobHandles(&fileTool, map[string]any{paramTypeFile: blob.Handle(id)})
+		out, err := adapter.substituteBlobHandles(t.Context(), &fileTool, map[string]any{paramTypeFile: blob.Handle(id)})
 		if err != nil {
 			t.Fatalf("substituteBlobHandles: %v", err)
 		}
@@ -171,7 +171,7 @@ func TestSubstituteBlobHandles(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewRESTAdapter: %v", err)
 		}
-		_, err = bare.substituteBlobHandles(&tool, map[string]any{testParamModel: blob.Handle(id) + "#base64"})
+		_, err = bare.substituteBlobHandles(t.Context(), &tool, map[string]any{testParamModel: blob.Handle(id) + "#base64"})
 		if err == nil || !strings.Contains(err.Error(), "no file broker configured") {
 			t.Errorf("err = %v", err)
 		}

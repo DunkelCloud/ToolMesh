@@ -201,6 +201,7 @@ func LoadUnit(ctx context.Context, dir, dadlDir string, creds credentials.Creden
 	}
 
 	b := New(cfg.Unit, string(source), implPath, subBackends, cfg.Expose, logger)
+	b.blobs = blobStore
 	if err := b.Init(ctx); err != nil {
 		adapter.Close()
 		return nil, err

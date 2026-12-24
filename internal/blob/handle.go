@@ -15,7 +15,9 @@
 package blob
 
 import (
+	"encoding/hex"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -68,4 +70,60 @@ func ParseHandle(s string) (id, fragment string, ok bool, err error) {
 		return "", "", true, fmt.Errorf("malformed blob handle %q: unknown fragment %q (use #base64, #dataurl, or #url)", s, fragment)
 	}
 	return id, fragment, true, nil
+}
+
+// HandleRef is a tm-blob:// handle taken apart: the blob, the format
+// fragment and, for a described handle, the size and digest of the blob.
+type HandleRef struct {
+	ID       string
+	Fragment string
+	// Size and SHA256 describe the content the handle was looked up for.
+	// They are set only on a described handle (see [HandleRef.String]).
+	Size   int64
+	SHA256 string
+}
+
+// Keys of the description that follows the format fragment.
+const (
+	handleSizeKey   = ";size="
+	handleDigestKey = ";sha256="
+)
+
+// String writes the reference as a handle. With a digest it is a described
+// handle, "tm-blob://<id>#base64;size=<bytes>;sha256=<hex>": what stands in
+// the arguments of a call for content too large to show there, so that a
+// policy and the audit trail say which content went out.
+func (r HandleRef) String() string {
+	s := Handle(r.ID)
+	if r.Fragment != FragmentNone {
+		s += "#" + r.Fragment
+	}
+	if r.SHA256 != "" {
+		s += handleSizeKey + strconv.FormatInt(r.Size, 10) + handleDigestKey + r.SHA256
+	}
+	return s
+}
+
+// ParseHandleRef is [ParseHandle] for a handle that may be a described one.
+// s must start with the tm-blob:// prefix.
+func ParseHandleRef(s string) (HandleRef, error) {
+	plain, description, described := strings.Cut(s, handleSizeKey)
+	id, fragment, ok, err := ParseHandle(plain)
+	if err != nil {
+		return HandleRef{}, err
+	}
+	if !ok {
+		return HandleRef{}, fmt.Errorf("%q is no blob handle", s)
+	}
+	ref := HandleRef{ID: id, Fragment: fragment}
+	if !described {
+		return ref, nil
+	}
+	size, digest, _ := strings.Cut(description, handleDigestKey)
+	n, err := strconv.ParseInt(size, 10, 64)
+	if raw, hexErr := hex.DecodeString(digest); err != nil || n < 0 || hexErr != nil || len(raw) != 32 || fragment == FragmentNone {
+		return HandleRef{}, fmt.Errorf("malformed blob handle %q: invalid description after the format fragment", s)
+	}
+	ref.Size, ref.SHA256 = n, strings.ToLower(digest)
+	return ref, nil
 }

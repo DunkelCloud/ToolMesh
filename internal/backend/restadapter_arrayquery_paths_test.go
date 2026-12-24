@@ -17,7 +17,6 @@ package backend
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"io"
 	"log/slog"
 	"net/http"
@@ -80,7 +79,7 @@ func TestExecute_RequiredArrayQueryParamEmpty(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			args := map[string]any{aqParamCodes: val}
-			if _, err := a.ValidateToolParams(aqToolDelete, args); err == nil {
+			if _, err := a.ValidateToolParams(t.Context(), aqToolDelete, args); err == nil {
 				t.Error("ValidateToolParams passed the call to the gate, want a refusal")
 			}
 			result, err := a.Execute(context.Background(), aqToolDelete, args)
@@ -111,7 +110,7 @@ func TestExecute_RequiredArrayQueryParamEmpty(t *testing.T) {
 	// string: the pair goes out with an empty value, and a gate policy
 	// sees the [""] the caller sent.
 	for _, val := range [][]any{{""}, {"", nil}} {
-		normalized, err := a.ValidateToolParams(aqToolDelete, map[string]any{aqParamCodes: val})
+		normalized, err := a.ValidateToolParams(t.Context(), aqToolDelete, map[string]any{aqParamCodes: val})
 		if err != nil {
 			t.Fatalf("ValidateToolParams(%q): %v", val, err)
 		}
@@ -164,7 +163,7 @@ func TestExecute_UnparsedQueryArrayDefaultRefused(t *testing.T) {
 	for _, tool := range []string{toolEmpty, toolNested, toolDate} {
 		t.Run(tool, func(t *testing.T) {
 			calls := map[string]map[string]any{"without the gate": {}}
-			if normalized, err := a.ValidateToolParams(tool, map[string]any{}); err == nil {
+			if normalized, err := a.ValidateToolParams(t.Context(), tool, map[string]any{}); err == nil {
 				calls["through the gate"] = normalized
 			}
 			// Through the gate the default arrives as an argument and the
@@ -185,9 +184,9 @@ func TestExecute_UnparsedQueryArrayDefaultRefused(t *testing.T) {
 
 // TestExecute_BlobHandleInArrayQueryParam pins that a tm-blob handle as an
 // element of a query array is resolved as it is for a scalar query
-// parameter: an element with #url goes out as the broker URL, one with
-// #base64 as the file's base64 text, each as a pair of its own, and an
-// element without a format fragment fails the call without a request.
+// parameter: an element with #url goes out as the broker URL, and one that
+// asks for the content of the file, or for no format at all, fails the call
+// without a request.
 func TestExecute_BlobHandleInArrayQueryParam(t *testing.T) {
 	var srv arrayQueryServer
 	a := newArrayQueryAdapter(t, srv.start(t), false)
@@ -202,22 +201,28 @@ func TestExecute_BlobHandleInArrayQueryParam(t *testing.T) {
 	}
 
 	result, err := a.Execute(context.Background(), aqToolList, map[string]any{
-		aqParamCodes: []any{blob.Handle(id) + "#url", aqCodeA, blob.Handle(id) + "#base64"},
+		aqParamCodes: []any{blob.Handle(id) + "#url", aqCodeA},
 	})
 	if err != nil || result.IsError {
 		t.Fatalf("Execute: %v %v", err, result)
 	}
-	want := url.Values{aqParamCodes: {store.URL(id), aqCodeA, base64.StdEncoding.EncodeToString([]byte(jpegContent))}}
+	want := url.Values{aqParamCodes: {store.URL(id), aqCodeA}}
 	if got := srv.seen(); len(got) != 1 || got[0] != want.Encode() {
 		t.Errorf("queries = %q, want [%q]", got, want.Encode())
 	}
 
-	result, err = a.Execute(context.Background(), aqToolList, map[string]any{aqParamCodes: []any{aqCodeA, blob.Handle(id)}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !result.IsError || !strings.Contains(resultText(t, result), "explicit format fragment") {
-		t.Errorf("bare handle: result = %s, want an error that asks for a fragment", resultText(t, result))
+	for _, tc := range []struct{ fragment, want string }{
+		{"", "explicit format fragment"},
+		{"#base64", "only for parameters in the request body"},
+		{"#dataurl", "only for parameters in the request body"},
+	} {
+		result, err = a.Execute(context.Background(), aqToolList, map[string]any{aqParamCodes: []any{aqCodeA, blob.Handle(id) + tc.fragment}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !result.IsError || !strings.Contains(resultText(t, result), tc.want) {
+			t.Errorf("handle with %q: result = %s, want an error with %q", tc.fragment, resultText(t, result), tc.want)
+		}
 	}
 	if got := srv.seen(); len(got) != 1 {
 		t.Errorf("the API got %q, want only the first request", got)

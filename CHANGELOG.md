@@ -13,6 +13,14 @@ for the full narrative and details.
 
 ### Security
 
+- Policies and the audit log see the value a `tm-blob://` handle with
+  `#base64` or `#dataurl` stands for, not the handle: ToolMesh puts it into
+  the arguments before the argument check and the pre-execution gate. For a
+  value longer than 4 KiB they see the handle with the size and SHA-256 of
+  the file, and the request carries exactly that file. In path, query and
+  header parameters these two formats are refused now, and the handles of
+  one call together may expand to 50 MB or the tool's `max_body_size`. See
+  [File handles in tool arguments](docs/configuration.md#file-handles-in-tool-arguments).
 - The embedded OpenFGA is v1.23.1 (was v1.22.0), with the fixes of the five
   OpenFGA advisories that v1.23.0 resolves. One of them concerns the
   embedded engine:

@@ -368,7 +368,7 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 	// types: the string "false" for a boolean would otherwise pass a check
 	// for false and still reach the API.
 	if pv, ok := e.backend.(backend.ParamValidator); ok {
-		effective, err := pv.ValidateToolParams(req.ToolName, req.Params)
+		effective, err := pv.ValidateToolParams(ctx, req.ToolName, req.Params)
 		if err != nil {
 			e.logger.WarnContext(ctx, "tool call rejected: parameters do not match the declaration",
 				"tool", req.ToolName,

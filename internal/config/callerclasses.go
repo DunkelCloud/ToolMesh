@@ -16,7 +16,9 @@ package config
 
 import (
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -44,24 +46,47 @@ func LoadCallerClasses(path string) (*CallerClasses, error) {
 	if err := yaml.Unmarshal(data, &cc); err != nil {
 		return nil, fmt.Errorf("parse caller-classes config: %w", err)
 	}
+	if err := cc.check(); err != nil {
+		return nil, fmt.Errorf("caller-classes config %s: %w", path, err)
+	}
 	return &cc, nil
+}
+
+// check refuses a pattern that two classes list: which class it stands for
+// would be left to chance.
+func (cc *CallerClasses) check() error {
+	of := map[string]string{}
+	for _, class := range slices.Sorted(maps.Keys(cc.Classes)) {
+		for _, pattern := range cc.Classes[class] {
+			if other, listed := of[pattern]; listed && other != class {
+				return fmt.Errorf("the pattern %q is listed under two classes, %s and %s; keep it under one", pattern, other, class)
+			}
+			of[pattern] = class
+		}
+	}
+	return nil
 }
 
 // Resolve finds the CallerClass for a given CallerID.
 // Supports exact match and suffix-wildcard (e.g. "partner-*" matches "partner-acme").
-// Default: "untrusted" when no pattern matches.
+// The most exact pattern decides: an exact match before every wildcard, and
+// of the wildcards the longest. Default: "untrusted" when no pattern matches.
 func (cc *CallerClasses) Resolve(callerID string) string {
 	if cc == nil || callerID == "" {
 		return CallerClassUntrusted
 	}
+	found, best := CallerClassUntrusted, -1
 	for class, patterns := range cc.Classes {
 		for _, pattern := range patterns {
-			if matchPattern(pattern, callerID) {
+			if pattern == callerID && !strings.HasSuffix(pattern, "*") {
 				return class
+			}
+			if matchPattern(pattern, callerID) && len(pattern) > best {
+				found, best = class, len(pattern)
 			}
 		}
 	}
-	return CallerClassUntrusted
+	return found
 }
 
 // matchPattern checks if callerID matches a pattern.

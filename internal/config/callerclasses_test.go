@@ -17,6 +17,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -50,8 +51,8 @@ func TestCallerClasses_Resolve(t *testing.T) {
 		{"claude-code", testCallerTrusted},
 		{"claude-desktop", testCallerTrusted},
 		{"local-llm", testCallerTrusted},
-		{"partner-acme", "standard"},
-		{"partner-xyz", "standard"},
+		{"partner-acme", testCallerStandard},
+		{"partner-xyz", testCallerStandard},
 		{"unknown-bot", CallerClassUntrusted},
 		{"", CallerClassUntrusted},
 		{"random", CallerClassUntrusted},
@@ -81,5 +82,32 @@ func TestCallerClasses_NonExistentFile(t *testing.T) {
 	}
 	if cc != nil {
 		t.Error("expected nil for nonexistent file")
+	}
+}
+
+// TestCallerClasses_Overlap pins that a caller that patterns of two classes
+// match has one class, by the most exact pattern, and that a file that leaves
+// the class open is refused.
+func TestCallerClasses_Overlap(t *testing.T) {
+	load := func(content string) (*CallerClasses, error) {
+		path := filepath.Join(t.TempDir(), "caller-classes.yaml")
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return LoadCallerClasses(path)
+	}
+	cc, err := load("classes: {trusted: ['ci-*', 'ci-external-7'], restricted: ['ci-external-*', 'ci-external-*'], standard: ['*']}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{"ci-1": testCallerTrusted, "ci-external-1": "restricted", "ci-external-7": testCallerTrusted, "ci-external-": "restricted", "x": testCallerStandard} {
+		for range 50 {
+			if got := cc.Resolve(id); got != want {
+				t.Fatalf("Resolve(%q) = %q, want %q", id, got, want)
+			}
+		}
+	}
+	if _, err := load("classes: {trusted: ['ci-*'], restricted: ['ci-*']}"); err == nil || !strings.Contains(err.Error(), `"ci-*" is listed under two classes, restricted and trusted`) {
+		t.Errorf("a pattern under two classes: err = %v", err)
 	}
 }

@@ -35,6 +35,10 @@ for the full narrative and details.
   not only a `sigv4` session token in an error answer. Downloaded files stay
   as sent. See
   [Requests to REST backends](docs/configuration.md#requests-to-rest-backends).
+- When patterns of two classes in `caller-classes.yaml` match a caller, the
+  most exact one decides: an exact match before a wildcard, and the longest
+  wildcard before a shorter one. Until now the class could differ from request
+  to request. A pattern listed under two classes stops the start.
 - What a caller can make ToolMesh keep and search is bounded: a tool name in
   `tools/call` has the form the MCP specification gives it (at most 128
   characters of `A-Z a-z 0-9 _ - .`) or is refused, a name no backend lists

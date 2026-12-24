@@ -416,7 +416,9 @@ func TestRestAuth_RedactEchoedCredentials(t *testing.T) {
 	const token = "session-token/of+the==test" //nolint:gosec // test fixture, not a credential
 	auth := NewRestAuth(sigV4AuthConfig(), svBucketHost, sigV4Store{}, slog.Default())
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, svBucketHost+"/", nil)
-	req.Header.Set(headerAmzSecurityToken, token)
+	ctx, sent := WithSentCredentials(context.Background())
+	sent.addWithHex(token)
+	req = req.WithContext(ctx)
 	body := "<Error><Code>ExpiredToken</Code><Token-0>" + token + "</Token-0>" +
 		"<CanonicalRequest>x-amz-security-token:" + token + "</CanonicalRequest>" +
 		`{"t":"session-token\/of+the==test"}` + url.QueryEscape(token) + "</Error>"
@@ -435,13 +437,14 @@ func TestRestAuth_RedactEchoedCredentials(t *testing.T) {
 		t.Errorf("redacted body %q, want five placeholders", got)
 	}
 
-	// A successful answer is returned as the API sent it.
-	if got := string(auth.RedactEchoedCredentials(&http.Response{StatusCode: http.StatusOK, Request: req}, []byte(body))); got != body {
-		t.Error("a 200 answer was changed")
+	// A successful answer is searched as well, and an answer to a request
+	// that carried no credential is not changed.
+	if again := string(auth.RedactEchoedCredentials(&http.Response{StatusCode: http.StatusOK, Request: req}, []byte(body))); again != got {
+		t.Errorf("a 200 answer: %q, want %q", again, got)
 	}
-	bearer := NewRestAuth(AuthConfig{Type: authTypeBearer, Credential: "c"}, svBucketHost, sigV4Store{}, slog.Default())
-	if got := string(bearer.RedactEchoedCredentials(resp, []byte(body))); got != body {
-		t.Error("another auth type changed the body")
+	plain, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, svBucketHost+"/", nil)
+	if got := string(auth.RedactEchoedCredentials(&http.Response{StatusCode: http.StatusForbidden, Request: plain}, []byte(body))); got != body {
+		t.Error("the answer to a request without credentials was changed")
 	}
 	if access, secret := sigV4AuthConfig().SigV4KeyPair(); access != svAccessKeyName || secret != svSecretKeyName {
 		t.Errorf("SigV4KeyPair = %q, %q", access, secret)

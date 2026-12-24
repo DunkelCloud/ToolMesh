@@ -65,7 +65,8 @@ func (a *forgetAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprintf(w, `{"token":"session-of-%s"}`, body.Pass) //nolint:gosec // G705: a JSON answer of a test API, not a page
 		return
 	}
-	_, _ = fmt.Fprintf(w, `{"session":%q}`, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")) //nolint:gosec // G705: a JSON answer of a test API, not a page
+	// In capitals: ToolMesh takes a token of the request out of the answer.
+	_, _ = fmt.Fprintf(w, `{"session":%q}`, strings.ToUpper(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))) //nolint:gosec // G705: a JSON answer of a test API, not a page
 }
 
 func (a *forgetAPI) seen() []string {
@@ -160,7 +161,7 @@ backend:
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(string(out), "session-of-"+wantSession) {
+		if !strings.Contains(string(out), strings.ToUpper("session-of-"+wantSession)) {
 			t.Errorf("call as %s rode on %s, want the session of %q", account, out, wantSession)
 		}
 	}

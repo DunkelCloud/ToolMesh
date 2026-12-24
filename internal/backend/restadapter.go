@@ -827,7 +827,72 @@ func (a *RESTAdapter) ValidateToolParams(ctx context.Context, toolName string, p
 // The account is resolved here, once, before anything is built or sent:
 // every request of the call, the child calls of a composite included, uses
 // that account, and the result names it in its metadata.
+//
+// Credentials that the requests of the call sent and the API quotes back do
+// not reach the caller. The answers are searched as they come in, and the
+// result once more: reading an answer as JSON or XML may decode a form of a
+// credential that the search of the answer did not see. A file that a binary
+// tool downloads is stored as the API sent it.
 func (a *RESTAdapter) Execute(ctx context.Context, toolName string, params map[string]any) (*ToolResult, error) {
+	ctx, sent := dadl.WithSentCredentials(ctx)
+	result, err := a.executeForAccount(ctx, toolName, params)
+	redactSentCredentials(result, sent)
+	if err != nil {
+		if text := err.Error(); sent.RedactString(text) != text {
+			err = &redactedError{text: sent.RedactString(text), err: err}
+		}
+	}
+	return result, err
+}
+
+// redactedError is an error whose text was redacted. It still unwraps to the
+// error it stands for, which gives the failure its class.
+type redactedError struct {
+	text string
+	err  error
+}
+
+// Error implements error.
+func (e *redactedError) Error() string { return e.text }
+
+// Unwrap returns the error the text was taken from.
+func (e *redactedError) Unwrap() error { return e.err }
+
+// redactSentCredentials replaces the credentials of the call's requests in
+// every text of result.
+func redactSentCredentials(result *ToolResult, sent *dadl.SentCredentials) {
+	if result == nil {
+		return
+	}
+	for i, item := range result.Content {
+		result.Content[i] = redactSentIn(item, sent)
+	}
+	for key, value := range result.Metadata {
+		result.Metadata[key] = redactSentIn(value, sent)
+	}
+}
+
+// redactSentIn replaces credentials in the strings of a JSON-like value, in
+// place where v is a map or a slice.
+func redactSentIn(v any, sent *dadl.SentCredentials) any {
+	switch val := v.(type) {
+	case string:
+		return sent.RedactString(val)
+	case map[string]any:
+		for key, child := range val {
+			val[key] = redactSentIn(child, sent)
+		}
+	case []any:
+		for i, child := range val {
+			val[i] = redactSentIn(child, sent)
+		}
+	}
+	return v
+}
+
+// executeForAccount is Execute without the search for credentials in the
+// result.
+func (a *RESTAdapter) executeForAccount(ctx context.Context, toolName string, params map[string]any) (*ToolResult, error) {
 	account := ""
 	if a.userAccounts != nil {
 		var err error
@@ -1315,9 +1380,12 @@ func (a *RESTAdapter) doRequest(ctx context.Context, tool *dadl.ToolDef, params 
 	if int64(len(body)) > limit {
 		return nil, nil, a.responseTooLarge(ctx, tool, resp, int64(len(body)), limit, binaryResp)
 	}
-	// An API may quote a credential of the request in its answer (S3 quotes
-	// the session token in some error answers); it never reaches the caller.
-	body = a.redactEchoed(tool, resp, body)
+	// An API may quote a credential of the request in its answer, such as in
+	// a link built from the request URL; it never reaches the caller. A file
+	// is stored as it came: a changed byte would make it a corrupt download.
+	if !binaryResp || resp.StatusCode >= http.StatusMultipleChoices {
+		body = a.redactEchoed(tool, resp, body)
+	}
 
 	return resp, body, nil
 }

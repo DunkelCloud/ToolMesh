@@ -29,6 +29,12 @@ for the full narrative and details.
   `team` or a caller whose grants only list backends. The audit entry of
   `upload_file` names the host of the URL and leaves its query out. See
   [Rights of the file tools](docs/configuration.md#rights-of-the-file-tools).
+- A credential that an API quotes in its answer no longer reaches the
+  caller: ToolMesh replaces what it sent with the call by `[REDACTED]` in
+  results, error texts and metadata, for every `auth.type` and every status,
+  not only a `sigv4` session token in an error answer. Downloaded files stay
+  as sent. See
+  [Requests to REST backends](docs/configuration.md#requests-to-rest-backends).
 - An installation counts as upgraded from a version without authorization,
   and gets the preset `open`, only when the data directory holds
   `oauth-state.json` or `audit.db` of an earlier run (or

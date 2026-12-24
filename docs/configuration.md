@@ -901,7 +901,9 @@ no login: approving takes a signature by the key of an approver's address.
   [login throttling](#login-throttling), with the same source address
   (see [Client address](#client-address)) and in Redis when it is
   connected, but apart from them: refused signatures never use up the login
-  limits.
+  limits. An approval of a request that is not pending answers `404`, counts
+  against no limit and leaves no audit entry, only a log line at `debug`
+  level: it needs no credential, and it changes nothing.
 
 The page loads only its own style sheet and scripts, which are part of the
 ToolMesh binary (Content Security Policy `default-src 'none'`, no other

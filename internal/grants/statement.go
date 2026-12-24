@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -75,13 +76,15 @@ func (s *Service) Statement(ctx context.Context, id, approver string, a Approval
 // statement builds the statement and returns it with the approver and the
 // address the signature must come from.
 func (s *Service) statement(ctx context.Context, id, approverName string, a Approval, audience string) (Statement, authz.Approver, bip322.Address, error) {
-	approver, addr, err := s.signer(approverName)
-	if err != nil {
-		return Statement{}, authz.Approver{}, bip322.Address{}, err
-	}
+	// The request first: for one that is not pending, the answer does not
+	// tell whether an approver has the name.
 	req, err := s.store.Get(ctx, StatePending, id)
 	if err != nil {
 		return Statement{}, authz.Approver{}, bip322.Address{}, notPending(id, err)
+	}
+	approver, addr, err := s.signer(approverName)
+	if err != nil {
+		return Statement{}, authz.Approver{}, bip322.Address{}, err
 	}
 	kit, ok := s.kit(req.Kit)
 	if !ok {
@@ -123,7 +126,9 @@ func (s *Service) signer(name string) (authz.Approver, bip322.Address, error) {
 // that text. The grant holds the entries the statement lists and no others,
 // even if the kit gains entries later. The statement names the request and
 // its nonce, and approving takes the request from the store, so a signature
-// approves once. Every call is audited, with the signature and the statement.
+// approves once. A call for a pending request is audited, with the signature
+// and the statement; any other approves nothing, and as it takes no
+// credential, recording it would let anybody fill the audit trail.
 func (s *Service) ApproveSigned(ctx context.Context, id string, sa SignedApproval) (Grant, error) {
 	start := s.now()
 	st, approver, addr, err := s.statement(ctx, id, sa.Approver, sa.Approval, sa.Audience)
@@ -131,6 +136,9 @@ func (s *Service) ApproveSigned(ctx context.Context, id string, sa SignedApprova
 		if verr := bip322.Verify(addr, []byte(st.Text), sa.Signature); verr != nil {
 			err = invalidf("the signature does not approve this request: %s", verr)
 		}
+	}
+	if errors.Is(err, ErrNotFound) {
+		return Grant{}, err
 	}
 	if err != nil {
 		entry := s.entry(auditApprove, start, Grant{ID: id})

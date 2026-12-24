@@ -13,6 +13,9 @@ for the full narrative and details.
 
 ### Security
 
+- The approval page (`/approve/<id>`) answers for an id without a pending
+  request with `404` and nothing else: no audit entry, and no hint whether
+  an approver exists.
 - Output policies now cover everything a script gets from a call. The error
   that `execute_code` throws repeated the API's message (`api_message`,
   `provider_code`) as it was before a policy masked it, and the listing of a

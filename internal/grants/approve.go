@@ -76,10 +76,22 @@ func (s *Service) ApprovalHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+ApprovePathPrefix+"/{$}", s.handleApprovePage)
 	mux.HandleFunc("GET "+ApprovePathPrefix+"/{id}", s.handleApprovePage)
-	mux.HandleFunc("GET "+ApprovePathPrefix+"/{id}/request", s.handleApproveRequest)
-	mux.HandleFunc("POST "+ApprovePathPrefix+"/{id}/statement", s.handleApproveStatement)
-	mux.HandleFunc("POST "+ApprovePathPrefix+"/{id}", s.handleApproveSigned)
+	mux.HandleFunc("GET "+ApprovePathPrefix+"/{id}/request", withID(s.handleApproveRequest))
+	mux.HandleFunc("POST "+ApprovePathPrefix+"/{id}/statement", withID(s.handleApproveStatement))
+	mux.HandleFunc("POST "+ApprovePathPrefix+"/{id}", withID(s.handleApproveSigned))
 	return mux
+}
+
+// withID answers a request whose id no request can have, which anybody can
+// send, before it is counted or recorded.
+func withID(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !validID(r.PathValue("id")) {
+			writeError(w, http.StatusNotFound, "there is no such request")
+			return
+		}
+		next(w, r)
+	}
 }
 
 // pageData fills the page template.
@@ -440,6 +452,7 @@ func (s *Service) handleApproveSigned(w http.ResponseWriter, r *http.Request) {
 	default:
 		// A request that is not pending, or a store that failed, says
 		// nothing about the signature.
+		s.logger.DebugContext(r.Context(), "signed approval not decided", "id", id, "remote", ip, "error", err)
 		s.throttle.Cancel(r.Context(), attempt)
 	}
 	if err != nil {

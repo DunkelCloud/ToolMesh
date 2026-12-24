@@ -441,3 +441,43 @@ func TestApprovalHandler_ThrottlesRefusedSignatures(t *testing.T) {
 		t.Errorf("approval after unknown requests = %d %s", rec.Code, rec.Body)
 	}
 }
+
+// TestApprovalHandler_NotPending pins that whoever sends an approval for an
+// id without a pending request, which takes no credential, learns nothing
+// about the approvers and leaves nothing in the audit trail.
+func TestApprovalHandler_NotPending(t *testing.T) {
+	env := newSigningEnv(t)
+	h := env.svc.ApprovalHandler()
+	pending := env.request(t, testKitNetDiag, "").Grant.ID
+	before := len(env.audit.entries)
+	for _, id := range []string{"nope", "aaaaaaaaaa", strings.ToUpper(pending), pending + "a", strings.Repeat("a", 100_000), "%E4%E4%E4%E4%E4"} {
+		answers := make([]string, 0, 4)
+		for _, name := range []string{testSigner, "nobody"} {
+			for _, suffix := range []string{"", "/statement"} {
+				rec := serveFrom(t, h, "203.0.113.7", ApprovePathPrefix+"/"+id+suffix, approvalBody{Approver: name, Signature: "x"})
+				if rec.Code != http.StatusNotFound || rec.Body.Len() > 200 {
+					t.Errorf("%.20s%s by %s = %d %.200s, want a short 404", id, suffix, name, rec.Code, rec.Body)
+				}
+				answers = append(answers, rec.Body.String())
+			}
+		}
+		if !slices.Equal(answers[:2], answers[2:]) {
+			t.Errorf("%.20s: the answers tell an approver from an unknown name: %q", id, answers)
+		}
+	}
+	if n := len(env.audit.entries) - before; n != 0 {
+		t.Errorf("%d audit entries for requests that are not pending", n)
+	}
+	// One that is pending is recorded.
+	if rec := serveFrom(t, h, "203.0.113.7", ApprovePathPrefix+"/"+pending, approvalBody{Approver: "nobody", Signature: "x"}); rec.Code != http.StatusBadRequest || len(env.audit.entries) != before+1 {
+		t.Errorf("refused approval = %d, %d audit entries", rec.Code, len(env.audit.entries)-before)
+	}
+}
+
+func TestNewID_Valid(t *testing.T) {
+	for range 100 {
+		if id, err := newID(); err != nil || !validID(id) {
+			t.Fatalf("newID = %q, %v", id, err)
+		}
+	}
+}

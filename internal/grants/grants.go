@@ -175,7 +175,10 @@ var idEncoding = base32.StdEncoding.WithPadding(base32.NoPadding)
 // idBytes is the randomness of a grant id: 50 bits in 10 characters. The id
 // is short enough to read out and type; it is not a secret, as approving
 // takes an approver's key.
-const idBytes = 7
+const (
+	idBytes  = 7
+	idLength = 10
+)
 
 // newID returns a random grant id of 10 characters.
 func newID() (string, error) {
@@ -183,7 +186,12 @@ func newID() (string, error) {
 	if _, err := rand.Read(b); err != nil {
 		return "", fmt.Errorf("generate grant id: %w", err)
 	}
-	return strings.ToLower(idEncoding.EncodeToString(b))[:10], nil
+	return strings.ToLower(idEncoding.EncodeToString(b))[:idLength], nil
+}
+
+// validID reports whether id has the form newID gives an id.
+func validID(id string) bool {
+	return len(id) == idLength && strings.Trim(id, "abcdefghijklmnopqrstuvwxyz234567") == ""
 }
 
 // FormatTTL renders a duration without zero units ("4h", "90m"); "" for zero

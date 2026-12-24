@@ -32,17 +32,18 @@ func TestNewGrantStore(t *testing.T) {
 	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
 	t.Cleanup(func() { _ = client.Close() })
 	for _, tc := range []struct {
-		name, env            string
-		secret               bool
-		connected, unreached *redis.Client
-		want                 string
+		name, env string
+		secret    bool
+		rdb       *redis.Client
+		reached   bool
+		want      string
 	}{
-		{"connected", url, false, client, nil, "*grants.RedisStore"},
-		{"named, not reached", url, false, nil, client, awaited},
-		{"named by the credential store, not reached", "", true, nil, client, awaited},
-		{"a URL that cannot be read", "keydb:6379", false, nil, nil, awaited},
-		{"not named", "", false, nil, client, "*grants.MemoryStore"},
-		{"none", "none", false, nil, nil, "*grants.MemoryStore"},
+		{"connected", url, false, client, true, "*grants.RedisStore"},
+		{"named, not reached", url, false, client, false, awaited},
+		{"named by the credential store, not reached", "", true, client, false, awaited},
+		{"a URL that cannot be read", "keydb:6379", false, nil, false, awaited},
+		{"not named", "", false, client, false, "*grants.MemoryStore"},
+		{"none", "none", false, nil, false, "*grants.MemoryStore"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("REDIS_URL", tc.env)
@@ -53,7 +54,7 @@ func TestNewGrantStore(t *testing.T) {
 			if tc.secret {
 				cfg.ApplySecrets(func(key string) (string, bool) { return url, key == "REDIS_URL" })
 			}
-			store, name := newGrantStore(t.Context(), cfg, tc.connected, tc.unreached, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			store, name := newGrantStore(t.Context(), cfg, tc.rdb, tc.reached, slog.New(slog.NewTextHandler(io.Discard, nil)))
 			if got := fmt.Sprintf("%T", store); got != tc.want || name == "" {
 				t.Errorf("store = %s (%q), want %s", got, name, tc.want)
 			}

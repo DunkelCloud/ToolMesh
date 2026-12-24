@@ -452,8 +452,11 @@ func main() {
 
 	var tokenStore auth.TokenStore = fileStore
 	var rateLimiter *auth.DCRRateLimiter
-	var redisClient *redis.Client    // nil unless Redis is connected
-	var unreachedRedis *redis.Client // the client of a Redis that did not answer
+	// The client of the Redis to share limits through: one that answers, or
+	// one that REDIS_URL names. While it does not answer, each limiter
+	// counts in process memory.
+	var redisClient *redis.Client
+	redisReached := false
 
 	if cfg.RedisURL != "" && cfg.RedisURL != "none" {
 		redisOpts, err := redis.ParseURL(cfg.RedisURL)
@@ -463,20 +466,20 @@ func main() {
 			rdb := redis.NewClient(redisOpts)
 			defer func() { _ = rdb.Close() }()
 
+			hybrid := auth.NewHybridTokenStore(auth.NewRedisTokenStore(rdb), fileStore)
+			tokenStore = hybrid
 			if err := rdb.Ping(ctx).Err(); err != nil {
-				logger.Warn("Redis not reachable, using file-only token store", "error", err)
-				// Redis may hold a copy of the tokens issued before this
-				// start. The file store keeps a record of the ones revoked
-				// or spent from now on, for the start that reaches Redis.
-				fileStore.RememberRemovals()
-				unreachedRedis = rdb
+				logger.Warn("Redis not reachable, using the file-based token store until it is", "error", err)
+				hybrid.AwaitPrimary(cfg.RedisNamed())
 			} else {
 				logger.Info("Redis connected, using hybrid token store")
-				redisStore := auth.NewRedisTokenStore(rdb)
-				tokenStore = auth.NewHybridTokenStore(redisStore, fileStore)
-				rateLimiter = auth.NewDCRRateLimiter(rdb)
+				redisReached = true
+				hybrid.WarmUp(ctx)
+			}
+			go hybrid.Run(ctx, func(ctx context.Context) error { return rdb.Ping(ctx).Err() })
+			if redisReached || cfg.RedisNamed() {
 				redisClient = rdb
-				fileStore.WarmUp(ctx, redisStore)
+				rateLimiter = auth.NewDCRRateLimiter(rdb)
 			}
 		}
 	}
@@ -562,7 +565,7 @@ func main() {
 	// restart and are shared between instances, otherwise in process memory.
 	var grantService *grants.Service
 	if authzEngine.embedded != nil {
-		grantStore, grantStoreName := newGrantStore(ctx, cfg, redisClient, unreachedRedis, logger)
+		grantStore, grantStoreName := newGrantStore(ctx, cfg, redisClient, redisReached, logger)
 		// Refused signatures on the approval page are counted like failed
 		// logins, in a namespace of their own and shared through Redis.
 		var approvalThrottle *auth.LoginThrottle
@@ -1325,13 +1328,13 @@ func loadUnits(ctx context.Context, unitsDir, dadlDir string, creds credentials.
 // newGrantStore returns the store for kit requests and grants, and its name
 // for the log. A Redis the operator named is used or waited for, never
 // replaced by process memory: a grant it holds could not be revoked then.
-func newGrantStore(ctx context.Context, cfg *config.Config, connected, unreached *redis.Client, logger *slog.Logger) (store grants.Store, name string) {
+func newGrantStore(ctx context.Context, cfg *config.Config, rdb *redis.Client, reached bool, logger *slog.Logger) (store grants.Store, name string) {
 	switch {
-	case connected != nil:
-		return grants.NewRedisStore(connected), "redis"
+	case reached:
+		return grants.NewRedisStore(rdb), "redis"
 	case cfg.RedisNamed():
 		logger.Warn("kits cannot be requested, granted or revoked until Redis answers; REDIS_URL=none keeps them in process memory instead")
-		return grants.AwaitRedis(ctx, unreached, logger), "redis, not reached yet"
+		return grants.AwaitRedis(ctx, rdb, logger), "redis, not reached yet"
 	}
 	return grants.NewMemoryStore(), "process-local"
 }

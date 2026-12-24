@@ -22,8 +22,18 @@ for the full narrative and details.
 - Request headers may have 64 KiB in total, 1 MiB before.
 - With several instances on one Redis, a token revoked, or a refresh token or
   authorization code used, at one instance is refused at all of them, also at
-  the one that issued it. An instance that cannot reach Redis does not learn
-  what was revoked at another; `SECURITY.md` and the documentation say so.
+  the one that issued it, once every instance runs this version. An instance
+  that cannot reach Redis does not learn what was revoked at another;
+  `SECURITY.md` and the documentation say so.
+- An instance that cannot reach Redis and does not hold the token it is asked
+  about answers `503` with `Retry-After` at `/revoke` and `/token`. Before,
+  `/revoke` answered `200` although nothing was revoked, and `/token` refused
+  a refresh token that was valid.
+- A ToolMesh that starts while Redis does not answer uses Redis as soon as it
+  does. Before, it kept its tokens in its own file until the next start, and
+  did not learn what was revoked at other instances. After an outage of Redis,
+  the tokens, codes and clients of that time are copied there, also without a
+  restart.
 - When `REDIS_URL` names a Redis that does not answer at the start, kits
   cannot be requested, granted or revoked until it does, and the approver API
   answers `503`. Before, they were kept in process memory meanwhile: a

@@ -169,30 +169,39 @@ const (
 // Several instances share one Redis, and each has a file store with a copy
 // of what it wrote: a key that is missing says nothing, since Redis may have
 // lost it, and the instance goes on with its copy. This mark tells it that
-// the entry is gone. The rest of the mark names the call that left it.
+// the entry is gone. The rest of the mark names the instance that left it.
 const removedPrefix = "removed:"
 
 // errRemoved is returned for an entry that was revoked or used, here or by
 // another instance. It is an ErrNotFound.
 var errRemoved = fmt.Errorf("%w: revoked or used", ErrNotFound)
 
-// errOwnMark is returned when a removal finds its own mark: the client sent
-// the command again because the answer to the first one was lost, and the
-// entry with it.
-var errOwnMark = errors.New("the entry was removed by this call, its value is lost")
+// errRemovedHere is the errRemoved of an entry that this instance removed: by
+// another request or by HybridTokenStore.reconcile a moment before, or by
+// this very call, sent again because the answer to it was lost. What the
+// file store holds decides which request gets the entry then.
+var errRemovedHere = fmt.Errorf("%w by this instance", errRemoved)
+
+// ErrUnavailable is returned for a token or code this instance does not hold
+// while the store the instances share cannot be asked: whether it is valid
+// is not known.
+var ErrUnavailable = errors.New("the token store cannot be reached")
 
 // removeScript puts the mark ARGV[1] in the place of an entry for the time
 // the entry had left, and returns the entry; a mark that is there already is
-// returned as it is.
+// returned as it is. A Redis that is out of memory takes no mark: the entry
+// goes all the same.
 var removeScript = redis.NewScript(`
 local val = redis.call("GET", KEYS[1])
 if not val or string.sub(val, 1, 8) == "removed:" then
 	return val
 end
 local ttl = redis.call("PTTL", KEYS[1])
+local set = false
 if ttl > 0 then
-	redis.call("SET", KEYS[1], ARGV[1], "PX", ttl)
-else
+	set = redis.pcall("SET", KEYS[1], ARGV[1], "PX", ttl)
+end
+if not set or set.err then
 	redis.call("DEL", KEYS[1])
 end
 return val
@@ -212,24 +221,25 @@ return 1
 // RedisTokenStore implements TokenStore backed by Redis.
 type RedisTokenStore struct {
 	rdb *redis.Client
+	// mark is what this instance leaves in the place of an entry it removes.
+	mark string
 }
 
 // remove takes the entry of key in one step, leaves a mark in its place and
 // returns it. A key that does not exist is ErrNotFound, an entry that was
-// removed before errRemoved; a Redis that cannot be asked is an error of its
-// own. They must stay apart: after an error Redis may still hold the entry,
+// removed before errRemoved, or errRemovedHere when this instance did it; a
+// Redis that cannot be asked is an error of its own. They must stay apart: after an error Redis may still hold the entry,
 // and a caller that takes it elsewhere has to remember that (see
 // HybridTokenStore).
 func (s *RedisTokenStore) remove(ctx context.Context, key string) (string, error) {
-	mark := removedPrefix + rand.Text()
-	val, err := removeScript.Run(ctx, s.rdb, []string{key}, mark).Text()
+	val, err := removeScript.Run(ctx, s.rdb, []string{key}, s.mark).Text()
 	switch {
 	case errors.Is(err, redis.Nil):
 		return "", ErrNotFound
 	case err != nil:
 		return "", err
-	case val == mark:
-		return "", errOwnMark
+	case val == s.mark:
+		return "", errRemovedHere
 	case strings.HasPrefix(val, removedPrefix):
 		return "", errRemoved
 	}
@@ -248,7 +258,7 @@ func (s *RedisTokenStore) save(ctx context.Context, key string, value []byte, tt
 
 // NewRedisTokenStore creates a new Redis-backed token store.
 func NewRedisTokenStore(rdb *redis.Client) *RedisTokenStore {
-	return &RedisTokenStore{rdb: rdb}
+	return &RedisTokenStore{rdb: rdb, mark: removedPrefix + rand.Text()}
 }
 
 // SaveClient stores an OAuth client registration in Redis. The key expires
@@ -341,7 +351,7 @@ func (s *RedisTokenStore) GetToken(ctx context.Context, accessToken string) (*To
 // DeleteToken removes an access token from the store.
 func (s *RedisTokenStore) DeleteToken(ctx context.Context, accessToken string) error {
 	_, err := s.remove(ctx, prefixToken+accessToken)
-	if errors.Is(err, ErrNotFound) || errors.Is(err, errOwnMark) {
+	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
 	return err

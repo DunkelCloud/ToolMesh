@@ -25,8 +25,8 @@ import (
 )
 
 // ErrUnavailable is returned by an AwaitedStore that has not reached its
-// Redis yet.
-var ErrUnavailable = errors.New("grants are not available: the Redis named in REDIS_URL has not been reached since ToolMesh started")
+// Redis yet. The approval page shows it to anybody; the log says more.
+var ErrUnavailable = errors.New("grants are not available right now, try again later")
 
 // awaitInterval is how often an AwaitedStore tries to reach its Redis.
 const awaitInterval = 5 * time.Second

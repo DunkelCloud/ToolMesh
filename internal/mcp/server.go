@@ -1992,6 +1992,10 @@ func (s *Server) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Req
 	}
 
 	ac, err := s.tokenStore.ConsumeAuthCode(ctx, code)
+	if errors.Is(err, auth.ErrUnavailable) {
+		s.tokenStoreUnavailable(w, r, loginMethodOAuthCode, err)
+		return
+	}
 	if err != nil {
 		s.metrics.RecordLogin(loginMethodOAuthCode, "failure")
 		writeJSON(w, http.StatusBadRequest, map[string]string{outcomeError: invalidGrantError})
@@ -2112,6 +2116,20 @@ func (s *Server) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Req
 	})
 }
 
+// tokenStoreUnavailable answers a request with a code or token this instance
+// does not hold while the store the instances share cannot be asked. It may
+// be valid: a client told otherwise drops it, or takes it for revoked. method
+// names the grant for the metrics, and is empty for a revocation.
+func (s *Server) tokenStoreUnavailable(w http.ResponseWriter, r *http.Request, method string, err error) {
+	if method != "" {
+		s.metrics.RecordLogin(method, "failure")
+	}
+	s.logger.WarnContext(r.Context(), "token store unavailable, the client has to try again",
+		"path", r.URL.Path, outcomeError, err, logKeyRemote, auth.ClientIP(r))
+	w.Header().Set("Retry-After", authUnavailableRetryAfter)
+	writeJSON(w, http.StatusServiceUnavailable, map[string]string{outcomeError: oauthErrTemporarilyUnavailable})
+}
+
 func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	refreshToken := r.FormValue(oauthRefreshToken) //nolint:gosec // G120: body size limited in handleToken
@@ -2129,6 +2147,10 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 	}
 
 	oldTI, err := s.tokenStore.ConsumeRefreshToken(ctx, refreshToken)
+	if errors.Is(err, auth.ErrUnavailable) {
+		s.tokenStoreUnavailable(w, r, loginMethodOAuthRefresh, err)
+		return
+	}
 	if err != nil {
 		s.metrics.RecordLogin(loginMethodOAuthRefresh, "failure")
 		writeJSON(w, http.StatusBadRequest, map[string]string{outcomeError: invalidGrantError})
@@ -2328,7 +2350,8 @@ func (s *Server) currentIdentityIn(users *auth.UserStore, userID string) (id tok
 // access and refresh tokens issued here. Holding a token is enough to revoke
 // it: the clients are public (token_endpoint_auth_method none), and revoking
 // only takes access away. Revoking either token of a pair revokes both. The
-// answer is 200 whether or not the token was known (RFC 7009 section 2.2).
+// answer is 200 whether or not the token was known (RFC 7009 section 2.2),
+// and 503 when the store cannot tell.
 //
 // The endpoint takes no credential and every request makes the token store
 // look a token up, so the requests of one client address are limited (see
@@ -2354,7 +2377,12 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.tokenStore != nil {
-		s.revokeToken(r, token)
+		if err := s.revokeToken(r, token); err != nil {
+			// The token may live on: RFC 7009 section 2.2.1 has the client
+			// try again after a 503.
+			s.tokenStoreUnavailable(w, r, "", err)
+			return
+		}
 	}
 	w.WriteHeader(http.StatusOK)
 }
@@ -2396,23 +2424,36 @@ func (s *Server) revocationAllowed(w http.ResponseWriter, r *http.Request, token
 }
 
 // revokeToken removes token, as access or refresh token, together with the
-// other token of its pair.
-func (s *Server) revokeToken(r *http.Request, token string) {
+// other token of its pair. It returns an error when the store could not say
+// whether it knows the token, or could not remove one of the two. The refresh
+// token goes first: the access token still names it when the client tries
+// again.
+func (s *Server) revokeToken(r *http.Request, token string) error {
 	ctx := r.Context()
 	if ti, err := s.tokenStore.GetToken(ctx, token); err == nil {
-		_ = s.tokenStore.DeleteToken(ctx, ti.AccessToken)
 		if ti.RefreshToken != "" {
-			_, _ = s.tokenStore.ConsumeRefreshToken(ctx, ti.RefreshToken)
+			if _, err := s.tokenStore.ConsumeRefreshToken(ctx, ti.RefreshToken); errors.Is(err, auth.ErrUnavailable) {
+				return err
+			}
 		}
-		s.logger.InfoContext(ctx, "oauth token revoked", "kind", "access_token", "clientId", ti.ClientID, logKeyRemote, auth.ClientIP(r))
-		return
+		if err := s.tokenStore.DeleteToken(ctx, ti.AccessToken); err != nil {
+			return err
+		}
+		s.logTokenRevoked(r, "access_token", ti.ClientID)
+		return nil
 	}
-	if ti, err := s.tokenStore.ConsumeRefreshToken(ctx, token); err == nil {
+	ti, err := s.tokenStore.ConsumeRefreshToken(ctx, token)
+	switch {
+	case errors.Is(err, auth.ErrUnavailable):
+		return err
+	case err == nil:
 		if ti.AccessToken != "" {
-			_ = s.tokenStore.DeleteToken(ctx, ti.AccessToken)
+			if err := s.tokenStore.DeleteToken(ctx, ti.AccessToken); err != nil {
+				return err
+			}
 		}
-		s.logger.InfoContext(ctx, "oauth token revoked", "kind", "refresh_token", "clientId", ti.ClientID, logKeyRemote, auth.ClientIP(r))
-		return
+		s.logTokenRevoked(r, "refresh_token", ti.ClientID)
+		return nil
 	}
 	// An access token that expired may be gone from the store while its
 	// refresh token still lives; find the pair through the refresh token.
@@ -2420,10 +2461,16 @@ func (s *Server) revokeToken(r *http.Request, token string) {
 		if rt, err := pl.RefreshTokenOf(ctx, token); err == nil {
 			if ti, err := s.tokenStore.ConsumeRefreshToken(ctx, rt); err == nil {
 				_ = s.tokenStore.DeleteToken(ctx, token)
-				s.logger.InfoContext(ctx, "oauth token revoked", "kind", "expired_access_token", "clientId", ti.ClientID, logKeyRemote, auth.ClientIP(r))
+				s.logTokenRevoked(r, "expired_access_token", ti.ClientID)
 			}
 		}
 	}
+	return nil
+}
+
+// logTokenRevoked logs a revocation by the kind of token that was sent.
+func (s *Server) logTokenRevoked(r *http.Request, kind, clientID string) {
+	s.logger.InfoContext(r.Context(), "oauth token revoked", "kind", kind, "clientId", clientID, logKeyRemote, auth.ClientIP(r))
 }
 
 // handleHealth reports liveness plus the aggregate backend health. The

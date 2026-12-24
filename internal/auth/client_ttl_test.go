@@ -222,7 +222,7 @@ func TestHybridStore_ExpiredClientNotServedFromFile(t *testing.T) {
 	}
 }
 
-func TestFileTokenStore_WarmUpSkipsExpiredClients(t *testing.T) {
+func TestHybridStore_WarmUpSkipsExpiredClients(t *testing.T) {
 	ctx := context.Background()
 	fs, err := NewFileTokenStore(t.TempDir())
 	if err != nil {
@@ -233,7 +233,7 @@ func TestFileTokenStore_WarmUpSkipsExpiredClients(t *testing.T) {
 	_ = fs.SaveClient(ctx, &OAuthClient{ClientID: testClientUsed, ExpiresAt: now.Add(time.Hour)})
 
 	redisStore, mr := newTestRedis(t)
-	fs.WarmUp(ctx, redisStore)
+	NewHybridTokenStore(redisStore, fs).WarmUp(ctx)
 
 	if mr.Exists(prefixClient + testClientUnused) {
 		t.Error("expired client copied to Redis")

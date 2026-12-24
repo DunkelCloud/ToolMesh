@@ -30,7 +30,7 @@ ToolMesh moves the keys, the permissions and the record of calls into one servic
 
 ## How it works
 
-Every tool call runs through the same steps. A step that fails stops the call, and every exit writes an audit entry.
+Every tool call runs through the same steps. A step that fails stops the call, and the audit entry says where it ended.
 
 ```
 MCP client (Claude Code, Claude Desktop, ChatGPT, ...)

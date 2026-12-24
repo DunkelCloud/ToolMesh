@@ -34,9 +34,11 @@ const Redacted = "[REDACTED]"
 const ElidedKey = "…"
 
 // ParamLimit bounds what ShownParams keeps of the arguments of a call.
+// The bytes are those of the texts as JSON, where a control character takes
+// six.
 type ParamLimit struct {
 	Text   int // bytes of one text
-	Total  int // bytes of all names and texts together
+	Total  int // bytes of all names and texts together, notes included
 	Values int // number of values, those of nested objects and lists included
 }
 
@@ -52,30 +54,74 @@ var (
 const maxParamDepth = 64
 
 // secretName matches the names of arguments that hold a secret, in the form
-// nameWords gives them.
-var secretName = regexp.MustCompile(`(^|_)(passwords?|passwd|passphrase|pwd|secrets?|credentials?|authorization|cookies?|(api|private|secret|access|signing|encryption)_?keys?|[a-z]*tokens?)$`)
+// SecretName gives them.
+var secretName = regexp.MustCompile(`(` +
+	// Also at the end of a longer word: dbpassword, clientsecret.
+	`(password|passwd|passphrase|passwort|secret)s?(_?(old|new|current|confirm|confirmation|repeat|value|text|id))?` +
+	`|(^|_)(pass|pwd|psk|credentials?|authorization|auth_?info2?|cookies?` +
+	`|(api|private|priv|secret|access|signing|encryption|(pre_?)?shared|ssl|tls|auth|licen[cs]e|master|session|client)_?keys?` +
+	`|[a-z]*tokens?)` +
+	`)$`)
 
 // cursorName matches names that end like a secret and hold none: the
 // position in a listing, and counts of tokens.
-var cursorName = regexp.MustCompile(`(^|_)((page|next|continuation|sync|start|starting|resume|delta|max|min|num|prompt|completion|output|input|total|stop)_?tokens?|(max|total)_[a-z_]*tokens)$`)
+var cursorName = regexp.MustCompile(`(^|_)((page|next|continuation|pagination|sync|start|starting|resume|delta|max|min|num|budget|prompt|completion|output|input|total|stop)_?tokens?|(max|total)_[a-z_]*tokens)$`)
 
-// camelHump is the place in a name where camel case starts a new word.
-var camelHump = regexp.MustCompile(`([a-z0-9])([A-Z])`)
+// The places in a name where camel case starts a new word: clientSecret,
+// AWSSecretKey.
+var (
+	camelHump    = regexp.MustCompile(`([a-z0-9])([A-Z])`)
+	camelAcronym = regexp.MustCompile(`([A-Z])([A-Z][a-z])`)
+)
 
 // SecretName reports whether an argument of this name holds a secret, going
-// by its last words: password, new_password, clientSecret, x-api-key.
+// by its last words: password, new_password, clientSecret, x-api-key,
+// user[password].
 func SecretName(name string) bool {
 	if len(name) > 256 {
 		name = name[len(name)-256:]
 	}
-	name = strings.ToLower(camelHump.ReplaceAllString(name, "${1}_$2"))
+	name = camelAcronym.ReplaceAllString(camelHump.ReplaceAllString(name, "${1}_$2"), "${1}_$2")
 	name = strings.Map(func(r rune) rune {
-		if r == '-' || r == ' ' || r == '.' {
-			return '_'
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			return r
 		}
-		return r
-	}, name)
+		return '_'
+	}, strings.ToLower(name))
+	name = strings.TrimRight(name, "_")
 	return secretName.MatchString(name) && !cursorName.MatchString(name)
+}
+
+// holdsSecret reports whether v is a secret when it stands under a name that
+// says so. A switch (reset_password: true) is none, nor is an empty value.
+func holdsSecret(v any) bool {
+	switch x := v.(type) {
+	case nil, bool:
+		return false
+	case string:
+		return x != ""
+	}
+	return true
+}
+
+// namedPair returns the key of the value in an object that is a pair of a
+// name and a value, as variables and settings are often written, when the
+// name says that the value is a secret; "" for any other object.
+func namedPair(m map[string]any) string {
+	named, value := false, ""
+	for key, v := range m {
+		switch strings.ToLower(key) {
+		case "name", "key":
+			name, ok := v.(string)
+			named = named || (ok && SecretName(name))
+		case "value":
+			value = key
+		}
+	}
+	if !named {
+		return ""
+	}
+	return value
 }
 
 // ShownParams is the arguments of a call as the audit trail and every other
@@ -107,13 +153,14 @@ func elided(n int) string { return fmt.Sprintf("… (%d more not listed)", n) }
 // object copies the members of m in the order of their names.
 func (s *shower) object(m map[string]any, depth int) map[string]any {
 	out := make(map[string]any, min(len(m), max(s.values, 0)))
+	pair := namedPair(m)
 	for i, name := range slices.Sorted(maps.Keys(m)) {
 		if s.spent() {
 			out[ElidedKey] = elided(len(m) - i)
 			break
 		}
 		shown := s.text(name)
-		if v := m[name]; v != nil && v != "" && SecretName(name) {
+		if v := m[name]; (SecretName(name) || name == pair) && holdsSecret(v) {
 			s.values--
 			out[shown] = Redacted
 		} else {
@@ -166,9 +213,34 @@ func (s *shower) value(v any, depth int) any {
 
 // text cuts a text to the limit of one text and to what is left of all.
 func (s *shower) text(text string) string {
-	keep := min(s.limit.Text, max(s.bytes, 0))
-	s.bytes -= min(len(text), s.limit.Text)
-	return cutText(text, keep, true)
+	keep, size := jsonPrefix(text, min(s.limit.Text, max(s.bytes, 0)))
+	shown := cutText(text, keep, true)
+	s.bytes -= size + len(shown) - keep // the note, if there is one
+	return shown
+}
+
+// jsonPrefix returns how many bytes of text fit into limit bytes of JSON,
+// and how many bytes of JSON they are.
+func jsonPrefix(text string, limit int) (keep, size int) {
+	for i, r := range text {
+		width := utf8.RuneLen(r)
+		n := width
+		switch {
+		case r == utf8.RuneError:
+			_, width = utf8.DecodeRuneInString(text[i:])
+			n = len(`\ufffd`)
+		case r == '"' || r == '\\' || r == '\n' || r == '\r' || r == '\t':
+			n = 2
+		case r < ' ' || r == '<' || r == '>' || r == '&' || r == '\u2028' || r == '\u2029':
+			n = len(`\u0000`)
+		}
+		if size+n > limit {
+			return i, size
+		}
+		size += n
+		keep = i + width
+	}
+	return keep, size
 }
 
 // cutText is text when it has at most keep bytes, and otherwise its start
@@ -190,12 +262,16 @@ func cutText(text string, keep int, digest bool) string {
 }
 
 // Limits of the other texts of an entry, in bytes, and of its metadata. A
-// name may be a client_id that is a URL.
+// name may be a client_id that is a URL. ToolMesh writes the metadata itself,
+// and a signed approval has its whole statement there, which names every
+// tool of the kit and proves nothing when a part of it is missing; the limit
+// is far above any statement.
 const (
-	maxEntryName     = 2 << 10
-	maxEntryError    = 4 << 10
-	maxEntryMetadata = 64
-	maxChildEvents   = 1000
+	maxEntryName          = 2 << 10
+	maxEntryError         = 4 << 10
+	maxEntryMetadataValue = 1 << 20
+	maxEntryMetadata      = 64
+	maxChildEvents        = 1000
 )
 
 // bounded is the entry with every text a caller or an API has a hand in cut
@@ -213,7 +289,7 @@ func (e AuditEntry) bounded() AuditEntry {
 				metadata[ElidedKey] = elided(len(e.Metadata) - i)
 				break
 			}
-			metadata[cutText(key, maxEntryName, false)] = cutText(e.Metadata[key], maxEntryError, false)
+			metadata[cutText(key, maxEntryName, false)] = cutText(e.Metadata[key], maxEntryMetadataValue, false)
 		}
 		e.Metadata = metadata
 	}

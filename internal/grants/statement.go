@@ -64,6 +64,9 @@ type SignedApproval struct {
 	// Signature is the BIP-322 signature of the statement by the key of the
 	// approver's address.
 	Signature string
+	// Remote is the address the approval came from, for the audit entry of
+	// one that is refused; "" when it is not known.
+	Remote string
 }
 
 // Statement returns the statement an approver signs to approve the pending
@@ -141,8 +144,14 @@ func (s *Service) ApproveSigned(ctx context.Context, id string, sa SignedApprova
 		return Grant{}, err // no such request, or a store that failed
 	}
 	if err != nil {
-		entry := s.entry(auditApprove, start, Grant{ID: id})
-		entry.Metadata["approver"] = truncateRunes(cleanText(sa.Approver), maxAuditArgLen)
+		refused, gerr := s.store.Get(ctx, StatePending, id)
+		if gerr != nil {
+			refused = Grant{ID: id}
+		}
+		entry := s.entry(auditApprove, start, refused)
+		// Nothing shows that it was the approver: the name is a claim.
+		entry.Metadata["approver_claimed"] = truncateRunes(cleanText(sa.Approver), maxAuditArgLen)
+		setIfAny(entry.Metadata, "remote", sa.Remote)
 		entry.Metadata["approved_with"] = ApprovedWithSignature
 		s.record(ctx, entry, err)
 		return Grant{}, err

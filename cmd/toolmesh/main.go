@@ -672,6 +672,8 @@ func main() {
 		// the headers proxies add take a few KiB.
 		MaxHeaderBytes: 64 << 10,
 	}
+	cancelCalls := cancelRequests(srv)
+	defer cancelCalls()
 
 	// TLS on the main listener is optional. Without a certificate it speaks
 	// plain http, as behind a reverse proxy that ends TLS. With one, from
@@ -725,12 +727,10 @@ func main() {
 		logger.Info("shutting down")
 		cancel()
 
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer shutdownCancel()
+		shutdownServer(srv, cancelCalls, shutdownGrace, shutdownCancelGrace, logger)
 
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			logger.Error("http server shutdown error", "error", err)
-		}
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer shutdownCancel()
 		if metricsSrv != nil {
 			if err := metricsSrv.Shutdown(shutdownCtx); err != nil {
 				logger.Error("metrics server shutdown error", "error", err)
@@ -775,8 +775,7 @@ func main() {
 		logger.Error("credentials page listener shutdown error", "error", err)
 	}
 	pageCancel()
-	// Calls in flight get their time as well: a process that ends here cuts
-	// them off, and leaves no audit entry of what they did.
+	// Calls in flight get their time as well, see shutdownServer.
 	<-drained
 	calls.Save()
 

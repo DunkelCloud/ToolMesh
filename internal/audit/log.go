@@ -52,9 +52,11 @@ func NewLogStore() *LogStore {
 }
 
 // Record writes an audit entry as structured log lines.
-func (s *LogStore) Record(ctx context.Context, entry AuditEntry) error {
+func (s *LogStore) Record(_ context.Context, entry AuditEntry) error {
 	entry = entry.bounded()
-	w := lineWriter{ctx: ctx, handler: slog.Default().Handler()}
+	// Not the context of the request: the handler of ToolMesh adds the
+	// trace ID of the request to a line, and the entry has its own.
+	w := lineWriter{ctx: context.Background(), handler: slog.Default().Handler()}
 	attrs := []any{
 		"trace_id", entry.TraceID,
 		"timestamp", entry.Timestamp,

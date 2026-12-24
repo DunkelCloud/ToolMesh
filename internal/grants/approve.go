@@ -444,7 +444,7 @@ func (s *Service) handleApproveSigned(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusTooManyRequests, fmt.Sprintf("too many refused signatures; try again in %d seconds", secs))
 		return
 	}
-	g, err := s.ApproveSigned(r.Context(), id, SignedApproval{Approver: body.Approver, Approval: a, Audience: s.audience(r), Signature: body.Signature})
+	g, err := s.ApproveSigned(r.Context(), id, SignedApproval{Approver: body.Approver, Approval: a, Audience: s.audience(r), Signature: body.Signature, Remote: ip})
 	switch {
 	case err == nil:
 		s.throttle.Success(r.Context(), attempt)

@@ -499,6 +499,47 @@ func (e *Executor) execute(ctx context.Context, req ExecuteToolRequest, builtin 
 		e.logger.DebugContext(ctx, "gate pre-execution passed", "tool", req.ToolName)
 	}
 
+	// Step 5 as a function, nil without policies: it hands a response to the
+	// policies, which change it in place, and says whether they did.
+	var postGate func(*backend.ToolResult) (changed bool, err error)
+	if e.gate != nil && e.gate.HasPolicies() {
+		postGate = func(result *backend.ToolResult) (bool, error) {
+			e.logger.DebugContext(ctx, "gate post-execution start", "tool", req.ToolName)
+			metadataAsChecked := backend.MetadataAsChecked(result)
+			post, err := e.gate.EvaluatePost(gate.GateContext{
+				User:       *uc,
+				Tool:       req.ToolName,
+				ToolAccess: toolAccess,
+				Params:     req.Params,
+				Response:   result,
+				Kits:       holding.kitNames(),
+				KitCovered: kit != "",
+			})
+			if err != nil {
+				return false, err
+			}
+			metadataAsChecked()
+			entry.Modifications = append(entry.Modifications, e.recordedModifications(post.Modifications, builtin)...)
+			e.logger.DebugContext(ctx, "gate post-execution passed", "tool", req.ToolName)
+			return len(post.Modifications) > 0, nil
+		}
+	}
+	// gateRefusal records that the policies refused the response, and is
+	// the answer to the caller.
+	gateRefusal := func(err error) *backend.ToolResult {
+		e.logger.WarnContext(ctx, "gate post-execution rejected",
+			"tool", req.ToolName,
+			"user", uc.UserID,
+			"error", err,
+		)
+		entry.DurationMs = time.Since(start).Milliseconds()
+		entry.Status = statusDenied
+		entry.Error = fmt.Sprintf("gate rejected (post-execution): %v", err)
+		record(toolerr.ClassPolicy)
+		return backend.RefusalResult(toolerr.CodeGateRejected, traceID,
+			fmt.Sprintf("Gate rejected (post-execution): %s", err))
+	}
+
 	// Step 4: Backend execution (with context timeout)
 	e.logger.DebugContext(ctx, "backend execution start", "tool", req.ToolName)
 
@@ -523,9 +564,15 @@ func (e *Executor) execute(ctx context.Context, req ExecuteToolRequest, builtin 
 		err = urlredact.URLErrors(err)
 		e.logger.DebugContext(ctx, "backend execution failed", "tool", req.ToolName, "error", err)
 		entry.DurationMs = time.Since(start).Milliseconds()
+		class := backend.ErrorClass(err)
+		if postGate != nil {
+			var gateErr error
+			if err, gateErr = gatedError(err, class, postGate); gateErr != nil {
+				return gateRefusal(gateErr), nil
+			}
+		}
 		entry.Status = statusError
 		entry.Error = err.Error()
-		class := backend.ErrorClass(err)
 		record(class)
 		failure := callFailure(traceID, fmt.Errorf("backend execution failed for %s: %w", req.ToolName, err))
 		failure.SetupHelp = e.setupHelp(routed, class)
@@ -556,37 +603,10 @@ func (e *Executor) execute(ctx context.Context, req ExecuteToolRequest, builtin 
 	}
 
 	// Step 5: Post-execution gate — filter/mask response
-	if e.gate != nil && e.gate.HasPolicies() {
-		e.logger.DebugContext(ctx, "gate post-execution start", "tool", req.ToolName)
-		metadataAsChecked := backend.MetadataAsChecked(result)
-		gctx := gate.GateContext{
-			User:       *uc,
-			Tool:       req.ToolName,
-			ToolAccess: toolAccess,
-			Params:     req.Params,
-			Response:   result,
-			Kits:       holding.kitNames(),
-			KitCovered: kit != "",
+	if postGate != nil {
+		if _, err := postGate(result); err != nil {
+			return gateRefusal(err), nil
 		}
-		post, err := e.gate.EvaluatePost(gctx)
-		if err != nil {
-			e.logger.WarnContext(ctx, "gate post-execution rejected",
-				"tool", req.ToolName,
-				"user", uc.UserID,
-				"error", err,
-			)
-			entry.DurationMs = time.Since(start).Milliseconds()
-			entry.Status = statusDenied
-			entry.Error = fmt.Sprintf("gate rejected (post-execution): %v", err)
-			record(toolerr.ClassPolicy)
-			return backend.RefusalResult(toolerr.CodeGateRejected, traceID,
-				fmt.Sprintf("Gate rejected (post-execution): %s", err)), nil
-		}
-		metadataAsChecked()
-		if len(post.Modifications) > 0 {
-			entry.Modifications = append(entry.Modifications, e.recordedModifications(post.Modifications, builtin)...)
-		}
-		e.logger.DebugContext(ctx, "gate post-execution passed", "tool", req.ToolName)
 	}
 
 	// Record metadata
@@ -635,6 +655,39 @@ func callFailure(traceID string, err error) *toolerr.Error {
 	return failure
 }
 
+// gatedError hands the text of a failed call to the policies, as they see a
+// result that says it is an error: the answer of an MCP server that failed on
+// the level of the protocol is in it. The error returned has the text as the
+// policies left it, and without a change it is err itself. gateErr is their
+// refusal.
+func gatedError(err error, class toolerr.Class, postGate func(*backend.ToolResult) (bool, error)) (masked, gateErr error) {
+	failure := toolerr.From(err)
+	result := &backend.ToolResult{
+		IsError: true,
+		Content: []any{map[string]any{"type": "text", "text": failure.Message}},
+	}
+	changed, gateErr := postGate(result)
+	if gateErr != nil {
+		return nil, gateErr
+	}
+	if !changed {
+		return err, nil
+	}
+	var texts []string
+	for _, block := range result.Content {
+		if m, ok := block.(map[string]any); ok {
+			if text, ok := m["text"].(string); ok {
+				texts = append(texts, text)
+			}
+		}
+	}
+	// Nothing else of the failure is passed on: the code and the message of
+	// the API may be what the policies removed from the text.
+	out := toolerr.New(failure.Code, strings.Join(texts, "\n"))
+	out.HTTPStatus, out.Retryable = failure.HTTPStatus, failure.Retryable
+	return toolerr.WithClass(class, out), nil
+}
+
 // CheckChild authorizes and pre-gates a nested tool call made from inside a
 // composite. Composite api.* calls dispatch directly to the owning adapter and
 // never re-enter ExecuteTool, so without this check they would skip the per-tool
@@ -644,7 +697,8 @@ func callFailure(traceID string, err error) *toolerr.Error {
 // performs. It fails closed: any authz error, denial, or gate rejection returns
 // a non-nil error that aborts the child call. A kit the caller holds that
 // covers the child tool replaces the pre-execution gate as on the direct
-// path; the composite's audit entry does not show it, the log does.
+// path; the composite's audit entry does not show it, nor that a policy
+// changed the arguments, the log does.
 //
 // toolName is the canonical "<backend>_<tool>" name so it matches the
 // authorization object and gate classification used on the direct path.
@@ -687,6 +741,10 @@ func (e *Executor) check(ctx context.Context, toolName, routed, toolAccess strin
 		pre, err := e.gate.EvaluatePre(gctx)
 		if err != nil {
 			return toolerr.Coded(toolerr.CodeGateRejected, fmt.Errorf("gate rejected child tool %s: %w", toolName, err))
+		}
+		for _, mod := range pre.Modifications {
+			// The entry of the composite does not have it, see CheckChild.
+			e.logger.InfoContext(ctx, "policy changed the arguments of a child call", "tool", toolName, "user", uc.UserID, "policy", mod.Policy)
 		}
 		if len(pre.Skipped) > 0 {
 			e.logger.InfoContext(ctx, "kit replaces the pre-execution gate for child tool",

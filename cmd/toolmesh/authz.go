@@ -417,6 +417,6 @@ func recordAuthzDisabled(ctx context.Context, store audit.AuditStore, cfg *confi
 		},
 	})
 	if err != nil {
-		logger.Error("failed to record the authz-disabled audit entry", "error", err)
+		logger.Error("failed to record audit entry", "event", "authz_disabled", "error", err)
 	}
 }

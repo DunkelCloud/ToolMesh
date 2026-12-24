@@ -481,3 +481,21 @@ func TestNewID_Valid(t *testing.T) {
 		}
 	}
 }
+
+// A signature that does not approve is recorded with what the request was
+// about, and the name it came with as a claim: nobody has shown to be that
+// approver.
+func TestApproveSigned_RefusedEntry(t *testing.T) {
+	env := newSigningEnv(t)
+	id := env.request(t, testKitNetDiag, "").Grant.ID
+	rec := serveFrom(t, env.svc.ApprovalHandler(), "203.0.113.7", ApprovePathPrefix+"/"+id, approvalBody{Approver: testSigner, Signature: "x"})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	e := env.audit.last(t)
+	md := e.Metadata
+	if e.Tool != auditApprove || e.Status != statusError || e.UserID != testUser || e.CallerID != testCaller ||
+		md[keyKit] != testKitNetDiag || md["grant_id"] != id || md["approver_claimed"] != testSigner || md["remote"] != "203.0.113.7" || md["approver"] != "" {
+		t.Errorf("entry = %+v", e)
+	}
+}

@@ -473,17 +473,23 @@ the kits the caller held (`held_kits`), and for a denial the kits that would
 have allowed it (`remedy_kits`).
 
 **What an entry holds.** Only the `sqlite` store keeps the parameters of a
-call. The value of a parameter whose name says that it is a secret
-(`password`, `client_secret`, `x-api-key`, `access_token` and the like) is
-`[REDACTED]`, also inside objects and lists. A text over 4 KiB is cut to its
+call; the `log` store writes them only where a policy changed them. The value
+of a parameter whose name says that it is a secret (`password`,
+`client_secret`, `x-api-key`, `access_token` and the like) is `[REDACTED]`,
+also inside objects and lists, and so is the value of a pair such as
+`{"name": "DB_PASSWORD", "value": "..."}`. A text over 4 KiB is cut to its
 start, its size and its SHA-256 digest, and an entry keeps at most 64 KiB of
-parameters; of a call that authorization denied, 512 bytes of a text and
-4 KiB in all.
+the texts in the parameters; of a call that authorization denied and of
+`tell_me_my_rights`, 512 bytes of a text and 4 KiB in all. The calls that a
+composite makes have no entries of their own; when a policy changes their
+parameters, only the log says so.
 
 **When it is written.** The entry of a call is written when the call has
 ended, also when the caller has closed the connection by then or the
 `execute_code` run it belongs to is over. At a shutdown, calls in flight have
-10 seconds to end. The lines of the `log` store have the level `INFO` and are
+10 seconds to end; what runs then is canceled and recorded as failed. Give
+the container more than that before it is killed (`stop_grace_period: 20s`,
+as in `docker-compose.yml`). The lines of the `log` store have the level `INFO` and are
 written at every `LOG_LEVEL`. When a store cannot write an entry, the call is
 answered all the same: ToolMesh logs the failure and counts it in
 `toolmesh_audit_write_failures_total` (see [metrics.md](metrics.md)).
@@ -494,7 +500,7 @@ changed (`params` or `response.content`). The `log` store writes this as a
 line `audit.policy_modification`. Changed parameters are recorded before and
 after the change, redacted and cut as above. Of a changed response the entry
 has the size before and after the change and the SHA-256 digest of what the
-policy left. What stood there before is not recorded, since it is what a
+policy left, both of the list of content blocks as JSON. What stood there before is not recorded, since it is what a
 masking policy keeps from being passed on. To check a new policy, set
 `AUDIT_POLICY_SNAPSHOTS=true`: entries then hold both texts of a changed
 response in full (`before` and `after`). The security posture summary at
@@ -803,8 +809,11 @@ over a part as over a kit.
 **Where grants live.** In Redis when ToolMesh is connected to one
 ([`REDIS_URL`](#redis)): requests and grants survive a restart and are shared
 between instances. Without one (`REDIS_URL=none`, or no `REDIS_URL` and no
-Redis on the same host) in process memory: a restart ends all requests
-and grants, and every caller is back to its steady-state rights. A store that
+Redis on the same host that answers at the start) in process memory: a restart
+ends all requests and grants, and every caller is back to its steady-state
+rights. Set `REDIS_URL` when you use a Redis on the same host as well: without
+it, a start that does not reach that Redis falls back to process memory, and
+grants made before are in force again after the next start. A store that
 fails is logged and contributes no kits.
 
 When `REDIS_URL` names a Redis that does not answer at the start, kits are not
@@ -823,7 +832,8 @@ the approver actions, the approver. An approval records how it was given
 granted (`part_grants`, `part_tools`). An approval on the approval page also
 records the address, the signature, the statement and its SHA-256
 (`statement_sha256`), so that it can be verified later; a refused signature is
-recorded as an error. A call made while the caller holds kits records them in
+recorded as an error, with the address it came from (`remote`) and the name of
+the approver it claimed to be from (`approver_claimed`). A call made while the caller holds kits records them in
 its metadata (`held_kits`, a kit held in part marked `(part)`); when one of
 them covers the tool, `kit_applied` names it and `gate_skipped` the
 pre-execution policies it replaced (see [Gate policies](#gate-policies)).

@@ -44,7 +44,11 @@ for the full narrative and details.
 - The approval page (`/approve/<id>`) answers for an id without a pending
   request with `404` and nothing else: no audit entry, and no hint whether
   an approver exists.
-- Output policies now cover everything a script gets from a call. The error
+- Output policies now cover everything a caller or a script gets from a call.
+  A call that ends with an error instead of a result went past them, such as
+  one an MCP server answers with a JSON-RPC error; they now get its text as
+  they get that of an error result, and what they leave of it goes to the
+  caller and into the audit trail. The error
   that `execute_code` throws repeated the API's message (`api_message`,
   `provider_code`) as it was before a policy masked it, and the listing of a
   composite's call held its console output. Both fields now say what the
@@ -90,7 +94,9 @@ for the full narrative and details.
   - A call is recorded also when the caller closed the connection before it
     ended, or when the `execute_code` run it belongs to was over. Calls that
     end at the same time no longer push each other's entries out of the
-    `sqlite` store, and a shutdown gives the calls in flight their 10 seconds.
+    `sqlite` store. A shutdown gives the calls in flight their 10 seconds,
+    then cancels what still runs and records it as failed. The Compose file
+    sets `stop_grace_period: 20s` for that; take it over into your own.
   - The lines of the `log` store are written at every `LOG_LEVEL`. Until now
     `LOG_LEVEL=warn` and `error` switched the audit log off.
   - An entry about a response that a policy changed has the sizes before and
@@ -98,9 +104,12 @@ for the full narrative and details.
     puts what it masks into the audit trail. `AUDIT_POLICY_SNAPSHOTS=true`
     records both texts, for checking a new policy.
   - Secrets among the parameters are redacted by the last words of their name
-    (`client_secret`, `new_password`, `x-api-key`) and also inside objects and
-    lists. Long parameters are cut to their start, size and digest, and those
+    (`client_secret`, `new_password`, `x-api-key`) and also inside objects,
+    lists and pairs such as `{"name": "DB_PASSWORD", "value": "..."}`. Long parameters are cut to their start, size and digest, and those
     of a denied call are kept in short form.
+  - The entry of a refused signature on the approval page says which request,
+    kit and caller it was for and from which address it came, and has the
+    name of the approver as `approver_claimed`.
   - Entries that could not be written are counted in the new metric
     `toolmesh_audit_write_failures_total`.
 - When patterns of two classes in `caller-classes.yaml` match a caller, the

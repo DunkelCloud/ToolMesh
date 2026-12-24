@@ -17,6 +17,7 @@ package grantanchor
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,6 +36,10 @@ func TestBackfill(t *testing.T) {
 	t.Cleanup(func() { _ = as.Close() })
 	signed := func(id string, at time.Time, sig string) audit.AuditEntry {
 		st := statement(id)
+		if id == "aaaaaaaaaa" {
+			// A kit of many tools makes a long statement.
+			st += strings.Repeat("\nTool: netbox_list_prefixes", 500)
+		}
 		if sig == "" {
 			sig = s.sign(vecWIF, st)
 		}

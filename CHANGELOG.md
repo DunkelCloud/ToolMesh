@@ -125,6 +125,10 @@ for the full narrative and details.
 
 ### Fixed
 
+- `LICENSE` has the wording of the official Apache License 2.0 again. Three
+  places differed by one word each ("the Licensor", "any notices"), so
+  pkg.go.dev showed the license as UNKNOWN and hid the package
+  documentation. The license itself does not change.
 - A call of an OAuth2 backend with `user_credentials` that was refused
   because a credential is not set named the credential `oauth2`, which does
   not exist. The error now names the one to set, such as the client id; so

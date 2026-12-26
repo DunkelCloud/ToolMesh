@@ -2524,6 +2524,20 @@ A REST backend in `backends.yaml` takes these keys under `options`:
 
 A value that does not parse is reported at startup with a warning, and the default applies; a malformed `sigv4_region` instead keeps the backend from loading, since its requests would be signed for the wrong region. A ToolMesh version that does not know an option ignores it.
 
+### Unknown keys in a DADL
+
+A DADL may be written for a newer ToolMesh. A key that this version does not know is ignored, and the log says so in a `WARN` line with the key, its place and its line: `unknown key "redcat" in response (line 16): not implemented by this ToolMesh version, ignored (DADL spec 15.3)`. The backend is loaded.
+
+For masking, ignoring a key can mean handing out a secret. A DADL that lists `redact` in `requires.features` is therefore not loaded when its masking may not take effect as written:
+
+- an unknown key stands in a `response` block, where it may be a misspelled `redact`;
+- `redact` stands at a place where nothing reads it, such as directly under a tool, or below an unknown key;
+- no `response` block of the file declares a `redact` path.
+
+The `ERROR` line `failed to parse DADL file` names the key and its line, and the other backends keep running. Such a file gives up the tolerance for newer keys in its `response` blocks: a key that only a later ToolMesh knows refuses it there, too. Without the entry in `requires.features` ToolMesh warns and loads the file, so list `redact` wherever you use it.
+
+`lint-dadl` checks a file before it is deployed. It reports as errors what stops the file from loading, keys that DADL does not define, keys that DADL defines only at another place, and `redact` or `idempotency` used without the entry in `requires.features`. A key that DADL defines at that place and this version does not implement is a warning.
+
 ### Response size
 
 A response body larger than the backend's `max_response_size` is not passed on. The call fails with the error code `response_too_large` and the status the API answered with; the message names the limit and the size of the body, and the log has a warning `response body exceeds the size limit`. A body cut off at the limit would not be the API's answer: a cut-off JSON document is not valid, and a caller could take a part of the result for all of it. A response the API sends in pages with `pagination.behavior: auto` fails the same way when one of its pages is too large. A retry does not follow a response that is too large, since the same request brings the same body again.

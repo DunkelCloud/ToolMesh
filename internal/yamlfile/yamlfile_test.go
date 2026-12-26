@@ -42,6 +42,8 @@ const (
 	inBackends = "backends"
 	inTools    = "tools"
 	inTop      = "top"
+	inList     = "list"
+	inName     = "name"
 	notThere   = "url"
 )
 
@@ -62,7 +64,7 @@ func TestIndex_Line(t *testing.T) {
 		{[]any{inTop}, 11},
 		// As far as the path leads.
 		{[]any{inBackends, 0, notThere}, 3},
-		{[]any{inBackends, 7, "name"}, 2},
+		{[]any{inBackends, 7, inName}, 2},
 		{[]any{inBackends, -1}, 2},
 		{[]any{inTop, "deeper"}, 11},
 		{[]any{"nothing"}, 2},
@@ -74,6 +76,45 @@ func TestIndex_Line(t *testing.T) {
 	for name, data := range map[string]string{"empty": "", "not YAML": "a: [\n"} {
 		if got := NewIndex([]byte(data)).Line("a"); got != 0 {
 			t.Errorf("%s document: Line = %d, want 0", name, got)
+		}
+	}
+}
+
+// The items count as the decoder counts them, which drops what is empty and
+// what is no mapping in a list of them.
+func TestIndex_DroppedItems(t *testing.T) {
+	const doc = "list:\n  -\n  - name: a\n  - b\n  - ~\n  - &c {name: c}\n  - *c\n  - names: [~, d, null, e]\nempty: [~]\nrefs:\n  - &none\n  - *none\n  - {name: f}\n"
+	type item struct {
+		Name  string
+		Names []string
+	}
+	var got struct {
+		List, Refs []item
+		Empty      []string
+	}
+	var types *yaml.TypeError
+	if err := yaml.Unmarshal([]byte(doc), &got); !errors.As(err, &types) {
+		t.Fatalf("err = %v, want the item of the wrong kind", err)
+	}
+	if len(got.List) != 4 || got.List[1].Name != "c" || len(got.List[3].Names) != 2 || len(got.Refs) != 1 || len(got.Empty) != 0 {
+		t.Fatalf("decoded: %+v", got)
+	}
+	x := NewIndex([]byte(doc))
+	for _, tc := range []struct {
+		path []any
+		want int
+	}{
+		{[]any{inList, 0, inName}, 3},
+		{[]any{inList, 1, inName}, 6},
+		{[]any{inList, 2}, 7},
+		{[]any{inList, 3, "names"}, 8},
+		{[]any{inList, 3, "names", 1}, 8},
+		{[]any{inList, 4}, 1},
+		{[]any{"empty", 0}, 9},
+		{[]any{"refs", 0}, 13},
+	} {
+		if got := x.Line(tc.path...); got != tc.want {
+			t.Errorf("Line(%v) = %d, want %d", tc.path, got, tc.want)
 		}
 	}
 }

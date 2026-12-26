@@ -190,12 +190,18 @@ func reachBackend(ctx context.Context, entry backend.BackendEntry, be backend.To
 		err = b.Reach(ctx)
 	default:
 		if entry.URL == "" {
-			_, err := exec.LookPath(entry.Command)
-			return &reachState{Program: true, OK: err == nil}
+			return &reachState{Program: true, OK: programFound(entry)}
 		}
 		err = backend.ReachMCP(ctx, entry)
 	}
 	return &reachState{OK: err == nil, Class: backend.ErrorClass(err)}
+}
+
+// programFound reports whether the program of a stdio backend is there. It
+// does not start it.
+func programFound(entry backend.BackendEntry) bool {
+	_, err := exec.LookPath(entry.Command)
+	return err == nil
 }
 
 // Keys the loaders log with: the entry a message is about, its reason, and

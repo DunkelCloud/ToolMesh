@@ -58,6 +58,11 @@ const (
 	aboutDangerous  = `access classification "dangerous"`
 
 	argJSON = "--json"
+
+	// Parts of messages.
+	fileNotRead = "the file cannot be read: "
+	yamlBroken  = "did not find expected"
+	moreNotSet  = `backend "more": credential not set`
 )
 
 const (
@@ -248,7 +253,10 @@ func TestCheck_Findings(t *testing.T) {
 	backends := func(entries string) func(*testing.T, docInstallation) {
 		return file(fileBackends, checkBackends+entries)
 	}
-	const tools = "the tools of an MCP server are known only"
+	const (
+		tools  = "the tools of an MCP server are known only"
+		nobody = "no configured caller can call a tool"
+	)
 
 	tests := []struct {
 		name  string
@@ -269,6 +277,25 @@ func TestCheck_Findings(t *testing.T) {
 			{severityInfo, fileAuthz, 18, codeNotChecked, aboutDeleteItem},
 			{severityInfo, filePolicy, 1, codeNotChecked, aboutDeleteItem},
 		}},
+		{"a directory in the place of a file", func(t *testing.T, d docInstallation) {
+			t.Helper()
+			for _, name := range []string{fileBackends, fileUsers, fileAPIKeys, fileAuthz, fileClasses} {
+				path := filepath.Join(d.dir, name)
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(path, 0o750); err != nil {
+					t.Fatal(err)
+				}
+			}
+			d.write(t, filePolicy, "")
+		}, []want{
+			{severityError, fileBackends, 0, codeFileUnreadable, fileNotRead},
+			{severityError, fileUsers, 0, codeFileUnreadable, fileNotRead},
+			{severityError, fileAPIKeys, 0, codeFileUnreadable, fileNotRead},
+			{severityError, fileAuthz, 0, codeFileUnreadable, fileNotRead},
+			{severityError, fileClasses, 0, codeFileUnreadable, fileNotRead},
+		}},
 		{"unknown keys and wrong values", backends("  - name: more\n    transport: http\n    url: https://more.example.com/mcp\n    tls_skip_verfy: true\n    args: true\n"), []want{
 			{severityError, fileBackends, 19, codeKeyUnknown, `unknown key "tls_skip_verfy"`},
 			{severityError, fileBackends, 20, codeYAMLInvalid, "the value is true or false, expected is a list"},
@@ -278,11 +305,21 @@ func TestCheck_Findings(t *testing.T) {
 			{severityError, fileBackends, 19, codeBackendRefused, "entry 5 has no name"},
 			{severityError, fileBackends, 20, codeNameDuplicate, `"echo" is the name of ToolMesh's own backend`},
 		}},
+		{"entries behind an empty one", backends("  -\n  - name: odd\n    transport: rset\n  - transport: http\n"), []want{
+			{severityError, fileBackends, 18, codeBackendRefused, "transport is missing or unknown"},
+			{severityError, fileBackends, 19, codeBackendRefused, "has no name"},
+		}},
+		{"a name of the wrong kind", backends("  - name: [odd]\n    transport: rest\n    dadl: items.dadl\n"), []want{
+			{severityError, fileBackends, 16, codeYAMLInvalid, "the value is a list"},
+		}},
 		{"entries that do not load", backends("  - name: lost\n    transport: rest\n    dadl: lost.dadl\n  - name: odd\n    transport: rset\n  - name: nowhere\n    transport: http\n  - name: idle\n    transport: stdio\n"), []want{
 			{severityError, fileBackends, 18, codeBackendRefused, `backend "lost": not loaded: the file`},
 			{severityError, fileBackends, 20, codeBackendRefused, "transport is missing or unknown"},
 			{severityError, fileBackends, 22, codeEntryInvalid, "transport http needs url"},
 			{severityError, fileBackends, 24, codeEntryInvalid, "transport stdio needs command"},
+		}},
+		{"a program that is not there", backends("  - name: more\n    transport: stdio\n    command: toolmesh-no-such-program\n"), []want{
+			{severityWarning, fileBackends, 18, codeEntryDoubtful, `backend "more": the program under command is not found`},
 		}},
 		{"a second document", file(fileBackends, checkBackends+"---\nbackends:\n  - name: more\n    transport: rset\n"), []want{
 			{severityWarning, fileBackends, 16, codeEntryDoubtful, "a second YAML document begins here"},
@@ -307,16 +344,31 @@ func TestCheck_Findings(t *testing.T) {
 			{severityWarning, fileBackends, 14, codeEntryDoubtful, "ssh.known_hosts cannot be read"},
 			{severityWarning, fileBackends, 11, codeEntryDoubtful, "the private key cannot be used"},
 		}},
-		{"options and tool lists", backends("  - name: more\n    transport: rest\n    dadl: items.dadl\n    credentials: [items_token]\n    options:\n      timeout: soon\n    expose_tools:\n      - list_items\n      - list_itms\n  - name: docs\n    transport: http\n    url: https://docs.example.com/mcp\n    include_tools: [search]\n"), []want{
+		{"options and tool lists", backends("  - name: more\n    transport: rest\n    dadl: items.dadl\n    credentials: [items_token]\n    options:\n      timeout: soon\n    expose_tools:\n      - list_items\n      - list_itms\n  - name: docs\n    transport: http\n    url: https://docs.example.com/mcp\n    include_tools: [search]\n    hint: Ask first\n    hint_required_for: [search]\n"), []want{
 			{severityWarning, fileBackends, 21, codeEntryDoubtful, "invalid timeout option"},
 			{severityWarning, fileBackends, 24, codeToolUnknown, `"list_itms"`},
 			{severityInfo, fileBackends, 28, codeNotChecked, "the names under include_tools are not checked: " + tools},
+			{severityInfo, fileBackends, 30, codeNotChecked, "the names under hint_required_for are not checked: " + tools},
+		}},
+		{"commands an SSH backend does not have", file(fileBackends, strings.Replace(checkBackends, "    ssh:\n", "    include_tools: [uptime, restart]\n    ssh:\n", 1)), []want{
+			{severityWarning, fileBackends, 11, codeToolUnknown, `(tool "restart")`},
+			{severityError, fileAuthz, 13, codeToolUnknown, `"hosts_service_restart"`},
+		}},
+		{"a key file that is not there", file(fileBackends, strings.Replace(checkBackends, "key_credential: hosts_ssh_key", "key_file: ssh/key", 1)), []want{
+			{severityWarning, fileBackends, 15, codeCredentialNotSet, "the key file cannot be read"},
 		}},
 		{"a DADL outside its credentials", backends("  - name: more\n    transport: rest\n    dadl: items.dadl\n"), []want{
 			{severityError, fileBackends, 18, codeBackendRefused, `backend "more": not loaded`},
 		}},
+		{"a directory in the place of a DADL", func(t *testing.T, d docInstallation) {
+			t.Helper()
+			d.write(t, "dadl/more.dadl/items.dadl", checkItemsDADL)
+			d.write(t, fileBackends, checkBackends+"  - name: more\n    transport: rest\n    dadl: more.dadl\n")
+		}, []want{
+			{severityError, "dadl/more.dadl", 0, codeFileUnreadable, fileNotRead},
+		}},
 		{"a DADL that is no YAML", file(fileItems, "backend:\n  tools: [\n"), []want{
-			{severityError, fileItems, 2, codeYAMLInvalid, "did not find expected"},
+			{severityError, fileItems, 2, codeYAMLInvalid, yamlBroken},
 			{severityInfo, fileAuthz, 6, codeNotChecked, `tool "items_list_items" is not checked: the backend does not load`},
 			{severityInfo, fileAuthz, 11, codeNotChecked, aboutDeleteItem},
 			{severityInfo, fileAuthz, 17, codeNotChecked, aboutDangerous},
@@ -361,15 +413,15 @@ func TestCheck_Findings(t *testing.T) {
 			t.Helper()
 			t.Setenv("CREDENTIAL_ITEMS_TOKEN", "")
 			t.Setenv("CREDENTIAL_HOSTS_SSH_KEY", "")
-			d.write(t, fileBackends, checkBackends+"  - name: more\n    transport: http\n    url: https://more.example.com/mcp\n    api_key_env: MORE_KEY\n  - name: child\n    transport: stdio\n    command: server\n    credential_env:\n      TOKEN: CHILD_TOKEN\n")
+			d.write(t, fileBackends, checkBackends+"  - name: more\n    transport: http\n    url: https://more.example.com/mcp\n    api_key_env: MORE_KEY\n  - name: child\n    transport: stdio\n    command: go\n    credential_env:\n      TOKEN: CHILD_TOKEN\n")
 		}, []want{
 			{severityWarning, fileItems, 8, codeCredentialNotSet, "(CREDENTIAL_ITEMS_TOKEN, auth.credential in items.dadl)"},
 			{severityWarning, fileBackends, 15, codeCredentialNotSet, `backend "hosts": credential not set`},
-			{severityWarning, fileBackends, 19, codeCredentialNotSet, `backend "more": credential not set`},
+			{severityWarning, fileBackends, 19, codeCredentialNotSet, moreNotSet},
 			{severityWarning, fileBackends, 24, codeCredentialNotSet, `backend "child": credential not set`},
 		}},
 		{"a credential from another variable that is not set", backends("  - name: more\n    transport: rest\n    dadl: items.dadl\n    env:\n      CREDENTIAL_ITEMS_TOKEN: CREDENTIAL_MORE_TOKEN\n"), []want{
-			{severityWarning, fileBackends, 20, codeCredentialNotSet, `backend "more": credential not set`},
+			{severityWarning, fileBackends, 20, codeCredentialNotSet, moreNotSet},
 		}},
 		{"tools behind the name of an MCP server", func(t *testing.T, d docInstallation) {
 			t.Helper()
@@ -415,6 +467,13 @@ func TestCheck_Findings(t *testing.T) {
 			{severityError, "units/twin/unit.yaml", 2, codeNameDuplicate, `the name "items"`},
 			{severityInfo, fileAuthz, 4, codeNotChecked, `tool "dice_roll" is not checked: the tools of a unit`},
 		}},
+		{"a unit with two backends of one name", func(t *testing.T, d docInstallation) {
+			t.Helper()
+			d.write(t, fileUnit, "unit: dice\nimplementation: ./dice.js\nbackends:\n  - {name: a, transport: http, url: https://a.example.com/mcp}\n  - {name: a, transport: http, url: https://b.example.com/mcp}\n")
+			d.write(t, "units/dice/dice.js", minimalUnitJS)
+		}, []want{
+			{severityError, fileUnit, 5, codeNameDuplicate, "entries share a name"},
+		}},
 		{"units that do not load", func(t *testing.T, d docInstallation) {
 			t.Helper()
 			d.write(t, "units/a/unit.yaml", "unit: items\n")
@@ -438,10 +497,22 @@ func TestCheck_Findings(t *testing.T) {
 			{severityWarning, fileAuthz, 5, codeGroupUnknown, `no configured caller has the role "support"`},
 		}},
 		{"users.yaml that is no YAML", file(fileUsers, "users: [\n"), []want{
-			{severityError, fileUsers, 1, codeYAMLInvalid, "did not find expected"},
+			{severityError, fileUsers, 1, codeYAMLInvalid, yamlBroken},
 			{severityInfo, fileAuthz, 3, codeNotChecked, `user "alice"`},
 			{severityInfo, fileAuthz, 5, codeNotChecked, `role "support"`},
 			{severityInfo, fileAuthz, 10, codeNotChecked, `company "example"`},
+		}},
+		{"apikeys.yaml that is no YAML", file(fileAPIKeys, "keys: [\n"), []want{
+			{severityError, fileAPIKeys, 1, codeYAMLInvalid, yamlBroken},
+			{severityInfo, fileAuthz, 7, codeNotChecked, `plan "free" is not checked`},
+		}},
+		{"users and keys behind an empty entry", func(t *testing.T, d docInstallation) {
+			t.Helper()
+			d.write(t, fileUsers, strings.Replace(checkUsersFile(t), "users:\n", "users:\n  -\n", 1)+"  - username: bob\n    password_hash: changeme\n")
+			d.write(t, fileAPIKeys, "keys:\n  - null\n  - user_id: a\n    key_sha256: abc\n    plan: free\n")
+		}, []want{
+			{severityWarning, fileUsers, 9, codeEntryDoubtful, `these users cannot log in (user "bob")`},
+			{severityError, fileAPIKeys, 4, codeEntryInvalid, `(user_id "a")`},
 		}},
 		{"apikeys.yaml", file(fileAPIKeys, "keys:\n  - user_id: a\n    key_sha256: abc\n  - user_id: b\n    key_sha256: xyz\n    plan: free\n  - user_id: c\n"), []want{
 			{severityError, fileAPIKeys, 3, codeEntryInvalid, `key 1 (user_id "a")`},
@@ -472,6 +543,9 @@ func TestCheck_Findings(t *testing.T) {
 				}
 			}
 		}, []want{{severityWarning, "", 0, codeLoginNotSet, "every request is rejected"}}},
+		{"caller-classes.yaml that is no YAML", file(fileClasses, "classes: [\n"), []want{
+			{severityError, fileClasses, 1, codeYAMLInvalid, yamlBroken},
+		}},
 		{"caller classes", file(fileClasses, "classes:\n  partner: [\"cli-*\"]\n  trusted:\n    - desktop\n    - cli-*\n"), []want{
 			{severityError, fileClasses, 5, codeEntryInvalid, `the pattern "cli-*" is listed under two classes`},
 		}},
@@ -515,6 +589,45 @@ approvers:
 			{severityError, fileAuthz, 18, codeBackendUnknown, `kit "cleanup": there is no backend "itms"`},
 			{severityError, fileAuthz, 19, codeToolUnknown, `kit "cleanup": there is no tool "items_delete_items"`},
 			{severityError, fileAuthz, 21, codeEntryInvalid, `there is no kit "celanup"`},
+		}},
+		{"rules behind an empty one", file(fileAuthz, "grants:\n  - ~\n  - user: alice\n    backends: [~, gone]\n"), []want{
+			{severityError, fileAuthz, 4, codeBackendUnknown, `there is no backend "gone"`},
+		}},
+		{"an empty authz.yaml", file(fileAuthz, "# nothing yet\n"), []want{{severityWarning, fileAuthz, 0, codeEntryDoubtful, nobody}}},
+		{"a preset for nobody", file(fileAuthz, "# the owner\npreset: single-user\n"), []want{{severityWarning, fileAuthz, 2, codeEntryDoubtful, nobody}}},
+		{"a preset in the environment for nobody", func(t *testing.T, d docInstallation) {
+			t.Helper()
+			t.Setenv("TOOLMESH_AUTHZ_PRESET", "single-user")
+			if err := os.Remove(filepath.Join(d.dir, fileAuthz)); err != nil {
+				t.Fatal(err)
+			}
+		}, []want{{severityWarning, "", 0, codeSettingDoubtful, nobody}}},
+		{"a preset that covers a caller", file(fileAuthz, "preset: team\n"), nil},
+		{"kits and no grants", file(fileAuthz, checkAuthzFile[strings.Index(checkAuthzFile, "kits:"):]), nil},
+		{"names that do not read like one", func(t *testing.T, d docInstallation) {
+			t.Helper()
+			d.write(t, "dadl/bad.dadl", strings.NewReplacer("method: DELETE", "method: ERASE", "delete_item", "x7k9q2z4_item").Replace(checkItemsDADL))
+			d.write(t, fileBackends, checkBackends+"  - name: bad\n    transport: rest\n    dadl: bad.dadl\n")
+			d.write(t, fileAuthz, "grants:\n  - user: alice\n    backends: [q7x9z2k4]\n")
+		}, []want{
+			{severityError, "dadl/bad.dadl", 14, codeSpecInvalid, `tool "x7k9q2z4_item"`},
+			{severityError, fileAuthz, 3, codeBackendUnknown, `there is no backend "q7x9z2k4"`},
+		}},
+		{"a preset for the owner", func(t *testing.T, d docInstallation) {
+			t.Helper()
+			t.Setenv("TOOLMESH_API_KEY", "an API key")
+			d.write(t, fileAuthz, "preset: single-user\n")
+			if err := os.Remove(filepath.Join(d.dir, fileAPIKeys)); err != nil {
+				t.Fatal(err)
+			}
+		}, nil},
+		{"a preset with callers that are not known", func(t *testing.T, d docInstallation) {
+			t.Helper()
+			d.write(t, fileUsers, "users: [\n")
+			d.write(t, fileAuthz, "preset: single-user\n")
+		}, []want{{severityError, fileUsers, 1, codeYAMLInvalid, yamlBroken}}},
+		{"a tool that is off", set("TOOLMESH_FILE_BROKER_ENABLED", "false"), []want{
+			{severityWarning, fileAuthz, 6, codeSettingIgnored, `grant 2: the tool "upload_file" is off (TOOLMESH_FILE_BROKER_ENABLED)`},
 		}},
 		{"rules that are not valid", file(fileAuthz, "preset: teem\ngrants:\n  - user: alice\n    role: support\n    all_tools: true\n  - user: alice\n    tool: [items_list_items]\nkits:\n  \"a b\":\n    description: x\n    grants: [\"*\"]\n"), []want{
 			{severityError, fileAuthz, 1, codeEntryInvalid, `unknown preset "teem"`},
@@ -595,7 +708,7 @@ approvers:
 			t.Setenv("TOOLMESH_ACCESS_ANNOTATIONS", "raed=read")
 		}, []want{
 			{severityError, "", 0, codeSettingInvalid, "TOOLMESH_DATA_DIR is no directory"},
-			{severityError, "", 0, codeSettingInvalid, "invalid TOOLMESH_CODE_MEMORY_LIMIT"},
+			{severityError, "", 0, codeSettingInvalid, "TOOLMESH_CODE_MEMORY_LIMIT: more bytes than ToolMesh can count"},
 			{severityWarning, "", 0, codeSettingIgnored, "TOOLMESH_METRICS_BIND is no address with a port"},
 			{severityWarning, "", 0, codeSettingIgnored, "DEBUG_FILE: its directory does not exist"},
 			{severityWarning, "", 0, codeSettingIgnored, "TOOLMESH_ACCESS_ANNOTATIONS"},
@@ -632,7 +745,7 @@ approvers:
 			t.Setenv("TOOLMESH_CREDENTIAL_COMMAND", "toolmesh-no-such-program")
 			d.write(t, fileAuthz, "grants:\n  - user: owner\n    backends: [items]\n")
 		}, []want{
-			{severityError, "", 0, codeCredentialStore, "ToolMesh does not start without it"},
+			{severityError, "", 0, codeCredentialStore, "(CREDENTIAL_STORE, TOOLMESH_CREDENTIAL_COMMAND): credential store command: first run failed: "},
 			{severityInfo, fileAuthz, 2, codeNotChecked, `user "owner" is not checked: the credential store cannot be used`},
 		}},
 		{"a key for credentials of users that is none", set("TOOLMESH_USER_CREDENTIALS_KEY", "abc"), []want{

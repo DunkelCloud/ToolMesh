@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -150,8 +151,8 @@ func (x *Index) find(path []any) (node *yaml.Node, line int, ok bool) {
 		case string:
 			next, at = value(node, s)
 		case int:
-			if node.Kind == yaml.SequenceNode && s >= 0 && s < len(node.Content) {
-				next, at = node.Content[s], node.Content[s].Line
+			if kept := items(node); s >= 0 && s < len(kept) {
+				next, at = kept[s], kept[s].Line
 			}
 		}
 		if next == nil {
@@ -160,6 +161,23 @@ func (x *Index) find(path []any) (node *yaml.Node, line int, ok bool) {
 		node, line = resolve(next), at
 	}
 	return node, line, true
+}
+
+// items returns the items of a sequence that the YAML package decodes. It
+// drops empty ones, and those of another kind from a list of mappings.
+func items(node *yaml.Node) []*yaml.Node {
+	if node.Kind != yaml.SequenceNode {
+		return nil
+	}
+	isMapping := func(n *yaml.Node) bool { return resolve(n).Kind == yaml.MappingNode }
+	mappings := slices.ContainsFunc(node.Content, isMapping)
+	kept := make([]*yaml.Node, 0, len(node.Content))
+	for _, n := range node.Content {
+		if resolve(n).ShortTag() != "!!null" && (isMapping(n) || !mappings) {
+			kept = append(kept, n)
+		}
+	}
+	return kept
 }
 
 // value returns the value of a key in a mapping and the line of the key.

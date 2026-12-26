@@ -47,10 +47,20 @@ import (
 // error, where the server stops. It writes nothing, connects to no backend
 // and starts no MCP server; a credential command runs, as at a start.
 type configCheck struct {
-	cfg      *config.Config
-	mask     secretMask
+	cfg *config.Config
+	// secrets are the secrets ToolMesh knows and the parts of addresses that
+	// can hold one, for all of the report.
+	secrets secretMask
+	// misplaced is what in the files may be a secret in the wrong place, for
+	// the messages that quote a file. Those about a name that does not exist
+	// have to say it.
+	misplaced secretMask
+	// names are the names in the files that stay in the messages. Both masks
+	// share them.
+	names    map[string]bool
 	files    []string
 	findings []finding
+	store    credentials.CredentialStore
 	// secretsUnknown reports that the credential store cannot be used, and
 	// with it that ToolMesh's own secrets can be missing in cfg.
 	secretsUnknown bool
@@ -64,7 +74,8 @@ type configCheck struct {
 // checkConfiguration checks the configuration the environment describes.
 func checkConfiguration(ctx context.Context) checkReport {
 	cfg, errs, warnings := config.Check()
-	c := &configCheck{cfg: cfg}
+	names := map[string]bool{}
+	c := &configCheck{cfg: cfg, names: names, secrets: secretMask{known: names}, misplaced: secretMask{known: names}}
 	for _, err := range errs {
 		c.setting(severityError, codeSettingInvalid, err.Error())
 	}
@@ -72,9 +83,9 @@ func checkConfiguration(ctx context.Context) checkReport {
 		c.setting(severityWarning, codeSettingIgnored, w)
 	}
 
-	store := c.checkCredentialStore()
+	c.checkCredentialStore()
 	users := c.checkUserCredentials()
-	tools, named, defs := c.checkBackends(ctx, store, users)
+	tools, named, defs := c.checkBackends(ctx, users)
 	c.checkUnits(tools)
 	c.checkTools(ctx, tools, named, defs)
 	ids := c.checkIdentities()
@@ -88,33 +99,50 @@ func checkConfiguration(ctx context.Context) checkReport {
 		}
 	}
 
-	c.mask.known = knownNames(tools, ids)
-	for i := range c.findings {
-		c.findings[i].Message = c.mask.apply(c.findings[i].Message)
-		c.findings[i].File = c.mask.applyToPath(c.findings[i].File)
-	}
-	for i := range c.files {
-		c.files[i] = c.mask.applyToPath(c.files[i])
-	}
+	c.hideSecrets(tools, ids)
 	return newCheckReport(c.files, c.findings)
 }
 
-// knownNames returns the names of the backends, tools and callers.
-func knownNames(tools *knownTools, ids *identities) map[string]bool {
-	names := map[string]bool{}
+// hideSecrets takes out of the findings and the paths what may be a secret.
+func (c *configCheck) hideSecrets(tools *knownTools, ids *identities) {
 	for _, list := range []iter.Seq[string]{
 		maps.Keys(tools.backends), maps.Keys(tools.access),
 		maps.Keys(ids.users), maps.Keys(ids.roles), maps.Keys(ids.plans), maps.Keys(ids.companies),
 	} {
 		for name := range list {
-			names[name] = true
+			c.names[name] = true
 		}
 	}
-	return names
+	for i := range c.findings {
+		f := &c.findings[i]
+		f.Message = c.secrets.apply(f.Message)
+		if f.File == "" {
+			// The values of the settings it names.
+			values := secretMask{known: c.names}
+			for _, setting := range settingInMessage.FindAllString(f.Message, -1) {
+				values.hideMisplaced(os.Getenv(setting))
+			}
+			f.Message = values.apply(f.Message)
+		} else if !f.named {
+			f.Message = c.misplaced.apply(f.Message)
+		}
+		f.File = c.secrets.applyToPath(f.File)
+	}
+	for i := range c.files {
+		c.files[i] = c.secrets.applyToPath(c.files[i])
+	}
 }
+
+// settingInMessage finds the names of settings in the environment.
+var settingInMessage = regexp.MustCompile(`\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b`)
 
 func (c *configCheck) add(s severity, file string, line int, code, msg string) {
 	c.findings = append(c.findings, finding{Severity: s, File: file, Line: line, Code: code, Message: msg})
+}
+
+// addNamed adds a finding about a name in a file.
+func (c *configCheck) addNamed(s severity, file string, line int, code, msg string) {
+	c.findings = append(c.findings, finding{Severity: s, File: file, Line: line, Code: code, Message: msg, named: true})
 }
 
 // setting adds a finding about the environment.
@@ -135,14 +163,27 @@ func (c *configCheck) read(path string) (data []byte, ok bool) {
 	return data, true
 }
 
-// addDocument adds a YAML file that was read to the report. What of it can
-// hold a secret goes into the mask.
+// addDocument adds a YAML file that was read to the report. What in it may
+// be a secret goes into the masks.
 func (c *configCheck) addDocument(path string, data []byte) {
 	if slices.Contains(c.files, path) {
 		return
 	}
 	c.files = append(c.files, path)
-	c.mask.hideInDocument(yamlfile.NewIndex(data).Root())
+	index := yamlfile.NewIndex(data)
+	for _, keys := range [][]any{{keyBackend, "tools"}, {keyBackend, "composites"}, {"commands"}, {"kits"}} {
+		for _, name := range index.Keys(keys...) {
+			c.names[name] = true
+		}
+	}
+	walkScalars(index.Root(), func(text string) {
+		name := strings.TrimPrefix(text, "credential:")
+		if v, _ := credentials.LookupKey(c.store, credentials.EnvKeyPrefix+credentials.CanonicalEnvKey(name)); v != "" {
+			c.names[name] = true // of a credential that is set
+		}
+		c.secrets.hideAddress(text)
+		c.misplaced.hideMisplaced(text)
+	})
 	if line := yamlfile.SecondDocument(data); line > 0 {
 		c.add(severityWarning, path, line, codeEntryDoubtful, "a second YAML document begins here; ToolMesh reads the first one and ignores the rest of the file")
 	}
@@ -158,8 +199,12 @@ func reasonOf(err error) string {
 	return err.Error()
 }
 
-// keyName is the key of an entry that holds its name.
-const keyName = "name"
+const (
+	// keyName is the key of an entry that holds its name.
+	keyName = "name"
+	// keyBackend is the key of a DADL that holds the backend.
+	keyBackend = "backend"
+)
 
 // loaderContext opens the texts of loader errors and says again what the
 // file and the line of a finding say.
@@ -185,18 +230,18 @@ func (c *configCheck) problem(file string, line int, code string, err error) {
 	c.add(severityError, file, line, code, loaderContext.ReplaceAllString(err.Error(), ""))
 }
 
-// checkCredentialStore opens the credential store as the server does. It
-// returns nil when the store cannot be used.
-func (c *configCheck) checkCredentialStore() credentials.CredentialStore {
+// checkCredentialStore opens the credential store as the server does. When
+// that fails, the environment takes its place for the rest of the check.
+func (c *configCheck) checkCredentialStore() {
 	store, _, err := openCredentialStore(c.cfg)
 	if err != nil {
-		c.setting(severityError, codeCredentialStore, "the credential store cannot be used, and ToolMesh does not start without it: "+err.Error())
+		c.setting(severityError, codeCredentialStore, "the credential store cannot be used, and ToolMesh does not start without it (CREDENTIAL_STORE, TOOLMESH_CREDENTIAL_COMMAND): "+err.Error())
 		c.secretsUnknown = true
-		c.mask.hideSettings(c.cfg, nil)
-		return nil
+		c.store = credentials.NewEmbeddedStore()
+	} else {
+		c.store = store
 	}
-	c.mask.hideSettings(c.cfg, store)
-	return store
+	c.secrets.hideSettings(c.cfg, c.store)
 }
 
 // checkUserCredentials opens the store for credentials of users, for reading
@@ -271,6 +316,9 @@ func (c *configCheck) checkSettings(ids *identities, users *userCredentialSetup)
 	if info, err := os.Stat(cfg.DataDir); err == nil && !info.IsDir() || err != nil && !errors.Is(err, os.ErrNotExist) {
 		c.setting(severityError, codeSettingInvalid, "TOOLMESH_DATA_DIR is no directory that can be opened")
 	}
+	if limit := int64(cfg.CodeMemoryLimit); limit<<20>>20 != limit {
+		c.setting(severityError, codeSettingInvalid, "TOOLMESH_CODE_MEMORY_LIMIT: more bytes than ToolMesh can count, the value is in MB")
+	}
 	if cfg.MetricsEnabled {
 		if _, port, err := net.SplitHostPort(cfg.MetricsBind); err != nil || !portNumber(port) {
 			c.setting(severityWarning, codeSettingIgnored, "TOOLMESH_METRICS_BIND is no address with a port, such as :9090; ToolMesh starts without the metrics endpoint")
@@ -292,7 +340,7 @@ func (c *configCheck) checkSettings(ids *identities, users *userCredentialSetup)
 // the tool definitions and whether the credentials are set. It returns what
 // is known about the backends, those that load, by name, and the tool
 // definitions.
-func (c *configCheck) checkBackends(ctx context.Context, store credentials.CredentialStore, users *userCredentialSetup) (tools *knownTools, named map[string]backend.ToolBackend, defs []tsdef.ToolDef) {
+func (c *configCheck) checkBackends(ctx context.Context, users *userCredentialSetup) (tools *knownTools, named map[string]backend.ToolBackend, defs []tsdef.ToolDef) {
 	tools = newKnownTools()
 	tools.loaded[echoBackendName] = true
 	tools.backends[echoBackendName] = ""
@@ -323,7 +371,7 @@ func (c *configCheck) checkBackends(ctx context.Context, store credentials.Crede
 	if len(problems) > 0 && len(entries.Backends) == 0 {
 		tools.incomplete = path + unreadableFile
 	}
-	return tools, c.checkEntries(ctx, yamlfile.NewIndex(data), entries.Backends, store, users, tools), defs
+	return tools, c.checkEntries(ctx, yamlfile.NewIndex(data), entries.Backends, users, tools), defs
 }
 
 // checkTools puts the backends that load together as the server does, which
@@ -380,18 +428,15 @@ func (c *configCheck) has(file string) bool {
 // checkEntries checks the entries of backends.yaml with the server's loaders
 // and returns the REST and SSH backends that load. Of entries with one name
 // only the first is looked at; the name is an error already.
-func (c *configCheck) checkEntries(ctx context.Context, index *yamlfile.Index, all []backend.BackendEntry, store credentials.CredentialStore, users *userCredentialSetup, tools *knownTools) map[string]backend.ToolBackend {
-	storeUsable := store != nil
-	if !storeUsable {
-		store = credentials.NewEmbeddedStore()
-	}
-	c.mask.hideUnsetNames(index.Root(), store)
-
+func (c *configCheck) checkEntries(ctx context.Context, index *yamlfile.Index, all []backend.BackendEntry, users *userCredentialSetup, tools *knownTools) map[string]backend.ToolBackend {
 	var entries backend.BackendConfig
 	positions := make([]int, 0, len(all)) // of the entries in all
 	for i, entry := range all {
 		switch {
 		case entry.Name == "":
+			if index.LineOfValue(func(v string) bool { return v != "" }, "backends", i, keyName) > 0 {
+				continue // a name of the wrong kind, which is an error already
+			}
 			c.add(severityError, c.cfg.BackendsConfigPath, index.Line("backends", i), codeBackendRefused,
 				fmt.Sprintf("entry %d has no name and is not loaded; add name:", i+1))
 			continue
@@ -405,7 +450,7 @@ func (c *configCheck) checkEntries(ctx context.Context, index *yamlfile.Index, a
 		entries.Backends = append(entries.Backends, entry)
 		positions = append(positions, i)
 	}
-	states, named, unnamed := inspectEntries(ctx, c.cfg, &entries, store, users, false)
+	states, named, unnamed := inspectEntries(ctx, c.cfg, &entries, c.store, users, false)
 	for i, state := range states {
 		e := &entryCheck{
 			configCheck: c,
@@ -416,13 +461,9 @@ func (c *configCheck) checkEntries(ctx context.Context, index *yamlfile.Index, a
 			state:       state,
 		}
 		e.recordFile()
-		if entry := entries.Backends[i]; entry.Transport == backend.TransportREST {
-			spec, _ := e.dadlIndex()
-			c.mask.hideUnsetNames(spec.Root(), e.storeOf(store))
-		}
 		e.checkMessages()
 		e.checkTarget()
-		if storeUsable {
+		if !c.secretsUnknown {
 			e.checkCredentials(ctx, named[state.Name])
 		}
 		tools.backends[state.Name] = e.toolsUnknown()
@@ -452,7 +493,7 @@ func (c *configCheck) unnamedMessage(m loaderMessage, entries *backend.BackendCo
 		is := func(v string) bool {
 			return slices.ContainsFunc(m.Details, func(d slog.Attr) bool { return d.Value.String() == v })
 		}
-		if line := spec.LineOfValue(is, "backend", "scoping"); line > 0 {
+		if line := spec.LineOfValue(is, keyBackend, "scoping"); line > 0 {
 			c.add(severityWarning, file, line, codeEntryDoubtful, messageText(m))
 			found = true
 		}
@@ -537,7 +578,7 @@ func (e *entryCheck) checkMessages() {
 				continue
 			}
 			code := codeEntryDoubtful
-			if strings.Contains(m.Text, "does not match any tool") {
+			if strings.Contains(m.Text, "entry does not match any ") {
 				code = codeToolUnknown // in include_tools or expose_tools
 			}
 			e.addMessage(severityWarning, code, m)
@@ -596,6 +637,11 @@ func (e *entryCheck) specProblem(file string, index *yamlfile.Index, err error) 
 		e.add(severityError, e.line(key), codeBackendRefused, "not loaded: the file "+file+" does not exist")
 		return
 	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		e.configCheck.add(severityError, file, 0, codeFileUnreadable, "the file cannot be read: "+reasonOf(err))
+		return
+	}
 	line := yamlfile.LineOf(err)
 	if line == 0 {
 		line = lineInSpec(index, err.Error())
@@ -607,13 +653,13 @@ func (e *entryCheck) specProblem(file string, index *yamlfile.Index, err error) 
 // text names, 0 when it names none that is there.
 func lineInSpec(index *yamlfile.Index, text string) int {
 	if m := toolInText.FindStringSubmatch(text); m != nil {
-		if tool := cmp.Or(m[1], m[2]); slices.Contains(index.Keys("backend", "tools"), tool) {
-			return index.Line("backend", "tools", tool)
+		if tool := cmp.Or(m[1], m[2]); slices.Contains(index.Keys(keyBackend, "tools"), tool) {
+			return index.Line(keyBackend, "tools", tool)
 		}
 		return 0
 	}
 	if m := settingInText.FindStringSubmatch(text); m != nil {
-		path := []any{"backend"}
+		path := []any{keyBackend}
 		for _, key := range strings.Split(m[1], ".") {
 			path = append(path, key)
 		}
@@ -716,27 +762,28 @@ func detailsText(m loaderMessage) string {
 }
 
 // checkTarget checks that the entry of an MCP server says what to connect to
-// and what of it is left open here.
+// or to start, and names what of it is left open here.
 func (e *entryCheck) checkTarget() {
 	if !e.state.Loaded || e.entry.Transport == backend.TransportREST || e.entry.Transport == backend.TransportSSH {
 		return
 	}
 	if err := backend.CheckMCPTarget(e.entry); err != nil {
 		e.add(severityError, e.line("transport"), codeEntryInvalid, err.Error())
+	} else if e.entry.URL == "" && !programFound(e.entry) {
+		e.add(severityWarning, e.line("command"), codeEntryDoubtful, "the program under command is not found, and ToolMesh does not get the tools of this backend without it")
 	}
 	for _, list := range []struct {
 		key   string
 		names []string
-	}{{"include_tools", e.entry.IncludeTools}, {"expose_tools", e.entry.ExposeTools}} {
+	}{{"include_tools", e.entry.IncludeTools}, {"expose_tools", e.entry.ExposeTools}, {"hint_required_for", e.entry.HintRequiredFor}} {
 		if len(list.names) > 0 {
 			e.add(severityInfo, e.line(list.key), codeNotChecked, "the names under "+list.key+" are not checked: "+e.toolsUnknown())
 		}
 	}
 }
 
-// checkCredentials reports the credentials that are not set. The variable is
-// named only when it reads like a name, see hideUnsetNames; the finding has
-// the place of the setting in any case.
+// checkCredentials reports the credentials that are not set, at the setting
+// that names them.
 func (e *entryCheck) checkCredentials(ctx context.Context, be backend.ToolBackend) {
 	spec, specFile := (*yamlfile.Index)(nil), ""
 	if e.entry.Transport == backend.TransportREST {
@@ -749,16 +796,19 @@ func (e *entryCheck) checkCredentials(ctx context.Context, be backend.ToolBacken
 		}
 		set = false
 		names := func(v string) bool {
-			return strings.EqualFold(strings.TrimPrefix(v, credentialRefPrefix), use.Name)
+			return strings.EqualFold(strings.TrimPrefix(v, "credential:"), use.Name)
 		}
 		file, line := e.file, e.index.LineOfValue(names, e.path...)
 		if line == 0 {
 			line = e.line()
 		}
 		if at := 0; spec != nil {
-			if at = spec.LineOfValue(names, "backend", "auth"); at > 0 {
+			if at = spec.LineOfValue(names, keyBackend, "auth"); at > 0 {
 				file, line = specFile, at
 			}
+		}
+		if use.Name == backend.SSHKeyFileSetting {
+			line = e.line("ssh", "key_file")
 		}
 		// An env: line names the variable to set.
 		for key := range e.entry.Env {
@@ -779,7 +829,7 @@ func (e *entryCheck) checkCredentials(ctx context.Context, be backend.ToolBacken
 			text = "credential not set: ToolMesh does not connect to this MCP server without it"
 		}
 		shown := shownCredential(use)
-		if use.Name != backend.SSHKeyFileSetting && readsLikeName(use.Variable) {
+		if use.Name != backend.SSHKeyFileSetting {
 			shown = use.Variable + ", " + shown
 		}
 		e.configCheck.add(severityWarning, file, line, code, fmt.Sprintf("backend %q: %s (%s)", e.entry.Name, text, shown))
@@ -793,14 +843,6 @@ func (e *entryCheck) checkCredentials(ctx context.Context, be backend.ToolBacken
 			e.add(severityWarning, e.line("ssh"), codeEntryDoubtful, "the private key cannot be used, and calls of this backend fail with it: it is none in a format ToolMesh reads, or the passphrase is missing or does not fit")
 		}
 	}
-}
-
-// storeOf returns the store as the entry sees it.
-func (e *entryCheck) storeOf(store credentials.CredentialStore) credentials.CredentialStore {
-	if len(e.entry.Env) == 0 {
-		return store
-	}
-	return credentials.NewRemappingStore(store, e.entry.Env)
 }
 
 // checkUnits checks the unit.yaml of every unit. The script and the backends
@@ -826,7 +868,14 @@ func (c *configCheck) checkUnits(tools *knownTools) {
 		def, err := unit.ReadConfig(dir)
 		switch {
 		case err != nil:
-			c.problem(file, 0, codeBackendRefused, withoutPath(err, file))
+			code, line := codeBackendRefused, 0
+			if errors.Is(err, backend.ErrDuplicateBackendName) {
+				code = codeNameDuplicate
+				if at := linesInText.FindStringSubmatch(err.Error()); at != nil {
+					line, _ = strconv.Atoi(at[1])
+				}
+			}
+			c.problem(file, line, code, withoutPath(err, file))
 			if _, exists := tools.backends[name]; !exists {
 				tools.backends[name] = "the unit does not load"
 			}
@@ -839,6 +888,9 @@ func (c *configCheck) checkUnits(tools *knownTools) {
 		}
 	}
 }
+
+// linesInText finds the last line of the first name that entries share.
+var linesInText = regexp.MustCompile(`in lines \d.*? and (\d+)`)
 
 // withoutPath returns err without the path of the file it is about in front.
 func withoutPath(err error, file string) error {

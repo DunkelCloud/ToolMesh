@@ -3027,7 +3027,7 @@ docker compose run --rm toolmesh check
 docker compose up -d
 ```
 
-**What it checks.** The environment, `backends.yaml` with the DADLs and the SSH command files it names, the credentials the backends read (set or not set), `unit.yaml` of every unit, `users.yaml`, `apikeys.yaml`, `authz.yaml`, `caller-classes.yaml`, the policies, the TypeScript tool definitions and the certificate files, with the functions the server loads them with. After that it compares the files with each other: whether every backend, tool, user, role, plan, company and access classification that a grant, a deny or a kit in `authz.yaml` names exists, whether the kits of the approvers do, whether two backends have one name, and whether policies, `include_tools`, `expose_tools` and `hint_required_for` name tools that exist. For an SSH backend it also reads the `known_hosts` file and opens the private key.
+**What it checks.** The environment, `backends.yaml` with the DADLs and the SSH command files it names, the credentials the backends read (set or not set), `unit.yaml` of every unit, `users.yaml`, `apikeys.yaml`, `authz.yaml`, `caller-classes.yaml`, the policies, the TypeScript tool definitions and the certificate files, with the functions the server loads them with. After that it compares the files with each other: whether every backend, tool, user, role, plan, company and access classification that a grant, a deny or a kit in `authz.yaml` names exists, whether the kits of the approvers do, whether two backends have one name, and whether policies, `include_tools`, `expose_tools` and `hint_required_for` name tools that exist. For an SSH backend it also reads the `known_hosts` file and opens the private key, and for a stdio backend it looks whether the program is there.
 
 **What it leaves alone.** It writes nothing, also not to the data directory, and connects to no backend and not to Redis. It starts no stdio server, logs in nowhere and runs no policy and no script of a unit. There are two things it does as a start does: with `CREDENTIAL_STORE=command` it runs the credential command once, with [its timeout](#command-store), and for a REST backend with `allow_private_url: false` it looks up the host name of the API. Whether a host answers, [`toolmesh doctor`](#diagnostics-toolmesh-doctor) tells.
 
@@ -3080,15 +3080,15 @@ Read: /app/config/backends.yaml, /app/dadl/github.dadl, /app/config/authz.yaml
 | Code | Severity | Meaning |
 |------|----------|---------|
 | `setting_invalid` | error | A setting in the environment ToolMesh does not start with, or a certificate file it cannot use |
-| `setting_ignored` | warning | A setting, or an `authz.yaml`, that has no effect as it stands |
+| `setting_ignored` | warning | A setting, or an `authz.yaml`, that has no effect as it stands, or a rule for a tool that a setting switches off |
 | `setting_deprecated` | warning | A setting that has a new name |
-| `setting_doubtful` | warning | A setting ToolMesh uses and that is most likely a mistake, such as `TOOLMESH_ISSUER` with the placeholder from `.env.example` |
+| `setting_doubtful` | warning | A setting ToolMesh uses and that is most likely a mistake, such as `TOOLMESH_ISSUER` with the placeholder from `.env.example`, or a `TOOLMESH_AUTHZ_PRESET` that covers no configured caller |
 | `file_missing` | warning | `backends.yaml` or the directory of the policies does not exist |
 | `file_unreadable` | error | A file or directory exists and cannot be read |
 | `yaml_invalid` | error | The file is not valid YAML, or a value is of the wrong kind, such as a text instead of a list |
 | `key_unknown` | error, warning | A key ToolMesh does not know. An error in `backends.yaml`, `authz.yaml` and SSH command files, which it then refuses; a warning in the other files, where it ignores the key |
 | `entry_invalid` | error | An entry that breaks a rule of its file |
-| `entry_doubtful` | warning | An entry or a policy that ToolMesh loads, but not as it is written, or that cannot work: a setting replaced by its default, a private key that is none, a second YAML document that is ignored |
+| `entry_doubtful` | warning | An entry or a policy that ToolMesh loads, but not as it is written, or that cannot work: a setting replaced by its default, a private key that is none, a program that is not found, an `authz.yaml` that lets no caller call a tool, a second YAML document that is ignored |
 | `name_duplicate` | error | Two backends or units have the same name |
 | `backend_refused` | error | ToolMesh does not load the backend or the unit |
 | `spec_invalid` | error | A DADL, an SSH command file or a TypeScript tool definition cannot be used |
@@ -3103,7 +3103,9 @@ Read: /app/config/backends.yaml, /app/dadl/github.dadl, /app/config/authz.yaml
 | `group_unknown` | warning | No configured caller has the role, the plan or the company |
 | `not_checked` | info | What the check cannot tell, with the reason |
 
-**Credentials.** The report holds no values of credentials, and no passwords or queries of addresses: `(hidden)` stands in their place. Somebody may have written the credential itself where the name of its variable belongs. So the report repeats the name of a credential that is not set only when it reads like one, such as `CREDENTIAL_GITHUB_TOKEN`, and gives the place of any other. It does name backends, users, roles and paths: read it before you pass it on, or use `toolmesh doctor` for a request for help.
+**Credentials.** The report does not show the values of the configured credentials, nor the user, password, query and fragment of an address: `(hidden)` stands in their place. A credential can also stand where it does not belong, for example where the name of its variable should be. The check cannot tell that it is one, so where a message quotes a file or a setting, it hides everything that does not read like a name: `CREDENTIAL_GITHUB_TOKEN` stays, `tok_8sK2xq7V` does not. File, line and message still say where to look.
+
+Some things the report shows as they are written: the names of backends, tools, users, kits and files, and every name in a rule or a policy that does not exist, because that name is the finding. A password of letters only can read like a name too. So read the report before you pass it on, or use `toolmesh doctor` for a request for help.
 
 ## Diagnostics (`toolmesh doctor`)
 

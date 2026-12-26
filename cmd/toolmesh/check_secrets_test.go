@@ -35,6 +35,7 @@ func TestCheck_SecretInTheWrongPlace(t *testing.T) {
 	const (
 		keyPart      = "MADEUPKEY"
 		noUserHidden = `there is no user "(hidden)"`
+		queryHidden  = `base_url "https:///v1(hidden)" has no host`
 		noNameHidden = `auth.credential "(hidden)" is not a credential name`
 	)
 	key := "-----BEGIN PRIVATE KEY-----\nMADEUPKEY0123456789\n-----END PRIVATE KEY-----"
@@ -79,7 +80,7 @@ func TestCheck_SecretInTheWrongPlace(t *testing.T) {
 	}{
 		// The secrets of ToolMesh, as names in a file.
 		{"the password", both(set("TOOLMESH_AUTH_PASSWORD", secret), user(secret)), secret, noUserHidden},
-		{"a short password", both(set("TOOLMESH_AUTH_PASSWORD", short), user(short)), short, "there is no user (hidden)"},
+		{"a short password", both(set("TOOLMESH_AUTH_PASSWORD", short), user(short)), short, noUserHidden},
 		{"the API key", both(set("TOOLMESH_API_KEY", secret), user(secret)), secret, noUserHidden},
 		{"the key for credentials of users", both(set("TOOLMESH_USER_CREDENTIALS_KEY", userKey), user(userKey)), userKey, noUserHidden},
 		{"the next key for them", both(set("TOOLMESH_USER_CREDENTIALS_KEY", base64.StdEncoding.EncodeToString(make([]byte, 32)), "TOOLMESH_USER_CREDENTIALS_KEY_NEXT", userKey), user(userKey)), userKey, noUserHidden},
@@ -93,23 +94,48 @@ func TestCheck_SecretInTheWrongPlace(t *testing.T) {
 		{"in a DADL, by an alias", file(fileItems, "x-note: &k "+secret+"\n"+strings.Replace(checkItemsDADL, "items_token", "*k", 1)), secret, noNameHidden},
 		{"in a DADL with an unusable store", both(set("CREDENTIAL_STORE", "none"), dadl("items_token", secret)), secret, noNameHidden},
 		{"as the auth type", dadl("type: bearer", "type: "+secret), secret, `got "(hidden)"`},
-		{"in api_key_env", both(backends("  - {name: more, transport: http, url: https://more.example.com/mcp, api_key_env: "+secret+"}\n"), user(secret)), secret, noUserHidden},
+		{"in api_key_env", backends("  - {name: more, transport: http, url: https://more.example.com/mcp, api_key_env: " + secret + "}\n"), secret, moreNotSet},
 		{"behind a key without a space", backends("  - {name: more, transport: http, url: https://more.example.com/mcp, api_key_env:" + secret + "}\n"), secret, `"api_key_env" needs a space after the colon`},
 		{"behind a key without a space in users.yaml", file(fileUsers, "users:\n  - {username: alice, password:"+secret+"}\n"), secret, `"password" needs a space after the colon, ToolMesh ignores it`},
 		{"behind a key without a space in a DADL", dadl("  auth:\n    type: bearer\n    credential: items_token\n", "  auth: {type: bearer, credential:"+secret+"}\n"), secret, `unknown key "credential:(hidden)" in auth`},
+		{"as a key", file(fileAPIKeys, "keys:\n  - "+secret+": alice\n"), secret, `unknown key "(hidden)", ToolMesh ignores it`},
+		{"as a key of a DADL", dadl("  auth:\n", "  "+secret+": 1\n  auth:\n"), secret, `unknown key "(hidden)" in backend`},
+		{"as a key that is there twice", file(fileUsers, "users:\n  - "+secret+": 1\n    "+secret+": 2\n"), secret, `the key "(hidden)" is already set`},
+		{"as a number", file(fileUsers, "users:\n  - username: alice\n    password_hash: !!int "+secret+"\n"), secret, "1 error"},
+		{"in the place of a path", dadl("path: /items\n", "path: https://{"+secret+"}/items\n"), secret, `path "https://{(hidden)}/items" has a placeholder`},
+		{"in the place of an expression", dadl("      access: read\n", "      access: read\n      response: {result_path: \"$["+secret+"\"}\n"), secret, "invalid response expression"},
+		{"in the place of the spec", dadl("https://dadl.ai/spec/dadl-spec-v0.2.md", secret), secret, `unsupported spec "(hidden)"`},
+		{"in the place of an interval", more("    health_check: {interval: " + secret + "}\n"), secret, `interval: "(hidden)" is not a duration`},
+		{"in the place of a size", more("    options: {max_response_size: " + secret + "}\n"), secret, `unknown unit "(hidden)"`},
+		{"as a variable", more("    env: {CREDENTIAL_ITEMS_TOKEN: " + short + "}\n"), short, moreNotSet},
+		{"in a policy that does not compile", file(filePolicy, "let a = /"+secret+"(/;\n"), secret, "Invalid regular expression"},
+		{"with other characters", more("    url: Zq8$vN3!k\n"), "Zq8$vN3!k", `base_url "(hidden)" has no host`},
 		{"in the place of an option", more("    options: {timeout: " + secret + "}\n"), secret, "invalid timeout option, using default"},
 
 		// Addresses.
 		{"in an address", more("    url: 'https://user:pa\"" + secret + "@api.example.com'\n"), secret, `has no host`},
 		{"in an address without a scheme", more("    url: user:" + secret + "@api.example.com\n"), secret, `base_url "(hidden)@api.example.com" has no host`},
 		{"in an address with a wrong port", more("    url: https://user:" + secret + "@api.example.com:x\n"), secret, "has no host"},
-		{"in the query of an address", more("    url: https:///v1?key=" + secret + "\n"), secret, `base_url "https:///v1?(hidden)" has no host`},
-		{"in the query of an address of a DADL", dadl("https://api.example.com", "https:///v1?key="+secret), secret, `base_url "https:///v1?(hidden)" has no host`},
-		{"in the query of a path", dadl("path: /items\n", "path: /items?key="+secret+"&x={a}\n"), secret, `path "/items?(hidden)" has a placeholder`},
+		{"in the query of an address", more("    url: https:///v1?key=" + secret + "\n"), secret, queryHidden},
+		{"in the query without a scheme", more("    url: api.example.com?key=" + secret + "\n"), secret, `base_url "api.example.com(hidden)" has no host`},
+		{"in the query without a name", more("    url: \"htps://api.example.com/v1?" + secret + "\"\n"), secret, `api.example.com/v1(hidden)`},
+		{"a word in the query", more("    url: https:///v1?key=password\n"), "=password", queryHidden},
+		{"in the fragment of an address", more("    url: \"https:///v1#" + secret + "\"\n"), secret, queryHidden},
+		{"in the query of an address of a DADL", dadl("https://api.example.com", "https:///v1?key="+secret), secret, queryHidden},
+		{"in the query of a path", dadl("path: /items\n", "path: /items?key="+secret+"&x={a}\n"), secret, `path "/items(hidden)" has a placeholder`},
 		{"in the address of a page", set("TOOLMESH_ROOT_REDIRECT", `ftp://user:pa"`+secret+"@example.com"), secret, "invalid TOOLMESH_ROOT_REDIRECT"},
 		{"in the address of OpenFGA", set("TOOLMESH_AUTHZ_MODE", "external", "OPENFGA_STORE_ID", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "OPENFGA_API_URL", "http://user:"+secret+"@example.com:x"), secret, "Configuration.ApiUrl"},
 		{"in the address of OpenFGA without a scheme", set("TOOLMESH_AUTHZ_MODE", "external", "OPENFGA_STORE_ID", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "OPENFGA_API_URL", "user:"+secret+"@example.com"), secret, "Configuration.ApiUrl ((hidden)@example.com)"},
 		{"in the address of Redis", set("REDIS_URL", "redis://redis.example.com:6379/"+secret), secret, "invalid database number"},
+
+		// Settings.
+		{"as the preset", set("TOOLMESH_AUTHZ_PRESET", secret), secret, `TOOLMESH_AUTHZ_PRESET: "(hidden)" (must be "single-user", "team" or "open")`},
+		{"as the credential store", set("CREDENTIAL_STORE", secret), secret, `unknown store type "(hidden)"`},
+		{"as the credential command", set("CREDENTIAL_STORE", "command", "TOOLMESH_CREDENTIAL_COMMAND", secret), secret, "the credential store cannot be used"},
+		{"as an evaluator", set("GATE_EVALUATORS", secret), secret, `there is no evaluator "(hidden)"`},
+		{"as a number of MB", set("TOOLMESH_CODE_MEMORY_LIMIT", secret), secret, "TOOLMESH_CODE_MEMORY_LIMIT"},
+		{"as a timeout", set("TOOLMESH_EXEC_TIMEOUT", secret), secret, "TOOLMESH_EXEC_TIMEOUT"},
+		{"as a page", set("TOOLMESH_ROOT_REDIRECT", "htps://example.com/"+secret), secret, "TOOLMESH_ROOT_REDIRECT"},
 
 		// Files.
 		{"in the name of a DADL", backends("  - {name: more, transport: rest, dadl: 'https://user:" + secret + "@example.com/more.dadl'}\n"), secret, "(hidden)@example.com"},
@@ -163,16 +189,20 @@ func TestCheck_KnownNamesStay(t *testing.T) {
 	})
 }
 
-// A name in a DADL that the entry maps to a variable that is set is no
-// credential in the wrong place.
-func TestCheck_MappedNameStays(t *testing.T) {
-	d := newCheckInstallation(t)
-	d.write(t, "dadl/more.dadl", strings.Replace(checkItemsDADL, "items_token", "access1", 1))
-	d.write(t, fileBackends, checkBackends+"  - name: more\n    transport: rest\n    dadl: more.dadl\n    env: {CREDENTIAL_ACCESS1: CREDENTIAL_MORE_TOKEN}\n")
-	d.write(t, fileAuthz, "grants:\n  - user: access1\n    all_tools: true\n")
-	t.Setenv("CREDENTIAL_MORE_TOKEN", "a value of it")
-	rep, _ := check(t)
-	checkFindings(t, d, rep, []want{{severityError, fileAuthz, 2, codeUserUnknown, `there is no user "access1"`}})
+// The name of a credential that is set is a name, also when it does not read
+// like one.
+func TestCheck_NameOfASetCredentialStays(t *testing.T) {
+	for value, shown := range map[string]string{"a value of it": "access1", "": hiddenSecret} {
+		d := newCheckInstallation(t)
+		d.write(t, "dadl/more.dadl", strings.Replace(checkItemsDADL, "items_token", "access1", 1))
+		d.write(t, fileBackends, checkBackends+"  - name: more\n    transport: rest\n    dadl: more.dadl\n")
+		t.Setenv("CREDENTIAL_ACCESS1", value)
+		rep, _ := check(t)
+		checkFindings(t, d, rep, []want{{severityError, fileBackends, 18, codeBackendRefused, `auth.credential "` + shown + `"`}})
+		if named := strings.Contains(rep.Findings[0].Message, "CREDENTIAL_MORE_ACCESS1"); named != (value != "") {
+			t.Errorf("with the value %q: %s", value, rep.Findings[0].Message)
+		}
+	}
 }
 
 // Values that users stored and that the key does not open are a warning, as

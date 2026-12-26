@@ -22,23 +22,23 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/DunkelCloud/ToolMesh/internal/config"
 	"github.com/DunkelCloud/ToolMesh/internal/credentials"
 	"gopkg.in/yaml.v3"
 )
 
-// secretMask takes out of the report of a check what may be a secret. The
-// messages are written to hold none; the mask is there for the texts of
-// loaders and libraries, which quote the configuration.
+// secretMask takes texts out of the messages of a check. The messages are
+// written to hold no secret; the mask is there for the texts of loaders and
+// libraries, which quote the configuration.
 //
 // Fill it first and apply it after that.
 type secretMask struct {
 	// hidden are the texts to take out, with how to find them.
 	hidden map[string]hiding
 	// known are the names the configuration gives to backends, tools and
-	// callers. The report names them anyway, so that a credential called or
-	// valued like one of them does not make its messages unreadable.
+	// callers, which stay in: the report names them anyway.
 	known map[string]bool
 	// sorted are the keys of hidden, the longest first.
 	sorted []string
@@ -48,10 +48,10 @@ type secretMask struct {
 type hiding int
 
 const (
-	// hideQuoted: where it stands in quotes. As part of other words it would
-	// only damage the message.
+	// hideQuoted: where it stands in quotes or brackets. As part of other
+	// words a short text would only damage the message.
 	hideQuoted hiding = iota + 1
-	// hideWord: where no letter or digit adjoins it.
+	// hideWord: where it stands as a word of its own.
 	hideWord
 	// hideAnywhere: wherever it stands.
 	hideAnywhere
@@ -64,6 +64,11 @@ const (
 	// minHiddenAnywhere is the length from which a text is taken out
 	// wherever it stands.
 	minHiddenAnywhere = 8
+	// minMisplaced is the length from which a text can be a secret in the
+	// wrong place.
+	minMisplaced = 6
+	// maxWord is the length up to which words written as one read as such.
+	maxWord = 30
 )
 
 func (m *secretMask) add(text string, how hiding) {
@@ -83,15 +88,22 @@ func (m *secretMask) add(text string, how hiding) {
 	m.sorted = nil
 }
 
-// hide adds a value to take out.
-func (m *secretMask) hide(value string) { m.add(value, hideQuoted) }
-
-// hideName adds what stands where a name belongs and may be a secret.
-func (m *secretMask) hideName(name string) { m.add(name, hideWord) }
+// hide adds a secret, and each of its lines when it has several.
+func (m *secretMask) hide(value string) {
+	m.add(value, hideQuoted)
+	for line := range strings.Lines(value) {
+		how := hideQuoted
+		if len(strings.TrimSpace(line)) >= minMisplaced {
+			how = hideWord
+		}
+		m.add(line, how)
+	}
+}
 
 // hideAddress adds the parts of an address that can hold a secret: the user
-// with the password in front of the host, and the query. It leaves out what
-// is no address, and takes a key or a certificate for what it is.
+// with the password in front of the host, the query and the fragment. It
+// leaves out what is no address, and takes a key or a certificate for what
+// it is.
 func (m *secretMask) hideAddress(value string) {
 	if strings.Contains(value, pemStart) {
 		m.add(value, hideInPaths)
@@ -104,30 +116,23 @@ func (m *secretMask) hideAddress(value string) {
 	if at := strings.LastIndex(rest, "@"); at > 0 {
 		if _, password, ok := strings.Cut(rest[:at], ":"); ok {
 			m.add(rest[:at], hideInPaths)
-			m.hide(password)
+			m.hidePart(password)
 		}
 	}
-	if front, query, ok := strings.Cut(rest, "?"); ok && strings.Contains(front, "/") && strings.Contains(query, "=") {
-		m.add(query, hideInPaths)
+	i := strings.IndexAny(rest, "?#")
+	if i > 0 && strings.ContainsAny(rest[:i], "./") && !strings.ContainsFunc(rest, unicode.IsSpace) {
+		m.add(rest[i:], hideInPaths)
+		m.hidePart(rest[i+1:])
 	}
 }
 
-// hideInDocument adds what of a document can be a secret whatever the keys
-// mean: the parts of addresses, and a value that became a part of its key
-// because the space after the colon is missing.
-func (m *secretMask) hideInDocument(root *yaml.Node) {
-	walkNodes(root, func(node *yaml.Node) bool {
-		if node.Kind == yaml.ScalarNode {
-			m.hideAddress(node.Value)
-		}
-		for i := 0; node.Kind == yaml.MappingNode && i+1 < len(node.Content); i += 2 {
-			if node.Content[i+1].Tag == "!!null" {
-				_, value, _ := strings.Cut(node.Content[i].Value, ":")
-				m.hideName(value)
-			}
-		}
-		return true
-	})
+// hidePart adds a part of an address for the messages that quote it alone. A
+// word is left out: the manual at "https://example.com/#authorization" does
+// not make a secret of it.
+func (m *secretMask) hidePart(part string) {
+	if !readsLikeName(part) {
+		m.hide(part)
+	}
 }
 
 // hideSettings adds the secrets in the environment and the values of the
@@ -143,52 +148,71 @@ func (m *secretMask) hideSettings(cfg *config.Config, store credentials.Credenti
 	m.hideAddress(cfg.RedisURL) // which can come from the credential store
 	if l, ok := store.(credentials.PrefixLister); ok {
 		values, _ := l.ListByPrefix(context.Background(), "", credentials.TenantInfo{})
+		delete(values, "STORE") // CREDENTIAL_STORE is a setting, which says the kind of store
 		for _, v := range values {
 			m.hide(v)
 		}
 	}
 }
 
-// hideUnsetNames adds the names of credentials in a document that have no
-// value in the store. Writing the credential itself where its name belongs is
-// a common reason for one that is not set. A name that reads like one stays.
-func (m *secretMask) hideUnsetNames(root *yaml.Node, store credentials.CredentialStore) {
-	walkCredentialNames(root, false, func(name string) {
-		key := credentials.CanonicalEnvKey(name)
-		value, _ := store.Get(context.Background(), name, credentials.TenantInfo{})
-		for _, variable := range []string{name, key} { // backends.yaml names variables too
-			if value == "" {
-				value, _ = credentials.LookupKey(store, variable)
-			}
+// hideMisplaced adds what in a text may be a secret in the wrong place: every
+// part of it that does not read like a name and is not known as one.
+func (m *secretMask) hideMisplaced(text string) {
+	hide := func(part string) (hidden bool) {
+		if len(part) < minMisplaced || readsLikeName(part) || m.known[part] {
+			return false
 		}
-		if value != "" {
-			m.hide(value)
-			return
+		upper := strings.ToUpper(part)
+		for _, form := range []string{part, strings.ToLower(part), upper} {
+			m.add(form, hideWord)
 		}
-		if readsLikeName(name) {
-			return
+		// As a part of the variables a message proposes.
+		m.add("_"+strings.ReplaceAll(upper, "-", "_"), hideAnywhere)
+		return true
+	}
+	hidden := false
+	for _, part := range strings.FieldsFunc(text, func(r rune) bool { return !inName(r) }) {
+		if hide(strings.Trim(part, "-.")) {
+			hidden = true
 		}
-		m.hideName(name)
-		m.hideName(strings.ToLower(name))
-		m.hideName(key)
-	})
+	}
+	if !hidden && !strings.ContainsFunc(text, unicode.IsSpace) {
+		hide(text) // which has other characters between short parts
+	}
 }
 
-// readsLikeName reports whether a text is the name of a credential and no
-// credential: words, the last of which says what it is the name of, such as
-// "github_token" or "CREDENTIAL_MAIL_PASSWORD".
+// inName reports whether r can stand in a name.
+func inName(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune("_-.", r)
+}
+
+// readsLikeName reports whether a text is made of words and numbers, as
+// names, host names and paths are, and generated keys and most passwords are
+// not.
 func readsLikeName(text string) bool {
-	return credentialName.MatchString(text) && (text == strings.ToLower(text) || text == strings.ToUpper(text))
+	parts := strings.FieldsFunc(text, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+	for _, part := range parts {
+		if len(part) > maxWord || !plainWord.MatchString(part) && (len(parts) == 1 || !numberedWord.MatchString(part)) {
+			return false
+		}
+	}
+	return len(parts) > 0
 }
 
-var credentialName = regexp.MustCompile(`(?i)^(?:[a-z]{1,20}[0-9]?_)*(?:token|key|secret|password|passphrase|user|username|login|email|id|account|pat|pin|cookie|auth|credential|credentials)$`)
+var (
+	// plainWord matches a word, two or more written as one as in "baseUrl", a
+	// number with or without a unit, and what is called by a name with a
+	// number.
+	plainWord = regexp.MustCompile(`^(?:\p{Lu}?\p{Ll}{0,20}|\p{Lu}{1,20}|\p{Lu}{0,5}\p{Ll}{2,20}(?:\p{Lu}{1,5}\p{Ll}{2,20}){0,5}\p{Lu}{0,5}|v?\d{1,6}\p{L}{0,2}|(?i:oauth2|base64|bech32|sha\d{3}))$`)
+	// numberedWord matches a word with a number behind it. On its own it can
+	// be a password; next to other words, as in "web1.example.com", it is a
+	// name.
+	numberedWord = regexp.MustCompile(`^(?:\p{Lu}?\p{Ll}{1,20}|\p{Lu}{2,20})\d{1,5}$`)
+)
 
-// credentialRefPrefix marks a text that names a credential in a DADL.
-const credentialRefPrefix = "credential:" //nolint:gosec // reference marker, not a credential
-
-// walkNodes calls fn for node and everything below it, also behind aliases,
-// each node once. It does not go below a node for which fn returns false.
-func walkNodes(node *yaml.Node, fn func(*yaml.Node) bool) {
+// walkScalars calls fn for every key and every value of a document that is a
+// text, also behind aliases, each once.
+func walkScalars(root *yaml.Node, fn func(text string)) {
 	seen := map[*yaml.Node]bool{}
 	var walk func(*yaml.Node)
 	walk = func(n *yaml.Node) {
@@ -196,79 +220,16 @@ func walkNodes(node *yaml.Node, fn func(*yaml.Node) bool) {
 			return
 		}
 		seen[n] = true
-		if !fn(n) {
-			return
+		if n.Kind == yaml.ScalarNode {
+			fn(n.Value)
 		}
 		walk(n.Alias)
 		for _, child := range n.Content {
 			walk(child)
 		}
 	}
-	walk(node)
+	walk(root)
 }
-
-// walkCredentialNames calls fn with every text below node that stands where a
-// configuration file names a credential or the variable of one, and with an
-// auth type that is none. named says that node is such a place.
-func walkCredentialNames(node *yaml.Node, named bool, fn func(name string)) {
-	type place struct {
-		node  *yaml.Node
-		named bool
-	}
-	seen := map[place]bool{} // an alias can lead back to where it stands
-	var walk func(*yaml.Node, bool)
-	walk = func(node *yaml.Node, named bool) {
-		if node == nil || seen[place{node, named}] {
-			return
-		}
-		seen[place{node, named}] = true
-		switch node.Kind {
-		case yaml.AliasNode:
-			walk(node.Alias, named)
-		case yaml.ScalarNode:
-			if name, ref := strings.CutPrefix(node.Value, credentialRefPrefix); ref {
-				fn(name)
-			} else if named {
-				fn(node.Value)
-			}
-		case yaml.MappingNode:
-			for i := 0; i+1 < len(node.Content); i += 2 {
-				key, value := node.Content[i].Value, node.Content[i+1]
-				inside := value
-				if inside.Kind == yaml.AliasNode {
-					inside = inside.Alias
-				}
-				switch {
-				case (key == "env" || key == "credential_env") && inside.Kind == yaml.MappingNode:
-					for j := 1; j < len(inside.Content); j += 2 {
-						walk(inside.Content[j], true)
-					}
-				case key == "credential", key == "credentials", key == "user_credentials", key == "api_key_env", strings.HasSuffix(key, "_credential"):
-					walk(value, true)
-				case key == "auth" && inside.Kind == yaml.MappingNode:
-					for j := 0; j+1 < len(inside.Content); j += 2 {
-						if kind := inside.Content[j+1]; inside.Content[j].Value == "type" && !authTypeWord.MatchString(kind.Value) {
-							fn(kind.Value)
-						}
-					}
-					walk(value, false)
-				default:
-					// An item of user_credentials has its name next to texts
-					// for the credentials page.
-					walk(value, named && key == keyName)
-				}
-			}
-		default:
-			for _, child := range node.Content {
-				walk(child, named)
-			}
-		}
-	}
-	walk(node, named)
-}
-
-// authTypeWord matches what can be an auth type, also a misspelled one.
-var authTypeWord = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,9}$`)
 
 // pemStart opens a key or a certificate.
 const pemStart = "-----BEGIN"
@@ -331,64 +292,54 @@ func (m *secretMask) order() []string {
 // a part of, a known name.
 func (m *secretMask) takeOut(msg, text string, how hiding) string {
 	var b strings.Builder
-	for from := 0; ; {
-		i := strings.Index(msg[from:], text)
+	for {
+		i := strings.Index(msg, text)
 		if i < 0 {
-			b.WriteString(msg[from:])
+			b.WriteString(msg)
 			return b.String()
 		}
-		start, end := from+i, from+i+len(text)
-		if m.stays(msg, from, start, end, how) {
-			b.WriteString(msg[from:end])
-			from = end
-			continue
+		before, after := msg[:i], msg[i+len(text):]
+		b.WriteString(before)
+		if how == hideQuoted && !quoted(before, after) || how == hideWord && !separate(before, after) || m.inKnownName(before, text, after) {
+			b.WriteString(text)
+		} else {
+			b.WriteString(hiddenSecret)
 		}
-		if how == hideQuoted {
-			start, end = start-1, end+1 // the quotes go too
-		}
-		b.WriteString(msg[from:start])
-		b.WriteString(hiddenSecret)
-		from = end
+		msg = after
 	}
 }
 
-// stays reports whether msg[start:end], a text to take out, is left in. What
-// stands before from is done.
-func (m *secretMask) stays(msg string, from, start, end int, how hiding) bool {
-	before, after := byte(' '), byte(' ')
-	if start > 0 {
-		before = msg[start-1]
+// quoted reports whether what stands between two texts is in quotes or
+// brackets.
+func quoted(before, after string) bool {
+	if before == "" || after == "" {
+		return false
 	}
-	if end < len(msg) {
-		after = msg[end]
+	switch around := before[len(before)-1:] + after[:1]; around {
+	case `""`, `''`, "``", "[]":
+		return true
 	}
-	switch how {
-	case hideQuoted:
-		if start == from || before != after || !strings.ContainsRune("\"'`", rune(before)) {
-			return true
-		}
-	case hideWord:
-		if isWordByte(before) || isWordByte(after) {
-			return true
-		}
-	case hideAnywhere, hideInPaths:
-	}
-	for start > 0 && isNameByte(msg[start-1]) {
-		start--
-	}
-	for end < len(msg) && isNameByte(msg[end]) {
-		end++
-	}
-	return m.known[strings.TrimRight(msg[start:end], ".")]
+	return false
 }
 
-// isWordByte reports whether c is a part of a letter or a digit.
-func isWordByte(c byte) bool {
-	return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 0x80
+// separate reports whether what stands between two texts is a word of its own.
+func separate(before, after string) bool {
+	last, _ := utf8.DecodeLastRuneInString(before)
+	first, _ := utf8.DecodeRuneInString(after)
+	return (last == '.' || !inName(last)) && (first == '.' || !inName(first))
 }
 
-// isNameByte reports whether c can be in the middle of a name.
-func isNameByte(c byte) bool { return isWordByte(c) || c == '_' || c == '-' || c == '.' }
+// inKnownName reports whether text, between before and after, is a known name
+// or a part of one.
+func (m *secretMask) inKnownName(before, text, after string) bool {
+	notInName := func(r rune) bool { return !inName(r) }
+	start := strings.LastIndexFunc(before, notInName) + 1
+	end := strings.IndexFunc(after, notInName)
+	if end < 0 {
+		end = len(after)
+	}
+	return m.known[strings.TrimRight(before[start:]+text+after[:end], ".")]
+}
 
 // oneLine returns text without line breaks, control characters and repeated
 // spaces.

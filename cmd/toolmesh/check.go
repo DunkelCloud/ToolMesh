@@ -110,6 +110,9 @@ type finding struct {
 	Line    int    `json:"line"`
 	Code    string `json:"code"`
 	Message string `json:"message"`
+	// named says that the message is about a name in the file, which it has
+	// to repeat, see configCheck.misplaced.
+	named bool
 }
 
 // checkReport is what "toolmesh check -json" prints.

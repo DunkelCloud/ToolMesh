@@ -134,6 +134,18 @@ func (ids *identities) add(user, company, plan string, roles []string) {
 	for _, r := range roles {
 		ids.roles[r] = true
 	}
+	for _, names := range []map[string]bool{ids.users, ids.companies, ids.plans, ids.roles} {
+		delete(names, "") // not set
+	}
+}
+
+// nobodyCovered reports whether no grant of a policy covers one of the
+// callers.
+func (ids *identities) nobodyCovered(in authz.PolicyInput) bool {
+	policy, err := authz.ResolvePolicy(in)
+	return err == nil && ids.incomplete == "" && !slices.ContainsFunc(policy.Grants, func(g authz.Grant) bool {
+		return g.Everyone || ids.users[g.User] || ids.roles[g.Role] || ids.plans[g.Plan] || ids.companies[g.Company]
+	})
 }
 
 // checkIdentities checks users.yaml and apikeys.yaml and returns the callers
@@ -300,7 +312,7 @@ func (c *configCheck) checkAuthz(tools *knownTools, ids *identities) {
 	case config.AuthzModeExternal, config.AuthzModeDisabled:
 		if cfg.AuthzMode == config.AuthzModeExternal {
 			if _, err := authz.NewExternal(cfg.OpenFGAAPIURL, cfg.OpenFGAStoreID, slog.New(slog.DiscardHandler)); err != nil {
-				c.setting(severityError, codeSettingInvalid, err.Error())
+				c.setting(severityError, codeSettingInvalid, "OPENFGA_API_URL, OPENFGA_STORE_ID: "+err.Error())
 			}
 		}
 		if _, err := os.Stat(path); err == nil {
@@ -314,6 +326,9 @@ func (c *configCheck) checkAuthz(tools *knownTools, ids *identities) {
 	}
 	data, ok := c.read(path)
 	if !ok {
+		if cfg.AuthzPreset != "" && !c.has(path) && ids.nobodyCovered(authz.PolicyInput{EnvPreset: cfg.AuthzPreset, Owner: cfg.AuthUser}) {
+			c.setting(severityWarning, codeSettingDoubtful, "TOOLMESH_AUTHZ_PRESET: "+presetForNobody)
+		}
 		return
 	}
 	if cfg.AuthzPreset != "" {
@@ -337,7 +352,14 @@ func (c *configCheck) checkAuthz(tools *knownTools, ids *identities) {
 	for _, ref := range file.References(data) {
 		c.checkReference(path, ref, tools, ids)
 	}
+	if len(problems) == 0 && len(file.Grants) == 0 && len(file.Kits) == 0 && ids.nobodyCovered(authz.PolicyInput{File: file, Owner: cfg.AuthUser}) {
+		c.doubt(path, index.Line("preset"), presetForNobody)
+	}
 }
+
+// presetForNobody is the warning about a preset, or none, without a grant
+// next to it.
+const presetForNobody = "no configured caller can call a tool: there are no grants, and no preset that covers one of them"
 
 // checkReference checks that what a rule of authz.yaml names exists.
 func (c *configCheck) checkReference(file string, ref authz.Reference, tools *knownTools, ids *identities) {
@@ -359,6 +381,10 @@ func (c *configCheck) checkReference(file string, ref authz.Reference, tools *kn
 		_, exists := tools.backends[ref.Name]
 		missing, notChecked = !exists, tools.incomplete
 	case authz.ReferenceTool:
+		if !c.cfg.FileBrokerEnabled && slices.Contains(mcp.FileToolNames(), ref.Name) {
+			c.addNamed(severityWarning, file, ref.Line, codeSettingIgnored, fmt.Sprintf("%s: the tool %q is off (TOOLMESH_FILE_BROKER_ENABLED)", ref.Rule, ref.Name))
+			return
+		}
 		code, known = codeToolUnknown, tools.names()
 		missing, notChecked = tools.unknown(ref.Name)
 		missing = missing || notChecked != ""
@@ -387,9 +413,9 @@ func (c *configCheck) checkReference(file string, ref authz.Reference, tools *kn
 	switch {
 	case !missing:
 	case notChecked != "":
-		c.add(severityInfo, file, ref.Line, codeNotChecked, fmt.Sprintf("%s: the %s %q is not checked: %s", ref.Rule, kind, ref.Name, notChecked))
+		c.addNamed(severityInfo, file, ref.Line, codeNotChecked, fmt.Sprintf("%s: the %s %q is not checked: %s", ref.Rule, kind, ref.Name, notChecked))
 	default:
-		c.add(level, file, ref.Line, code, ref.Rule+": "+what+similarNames(ref.Name, known))
+		c.addNamed(level, file, ref.Line, code, ref.Rule+": "+what+similarNames(ref.Name, known))
 	}
 }
 
@@ -440,7 +466,11 @@ func (c *configCheck) checkPolicyFiles(tools *knownTools) {
 				if at := scriptLine.FindStringSubmatch(m.Err.Error()); at != nil {
 					line, _ = strconv.Atoi(cmp.Or(at[1], at[2]))
 				}
-				c.add(severityError, filepath.Join(dir, name), line, codePolicyInvalid, messageText(m))
+				path := filepath.Join(dir, name)
+				source, _ := os.ReadFile(path) //nolint:gosec // a policy that was read before
+				quoted := secretMask{}
+				quoted.hideMisplaced(string(source))
+				c.add(severityError, path, line, codePolicyInvalid, quoted.apply(messageText(m)))
 			default:
 				c.doubt(filepath.Join(dir, name), 0, messageText(m))
 			}
@@ -449,10 +479,10 @@ func (c *configCheck) checkPolicyFiles(tools *knownTools) {
 	for _, ref := range policies.UnknownToolRefs(tools.names()) {
 		file := filepath.Join(dir, ref.Policy)
 		if _, notChecked := tools.unknown(ref.Literal); notChecked != "" {
-			c.add(severityInfo, file, ref.Line, codeNotChecked, fmt.Sprintf("the tool %q is not checked: %s", ref.Literal, notChecked))
+			c.addNamed(severityInfo, file, ref.Line, codeNotChecked, fmt.Sprintf("the tool %q is not checked: %s", ref.Literal, notChecked))
 			continue
 		}
-		c.add(severityWarning, file, ref.Line, codeToolUnknown,
+		c.addNamed(severityWarning, file, ref.Line, codeToolUnknown,
 			fmt.Sprintf("the policy names a tool %q, which does not exist%s", ref.Literal, similarNames(ref.Literal, tools.names())))
 	}
 }

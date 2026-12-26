@@ -15,12 +15,8 @@
 package main
 
 import (
-	"slices"
+	"strings"
 	"testing"
-
-	"gopkg.in/yaml.v3"
-
-	"github.com/DunkelCloud/ToolMesh/internal/credentials"
 )
 
 func TestSecretMask_Apply(t *testing.T) {
@@ -30,7 +26,7 @@ func TestSecretMask_Apply(t *testing.T) {
 	}
 	for _, tc := range []struct{ name, msg, want string }{
 		{"long values anywhere", "x=long-secret; y=(long-secret-value)", "x=(hidden); y=((hidden))"},
-		{"short values in quotes only", `abc "abc" 'abc' ` + "`abc` xabcx", "abc (hidden) (hidden) (hidden) xabcx"},
+		{"short values in quotes only", `abc "abc" 'abc' ` + "`abc` xabcx", "abc \"(hidden)\" '(hidden)' `(hidden)` xabcx"},
 		{"values as %q writes them", `"with\ttab and more"`, `"(hidden)"`},
 		{"passwords in addresses", `parse "http://user:p/w@x@example.com/mcp": bad`, `parse "http://(hidden)@example.com/mcp": bad`},
 		{"parts of addresses", `invalid port ":p\"w" after host`, "invalid port after host"},
@@ -48,59 +44,71 @@ func TestSecretMask_Apply(t *testing.T) {
 	}
 }
 
-// Names of credentials are found wherever a configuration file has one, and
-// nothing else is taken for one.
-func TestWalkCredentialNames(t *testing.T) {
-	const doc = `
-backends:
-  - name: not-this
-    api_key_env: N1
-    credentials: [N2, N3]
-    env: {CREDENTIAL_A: N4}
-    credential_env:
-      TOKEN: N5
-    user_credentials:
-      - N6
-      - {name: N7, label: not this, hint: nor this}
-    ssh: {user: nor-this, key_credential: N8, passphrase_credential: N9}
-    options: {timeout: 10s}
-backend:
-  auth:
-    credential: N10
-    login: {body: {password: "credential:N11", grant: password}}
-  tools:
-    get_env: {params: {env: {type: string}}}
-`
-	var node yaml.Node
-	if err := yaml.Unmarshal([]byte(doc), &node); err != nil {
-		t.Fatal(err)
+// What does not read like a name can be a secret in the wrong place.
+func TestReadsLikeName(t *testing.T) {
+	for _, name := range []string{
+		"github_token", "MORE_KEY", "list_items_v2", "get_ipv4", "key_sha256", "apiKeyEnv", "baseURL", "userID", "OPNsense", "navigationTimeout", "getMaintenanceWindowDetails",
+		"web1.example.com", "https://api.example.com:8443/v1", "carrier pigeon", "10s", "32", "Grüße", "oauth2", "SHA256", "kd10003-wiki", "2026-01-31",
+	} {
+		if !readsLikeName(name) {
+			t.Errorf("%q reads like a name", name)
+		}
 	}
-	var got []string
-	walkCredentialNames(&node, false, func(name string) { got = append(got, name) })
-	// A parameter with the name env has its type taken for a name. A name
-	// too many only hides a word of a message.
-	want := []string{"N1", "N2", "N3", "N4", "N5", "N6", "N7", "N8", "N9", "N10", "N11", "string"}
-	if !slices.Equal(got, want) {
-		t.Errorf("names = %q, want %q", got, want)
+	for _, secret := range []string{
+		"", "---", "hunter2", "Tr0ub4dor3", "sk-live-Zq8vN3", "QwertzuiopAsdfghjklYxcvbnmQwertz", "wJalrXUtnFEMIbPxRfiCYEXAMPLEKEY", "qwertzuiopasdfghjklyxcvbnm",
+		"tok_" + strings.Repeat("a1B2", 9), "a1b2c3d4e5f6a7b8c9d", "AbCdEfGhIj", "550e8400-e29b-41d4-a716-446655440000", "12345678901",
+	} {
+		if readsLikeName(secret) {
+			t.Errorf("%q can be a secret", secret)
+		}
 	}
 }
 
-// The name of a credential that is set is a name; one that is not set can be
-// the credential itself.
-func TestSecretMask_HideUnsetNames(t *testing.T) {
-	t.Setenv("CREDENTIAL_KNOWN_TOKEN", "its value")
-	t.Setenv("KNOWN_VARIABLE", "another value")
-	var node yaml.Node
-	if err := yaml.Unmarshal([]byte("credentials: [known_token, KNOWN_VARIABLE, sk_live_1234]"), &node); err != nil {
-		t.Fatal(err)
-	}
+func TestSecretMask_HideMisplaced(t *testing.T) {
 	var m secretMask
-	m.hideUnsetNames(&node, credentials.NewEmbeddedStore())
-	const msg = "known_token KNOWN_VARIABLE sk_live_1234 SK_LIVE_1234 CREDENTIAL_SK_LIVE_1234"
-	if got, want := m.apply(msg), "known_token KNOWN_VARIABLE (hidden) (hidden) CREDENTIAL_(hidden)"; got != want {
-		t.Errorf("%q, want %q", got, want)
+	m.known = map[string]bool{"kd-Ab12Cd34": true, "wiki22": true}
+	m.hideMisplaced("hunter2 or Zq8vN3-abc; see {id-9x8y7z6w}, kd-Ab12Cd34 and wiki22")
+	m.hideMisplaced("p4$$w0rd!")
+	for _, tc := range []struct{ msg, want string }{
+		{`credential "hunter2": CREDENTIAL_HUNTER2: CREDENTIAL_ITEMS_HUNTER2, [hunter2]`, `credential "(hidden)": CREDENTIAL(hidden): CREDENTIAL_ITEMS(hidden), [(hidden)]`},
+		{"path /Zq8vN3-abc/zq8vn3-abc", "path /(hidden)/(hidden)"},
+		{`placeholder "id-9x8y7z6w"`, `placeholder "(hidden)"`},
+		{`value "p4$$w0rd!"`, `value "(hidden)"`},
+		{`backend "kd-Ab12Cd34" and "wiki22" see hunter2s`, `backend "kd-Ab12Cd34" and "wiki22" see hunter2s`},
+		{"set CREDENTIAL_WIKI22", "set CREDENTIAL_WIKI22"},
+		{"(hunter2, in x) HUNTER2: hunter2.", "((hidden), in x) (hidden): (hidden)."},
+		{`unit "ZQ8VN3-ABC"`, `unit "(hidden)"`},
+	} {
+		if got := m.apply(tc.msg); got != tc.want {
+			t.Errorf("%q, want %q", got, tc.want)
+		}
 	}
-	if got := m.apply("its value"); got != hiddenSecret {
-		t.Errorf("the value of a credential shows: %q", got)
+}
+
+// The parts of an address that can be a secret are taken out also where they
+// stand alone, but not where they are words.
+func TestSecretMask_HideAddress(t *testing.T) {
+	for _, tc := range []struct{ address, msg, want string }{
+		{"https://api.example.com/v1?key=pa55-w0rd", `query "key=pa55-w0rd" of /v1?key=pa55-w0rd`, `query "(hidden)" of /v1(hidden)`},
+		{"user:pa55-w0rd@api.example.com", "user:pa55-w0rd@api.example.com, pa55-w0rd", "(hidden)@api.example.com, (hidden)"},
+		{"https://docs.example.com/api#authorization", "authorization at /api#authorization", "authorization at /api(hidden)"},
+		{"postgres://user:password@db.example.com", "auth.password_credential of user:password@db", "auth.password_credential of (hidden)@db"},
+		{"What is /this?and that", "?and that", "?and that"},
+		{"no address?key", "address?key", "address?key"},
+	} {
+		var m secretMask
+		m.hideAddress(tc.address)
+		if got := m.apply(tc.msg); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.address, got, tc.want)
+		}
+	}
+}
+
+// A configured secret is taken out as a word, a very short one in quotes.
+func TestSecretMask_Hide(t *testing.T) {
+	var m secretMask
+	m.hide("hunter2\nab1\n")
+	if got, want := m.apply(`(hunter2, "ab1", ab1, hunter22)`), `((hidden), "(hidden)", ab1, hunter22)`; got != want {
+		t.Errorf("%q, want %q", got, want)
 	}
 }

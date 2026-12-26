@@ -4,9 +4,11 @@
 
 ToolMesh is a self-hosted MCP gateway. Claude, ChatGPT and other MCP clients connect to one endpoint and call tools from GitHub, NetBox, Stripe, Zammad or your own REST API. ToolMesh holds the API keys, checks for every call whether the caller may make it, and writes each call to an audit log.
 
-REST APIs come in through DADL files, a few lines of YAML per endpoint that an LLM can write for you. Existing MCP servers, over HTTP or stdio, sit behind the same endpoint, and so do commands on your own hosts, run over SSH from templates you write. Use it when agents need your internal systems and you want to decide who may call what without handing out API keys.
+REST APIs come in through DADL (Dunkel API Description Language) files, a few lines of YAML per endpoint that an LLM can write for you. Existing MCP servers, over HTTP or stdio, sit behind the same endpoint, and so do commands on your own hosts, run over SSH from templates you write. Use it when agents need your internal systems and you want to decide who may call what without handing out API keys.
 
 [![CI](https://github.com/DunkelCloud/ToolMesh/actions/workflows/ci.yml/badge.svg)](https://github.com/DunkelCloud/ToolMesh/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/DunkelCloud/ToolMesh.svg)](https://pkg.go.dev/github.com/DunkelCloud/ToolMesh)
+[![Coverage: 80 % or more, checked by CI](https://img.shields.io/badge/coverage-%E2%89%A580%25-brightgreen.svg)](https://github.com/DunkelCloud/ToolMesh/actions/workflows/ci.yml?query=branch%3Amain)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
 ## Why
@@ -64,7 +66,7 @@ tools:
       state: { type: string, in: query }
 ```
 
-The file also declares how the API authenticates (bearer token, API key, OAuth2, session login, [AWS Signature Version 4](docs/configuration.md#aws-signature-version-4) for S3 and the stores that speak its API), how it pages, when to retry, whether it answers in XML ([converted to JSON](docs/configuration.md#xml-responses), as for S3, IAM and STS) and whether it takes large files in chunks ([resumable uploads](docs/configuration.md#resumable-uploads), as YouTube and Drive do). ToolMesh does the HTTP work. The [DADL registry](https://dadl.ai/browse) holds descriptions that are ready to use; for an API it does not have, ask an LLM that knows the [DADL spec](https://dadl.ai/spec/dadl-spec-v0.2) and test the result against the real API.
+The file also declares how the API authenticates (bearer token, API key, OAuth2, session login, [AWS Signature Version 4](docs/configuration.md#aws-signature-version-4) for S3 and the stores that speak its API), how it pages, when to retry, whether it answers in XML ([converted to JSON](docs/configuration.md#xml-responses), as for S3, IAM and STS) and whether it takes large files in chunks ([resumable uploads](docs/configuration.md#resumable-uploads), as YouTube and Drive do). ToolMesh does the HTTP work. The [DADL registry](https://dadl.ai/browse) holds descriptions that are ready to use; for an API it does not have, ask an LLM that knows the [DADL spec](https://dadl.ai/spec/dadl-spec-v0.2) and test the result against the real API. The paper [DADL: A Declarative Description Language for Enterprise Tool Libraries in LLM Agent Systems](https://arxiv.org/abs/2605.05247) explains the design.
 
 In Code Mode the model calls these tools from JavaScript:
 

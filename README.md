@@ -7,6 +7,8 @@ ToolMesh is a self-hosted MCP gateway. Claude, ChatGPT and other MCP clients con
 REST APIs come in through DADL (Dunkel API Description Language) files, a few lines of YAML per endpoint that an LLM can write for you. Existing MCP servers, over HTTP or stdio, sit behind the same endpoint, and so do commands on your own hosts, run over SSH from templates you write. Use it when agents need your internal systems and you want to decide who may call what without handing out API keys.
 
 [![CI](https://github.com/DunkelCloud/ToolMesh/actions/workflows/ci.yml/badge.svg)](https://github.com/DunkelCloud/ToolMesh/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/DunkelCloud/ToolMesh.svg)](https://pkg.go.dev/github.com/DunkelCloud/ToolMesh)
+[![Coverage: 80 % or more, checked by CI](https://img.shields.io/badge/coverage-%E2%89%A580%25-brightgreen.svg)](https://github.com/DunkelCloud/ToolMesh/actions/workflows/ci.yml?query=branch%3Amain)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
 ## Why

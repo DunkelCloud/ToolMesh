@@ -163,13 +163,8 @@ func setupAuthz(ctx context.Context, cfg *config.Config, priorState bool, logger
 // default preset and the approver check go by what was loaded and not by a
 // second read of the files. nil makes them go by the files on disk.
 func setupAuthzInForce(ctx context.Context, cfg *config.Config, priorState bool, inForce func() (bool, map[string]string), logger *slog.Logger) (*authzSetup, error) {
-	switch {
-	case cfg.LegacyOpenFGAMode != "" && cfg.AuthzModeSource == config.AuthzSourceEnv:
-		logger.Warn("OPENFGA_MODE is deprecated and ignored because TOOLMESH_AUTHZ_MODE is set; remove it",
-			"OPENFGA_MODE", cfg.LegacyOpenFGAMode, "TOOLMESH_AUTHZ_MODE", cfg.AuthzMode)
-	case cfg.LegacyOpenFGAMode != "":
-		logger.Warn("OPENFGA_MODE is deprecated; replace it with TOOLMESH_AUTHZ_MODE (restrict becomes external, bypass becomes embedded)",
-			"OPENFGA_MODE", cfg.LegacyOpenFGAMode, "TOOLMESH_AUTHZ_MODE", cfg.AuthzMode)
+	if msg := legacyModeWarning(cfg); msg != "" {
+		logger.Warn(msg, "OPENFGA_MODE", cfg.LegacyOpenFGAMode, "TOOLMESH_AUTHZ_MODE", cfg.AuthzMode)
 	}
 
 	switch cfg.AuthzMode {
@@ -190,9 +185,8 @@ func setupAuthzInForce(ctx context.Context, cfg *config.Config, priorState bool,
 		return &authzSetup{authorizer: ext}, nil
 	}
 
-	if cfg.AuthzPreset != "" && !authz.ValidPreset(cfg.AuthzPreset) {
-		return nil, fmt.Errorf("invalid TOOLMESH_AUTHZ_PRESET: %q (must be %q, %q or %q)",
-			cfg.AuthzPreset, authz.PresetSingleUser, authz.PresetTeam, authz.PresetOpen)
+	if err := checkAuthzPreset(cfg); err != nil {
+		return nil, err
 	}
 
 	upgrade := cfg.AuthzModeSource == config.AuthzSourceLegacy ||
@@ -281,7 +275,7 @@ func applyAuthzPolicyWith(ctx context.Context, cfg *config.Config, emb *authz.Em
 	}
 	logger.Info("authorization policy applied", attrs...)
 	if len(policy.Kits) > 0 && len(policy.Approvers) == 0 {
-		logger.Warn("the authz config file defines kits but no approvers, so no kit can be granted; add approvers to it",
+		logger.Warn(kitsWithoutApprovers,
 			"file", cfg.AuthzConfigPath, "kits", len(policy.Kits))
 	}
 	if policy.Source == authz.SourceUpgrade {
@@ -289,6 +283,30 @@ func applyAuthzPolicyWith(ctx context.Context, cfg *config.Config, emb *authz.Em
 			"preset", policy.Preset, "file", cfg.AuthzConfigPath)
 	}
 	return policy, nil
+}
+
+// kitsWithoutApprovers is the warning about kits nobody can grant.
+const kitsWithoutApprovers = "the authz config file defines kits but no approvers, so no kit can be granted; add approvers to it"
+
+// legacyModeWarning returns the warning about a deprecated OPENFGA_MODE, ""
+// when it is not set.
+func legacyModeWarning(cfg *config.Config) string {
+	switch {
+	case cfg.LegacyOpenFGAMode == "":
+		return ""
+	case cfg.AuthzModeSource == config.AuthzSourceEnv:
+		return "OPENFGA_MODE is deprecated and ignored because TOOLMESH_AUTHZ_MODE is set; remove it"
+	}
+	return "OPENFGA_MODE is deprecated; replace it with TOOLMESH_AUTHZ_MODE (restrict becomes external, bypass becomes embedded)"
+}
+
+// checkAuthzPreset refuses a TOOLMESH_AUTHZ_PRESET that is no preset.
+func checkAuthzPreset(cfg *config.Config) error {
+	if cfg.AuthzPreset != "" && !authz.ValidPreset(cfg.AuthzPreset) {
+		return fmt.Errorf("invalid TOOLMESH_AUTHZ_PRESET: %q (must be %q, %q or %q)",
+			cfg.AuthzPreset, authz.PresetSingleUser, authz.PresetTeam, authz.PresetOpen)
+	}
+	return nil
 }
 
 // Variables of the credentials an approver key must not be.

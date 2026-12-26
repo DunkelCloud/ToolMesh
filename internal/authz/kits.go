@@ -15,6 +15,7 @@
 package authz
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"regexp"
@@ -291,19 +292,26 @@ func (k Kit) tuples() []tupleKey {
 	return out
 }
 
-// validateKits validates each kit and that no two share a name.
+// validateKits returns the first thing checkKits finds.
 func validateKits(kits []Kit) error {
+	var first error
+	checkKits(kits, func(_ string, err error) { first = cmp.Or(first, err) })
+	return first
+}
+
+// checkKits validates each kit and that no two share a name. It passes what
+// is wrong with a kit to report, with the kit's name.
+func checkKits(kits []Kit, report func(name string, err error)) {
 	seen := make(map[string]bool, len(kits))
 	for _, k := range kits {
 		if err := k.Validate(); err != nil {
-			return fmt.Errorf("kit %q: %w", k.Name, err)
+			report(k.Name, fmt.Errorf("kit %q: %w", k.Name, err))
 		}
 		if seen[k.Name] {
-			return fmt.Errorf("kit %q is defined twice", k.Name)
+			report(k.Name, fmt.Errorf("kit %q is defined twice", k.Name))
 		}
 		seen[k.Name] = true
 	}
-	return nil
 }
 
 // kitsFromFile returns the kits of a config file sorted by name, with Name

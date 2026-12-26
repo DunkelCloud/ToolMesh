@@ -2328,7 +2328,7 @@ What a skill can have:
 
 ToolMesh looks at the files every 5 seconds and puts a change in force once two looks in a row find the same, so 5 to 10 seconds after it is saved and without a restart. New and removed skills are covered as well. The log line is `instructions and skills loaded, in force now`, with the names of the skills that were added, removed and changed. As long as one of the files keeps changing, ToolMesh waits with all of them.
 
-- **A text with a mistake does not stop anything.** ToolMesh starts without it and loads the others. When a text that is in force gets a mistake, the version from before stays in force until the file is right again or ToolMesh restarts. Both are logged at `ERROR` with the file, the line and the reason.
+- **A text with a mistake does not stop anything.** ToolMesh starts without it and loads the others. When a text that is in force gets a mistake, the version from before stays in force until the file is right again or ToolMesh restarts. Both are logged at `ERROR` with the file, the line and the reason, and [`toolmesh check`](#checking-the-configuration-toolmesh-check) reports them before a start.
 - **Clients notice it later.** ToolMesh sends no change notifications. A client reads the instructions when it connects, and many keep the list of skills for a while: in Claude Code a new session or `/mcp` and *Reconnect* gets the new texts, and hosted clients can take longer.
 - **Mount the directory**, not single files, as for [users.yaml](#changing-users-and-api-keys). The shipped `docker-compose.yml` does.
 
@@ -2463,7 +2463,7 @@ The second case is common when one DADL serves two backends. An entry that point
       CREDENTIAL_OPENAI_API_KEY: CREDENTIAL_MY_LLM_OPENAI_API_KEY
 ```
 
-**Upgrading.** After an upgrade, backends whose DADLs read credentials outside their entry's namespace, or use hosts outside the registrable domain of their `base_url`, are refused until these lines are added. Check the log for `backend refused` after the first start, add the lines it names under `add_to_backends_yaml_entry`, check the ones under `check_before_adding` before you add them, and the next reload of `backends.yaml` loads the backends. A DADL with a credential name other than letters, digits and `_`, or with a parameter default `credential:<name>`, is refused when it is parsed and needs a change to the DADL itself.
+**Upgrading.** After an upgrade, backends whose DADLs read credentials outside their entry's namespace, or use hosts outside the registrable domain of their `base_url`, are refused until these lines are added. `docker compose run --rm toolmesh check` with the new image lists them before the upgrade ([`toolmesh check`](#checking-the-configuration-toolmesh-check)); a credential that is not set, and whose name does not read like one, shows there as `(hidden)`. Or check the log for `backend refused` after the first start, add the lines it names under `add_to_backends_yaml_entry`, check the ones under `check_before_adding` before you add them, and the next reload of `backends.yaml` loads the backends. A DADL with a credential name other than letters, digits and `_`, or with a parameter default `credential:<name>`, is refused when it is parsed and needs a change to the DADL itself.
 
 ### Backend hints
 
@@ -3081,6 +3081,107 @@ LOG_LEVEL=error          # keep stdout quiet but for the audit lines, debug goes
 ```
 
 The `./data` directory is typically volume-mounted to the host, so the debug file is directly accessible without `docker cp`.
+
+## Checking the Configuration (`toolmesh check`)
+
+`toolmesh check` checks the configuration a server would start with and reports everything it finds in one run. The server stops at the first error, and a grant for a backend that does not exist it does not mention at all.
+
+```bash
+docker compose run --rm toolmesh check
+
+# The findings as JSON
+docker compose run --rm -T toolmesh check --json
+```
+
+This starts a container of its own with the settings and files of the service and publishes no ports, so it works next to a running ToolMesh as well as without one. (Compose starts KeyDB if it is not running; `--no-deps` leaves that out, the check does not need it.)
+
+To check whether your configuration works with a new version, pull the image and check with it before the update. The running container keeps the old image until `up`:
+
+```bash
+docker compose pull toolmesh
+docker compose run --rm toolmesh check
+docker compose up -d
+```
+
+**What it checks.** The environment, `backends.yaml` with the DADLs and the SSH command files it names, the credentials the backends read (set or not set), `unit.yaml` of every unit, `users.yaml`, `apikeys.yaml`, `authz.yaml`, `caller-classes.yaml`, the policies, the [instructions and the skills](#instructions-and-skills), the TypeScript tool definitions and the certificate files, with the functions the server loads them with. After that it compares the files with each other: whether every backend, tool, user, role, plan, company and access classification that a grant, a deny or a kit in `authz.yaml` names exists, whether the kits of the approvers do, whether two backends have one name, and whether policies, `include_tools`, `expose_tools` and `hint_required_for` name tools that exist. For an SSH backend it also reads the `known_hosts` file and opens the private key, and for a stdio backend it looks whether the program is there.
+
+**What it leaves alone.** It writes nothing, also not to the data directory, and connects to no backend and not to Redis. It starts no stdio server, logs in nowhere and runs no policy and no script of a unit. There are two things it does as a start does: with `CREDENTIAL_STORE=command` it runs the credential command once, with [its timeout](#command-store), and for a REST backend with `allow_private_url: false` it looks up the host name of the API. Whether a host answers, [`toolmesh doctor`](#diagnostics-toolmesh-doctor) tells.
+
+**What it cannot check.** Which tools an MCP server has is known only once ToolMesh is connected to it, and which tools a unit has only once its backends are connected and its script has run. The check reports the names of such tools as not checked, and for a unit also its backends and its script. A backend that does not load is an error of its own; the names of its tools are then not checked either. The security controls that are relaxed (`SECURITY POSTURE` in the start log) are not part of the report: they are choices, not mistakes in a file. It does not say either whether the data directory can be written, whether a port is free, and whether an account that users stored credentials for still exists.
+
+**Findings.** Each has a severity, the file, the line, a code and a message:
+
+```text
+/app/config/backends.yaml:7: warning: backend "github": invalid timeout option, using default [entry_doubtful]
+/app/config/authz.yaml:4: error: grant 1: there is no backend "githb" (similar: github) [backend_unknown]
+/app/config/authz.yaml:9: info: grant 2: the tool "wiki_search" is not checked: the tools of an MCP server are known only once ToolMesh is connected to it [not_checked]
+
+Read: /app/config/backends.yaml, /app/dadl/github.dadl, /app/config/authz.yaml
+1 error, 1 warning, 1 not checked
+```
+
+| Severity | Meaning |
+|----------|---------|
+| `error` | ToolMesh does not start with it or does not load the entry, a tool fails at every call because of its DADL, or a rule in `authz.yaml` names a backend, a tool or a user that does not exist |
+| `warning` | ToolMesh starts and works with it, but ignores something, logs a warning about it, or it is most likely a mistake. Credentials that are not set or cannot be used are warnings, and so is a role that no configured caller has |
+| `info` | The check cannot tell |
+
+**Exit codes.** `0` when no finding is an error, warnings or not; `1` when at least one is, or when the report cannot be written; `2` for a wrong argument.
+
+**JSON.** `--json` prints one object:
+
+```json
+{
+  "errors": 1,
+  "warnings": 0,
+  "infos": 0,
+  "files": [
+    "/app/config/backends.yaml",
+    "/app/config/authz.yaml"
+  ],
+  "findings": [
+    {
+      "severity": "error",
+      "file": "/app/config/authz.yaml",
+      "line": 4,
+      "code": "backend_unknown",
+      "message": "grant 1: there is no backend \"githb\" (similar: github)"
+    }
+  ]
+}
+```
+
+`files` lists the files that were read, with their paths in the container. `file` is empty when the finding is about the environment; the message then names the setting. `line` is 0 when the finding is about no single line. The fields and the codes keep their meaning; new ones can be added. The messages are for people and can change.
+
+| Code | Severity | Meaning |
+|------|----------|---------|
+| `setting_invalid` | error | A setting in the environment ToolMesh does not start with, or a certificate file it cannot use |
+| `setting_ignored` | warning | A setting, or an `authz.yaml`, that has no effect as it stands, or a rule for a tool that a setting switches off |
+| `setting_deprecated` | warning | A setting that has a new name |
+| `setting_doubtful` | warning | A setting ToolMesh uses and that is most likely a mistake, such as `TOOLMESH_ISSUER` with the placeholder from `.env.example`, or a `TOOLMESH_AUTHZ_PRESET` that covers no configured caller |
+| `file_missing` | warning | `backends.yaml` or the directory of the policies does not exist, or the file of the instructions or the directory of the skills that a setting names |
+| `file_unreadable` | error | A file or directory exists and cannot be read |
+| `yaml_invalid` | error | The file is not valid YAML, or a value is of the wrong kind, such as a text instead of a list |
+| `key_unknown` | error, warning | A key ToolMesh does not know. An error in `backends.yaml`, `authz.yaml` and SSH command files, which it then refuses; a warning in the other files, where it ignores the key |
+| `entry_invalid` | error | An entry that breaks a rule of its file, or instructions or a skill that ToolMesh cannot use |
+| `entry_doubtful` | warning | An entry or a policy that ToolMesh loads, but not as it is written, or that cannot work: a setting replaced by its default, a private key that is none, a program that is not found, instructions longer than Claude Code shows, a directory of a skill without `SKILL.md`, an `authz.yaml` that lets no caller call a tool, a second YAML document that is ignored |
+| `name_duplicate` | error | Two backends or units have the same name |
+| `backend_refused` | error | ToolMesh does not load the backend or the unit |
+| `spec_invalid` | error | A DADL, an SSH command file or a TypeScript tool definition cannot be used |
+| `credential_store` | error, warning | The credential store or the store for credentials of users cannot be used, or it does not say whether a credential is set (warning) |
+| `credential_not_set` | warning | A credential a backend reads has no value |
+| `login_not_set` | warning | Neither a password nor an API key is configured, so nobody can sign in |
+| `policy_invalid` | error | A policy that does not compile; ToolMesh starts with it and refuses every call it runs for |
+| `backend_unknown` | error | A rule names a backend that does not exist |
+| `tool_unknown` | error, warning | A rule names a tool that does not exist. A warning in policies, `include_tools`, `expose_tools` and `hint_required_for` |
+| `access_unknown` | warning | No tool the rule can cover has the access classification |
+| `user_unknown` | error | A rule names a user that is neither in `users.yaml` nor in `apikeys.yaml`. `TOOLMESH_AUTH_USER` counts where the login of the environment does: with `TOOLMESH_AUTH_PASSWORD` and no `users.yaml`, or `TOOLMESH_API_KEY` and no `apikeys.yaml` |
+| `group_unknown` | warning | No configured caller has the role, the plan or the company |
+| `not_checked` | info | What the check cannot tell, with the reason |
+
+**Credentials.** The report does not show the values of the configured credentials, nor the user, password, query and fragment of an address: `(hidden)` stands in their place. A credential can also stand where it does not belong, for example where the name of its variable should be. The check cannot tell that it is one, so where a message quotes a file or a setting, it hides everything that does not read like a name: `CREDENTIAL_GITHUB_TOKEN` stays, `tok_8sK2xq7V` does not. File, line and message still say where to look.
+
+Some things the report shows as they are written: the names of backends, tools, users, kits, files and hosts, and every name in a rule or a policy that does not exist, because that name is the finding. A password in the wrong place shows too when it reads like a name, as one of letters only or of words and a year does, and when it is shorter than six characters. So read the report before you pass it on, or use `toolmesh doctor` for a request for help.
 
 ## Diagnostics (`toolmesh doctor`)
 

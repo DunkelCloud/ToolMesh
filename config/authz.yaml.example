@@ -6,7 +6,9 @@
 # within a few seconds of every change; a file that does not parse is reported
 # in the log and leaves the rules in place.
 #
-# Copy to config/authz.yaml and adjust.
+# Copy to config/authz.yaml and adjust. The backends, tools, roles and
+# companies below are examples: "docker compose run --rm toolmesh check" lists
+# the names in this file that your configuration does not have.
 
 # Optional: start from a preset and add the grants below to it.
 #   single-user  the owner (TOOLMESH_AUTH_USER) and role "admin": every tool

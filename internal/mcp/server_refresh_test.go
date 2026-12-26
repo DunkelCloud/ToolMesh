@@ -134,7 +134,7 @@ func TestRefresh_TakesCurrentSinglePasswordIdentity(t *testing.T) {
 	ts.srv.cfg.AuthRoles = "viewer"
 	ts.srv.cfg.AuthPlan = "free"
 	ti := ts.refreshedToken(t, refresh)
-	if !slices.Equal(ti.Roles, []string{"viewer"}) || ti.Plan != "free" || ti.CompanyID != userDefault {
+	if !slices.Equal(ti.Roles, []string{"viewer"}) || ti.Plan != "free" || ti.CompanyID != OwnerCompany {
 		t.Errorf("refreshed token: roles %v plan %q company %q; want the current configuration", ti.Roles, ti.Plan, ti.CompanyID)
 	}
 

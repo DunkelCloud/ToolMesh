@@ -113,7 +113,7 @@ func TestUploadFile_ThroughThePipeline(t *testing.T) {
 				t.Fatalf("%d audit entries, want 1", len(entries))
 			}
 			e := entries[0]
-			if e.Status != tc.wantAudit || e.UserID != tc.user || e.ToolAccess != accessFileTools || e.Backend != "toolmesh" || e.Metadata[metaURLHost] != host {
+			if e.Status != tc.wantAudit || e.UserID != tc.user || e.ToolAccess != AccessFileTools || e.Backend != "toolmesh" || e.Metadata[metaURLHost] != host {
 				t.Errorf("audit entry = %+v, want status %s, the caller and the host", e, tc.wantAudit)
 			}
 			if got, want := e.Params[argNameURL], "http://"+host+"/export?"+redactedMark; got != want {
@@ -199,7 +199,7 @@ func TestFileTools_Rights(t *testing.T) {
 	const kit = "files"
 	s := newFileToolSetup(t, nil)
 	if _, err := s.engine.ApplyPolicy(t.Context(), authz.Policy{
-		Grants: []authz.Grant{{User: testKitUserOwner, AllTools: true}, {User: "carol", Access: []string{accessFileTools}}},
+		Grants: []authz.Grant{{User: testKitUserOwner, AllTools: true}, {User: "carol", Access: []string{AccessFileTools}}},
 		Kits:   []authz.Kit{{Name: kit, Description: "files", Tools: []string{toolUploadFile}}},
 	}); err != nil {
 		t.Fatal(err)

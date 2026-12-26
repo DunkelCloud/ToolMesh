@@ -81,7 +81,7 @@ func (s *Server) checkPassword(r *http.Request, username, password string) auth.
 		check = auth.PasswordCheck{
 			Outcome:     auth.PasswordOK,
 			UserID:      s.cfg.AuthUser,
-			CompanyID:   userDefault,
+			CompanyID:   OwnerCompany,
 			Plan:        s.cfg.AuthPlan,
 			Roles:       s.cfg.AuthRolesList(),
 			Fingerprint: s.ownerFingerprint(),

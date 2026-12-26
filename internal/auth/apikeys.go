@@ -20,6 +20,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -116,6 +117,8 @@ type APIKeySummary struct {
 	// Unusable names the entries (by user_id) that have neither a key_sha256
 	// nor a key_hash bcrypt can work on. No key matches them.
 	Unusable []string
+	// UnusableAt holds the positions of these entries in the list.
+	UnusableAt []int
 }
 
 // apiKeyScanConcurrency is how many requests at a time may be compared with
@@ -171,7 +174,7 @@ type APIKeyStore struct {
 
 	// problems lists what in the file is most likely a mistake, although it
 	// loads (see Problems).
-	problems []string
+	problems []EntryProblem
 }
 
 // NewAPIKeyStore loads API keys from a YAML file. Returns nil if the file
@@ -197,23 +200,37 @@ type apiKeysFile struct {
 // ParseAPIKeyStore builds an APIKeyStore from the contents of an apikeys.yaml,
 // as NewAPIKeyStore does from the file.
 func ParseAPIKeyStore(data []byte, limiter *CompareLimiter) (*APIKeyStore, error) {
-	var file apiKeysFile
-	if err := yaml.Unmarshal(data, &file); err != nil {
-		return nil, fmt.Errorf("parse apikeys config: %w", err)
-	}
-	var keys []APIKeyEntry
-	var problems []string
-	if file.Keys == nil {
-		problems = append(problems, "the file has no keys list")
-	} else {
-		keys = *file.Keys
-	}
-	store, err := newAPIKeyStore(keys, limiter)
+	store, refused, err := CheckAPIKeys(data, limiter)
 	if err != nil {
 		return nil, err
 	}
-	store.problems = problems
+	if len(refused) > 0 {
+		return nil, errors.New(refused[0].Text)
+	}
 	return store, nil
+}
+
+// CheckAPIKeys is ParseAPIKeyStore for a report about the file: it returns
+// every entry the server refuses the file for, not the first only, next to a
+// store without these entries in its index. Such a store is in force nowhere.
+func CheckAPIKeys(data []byte, limiter *CompareLimiter) (store *APIKeyStore, refused []EntryProblem, err error) {
+	var file apiKeysFile
+	if err := yaml.Unmarshal(data, &file); err != nil {
+		return nil, nil, fmt.Errorf("parse apikeys config: %w", err)
+	}
+	var keys []APIKeyEntry
+	var problems []EntryProblem
+	if file.Keys == nil {
+		problems = append(problems, EntryProblem{Index: -1, Text: "the file has no keys list"})
+	} else {
+		keys = *file.Keys
+	}
+	store, refused, err = newAPIKeyStore(keys, limiter)
+	if err != nil {
+		return nil, nil, err
+	}
+	store.problems = problems
+	return store, refused, nil
 }
 
 // Problems reports what in the loaded file is most likely a mistake although
@@ -221,6 +238,11 @@ func ParseAPIKeyStore(data []byte, limiter *CompareLimiter) (*APIKeyStore, error
 // reload of apikeys.yaml while ToolMesh runs refuses such a file and keeps
 // the keys in force; at startup it is logged.
 func (s *APIKeyStore) Problems() []string {
+	return problemTexts(s.EntryProblems())
+}
+
+// EntryProblems returns the Problems with the entries they are about.
+func (s *APIKeyStore) EntryProblems() []EntryProblem {
 	if s == nil {
 		return nil
 	}
@@ -281,9 +303,10 @@ func (s *APIKeyStore) Diff(next *APIKeyStore) (added, removed []string) {
 	return added, removed
 }
 
-// newAPIKeyStore builds the store and its index over keys.
-func newAPIKeyStore(keys []APIKeyEntry, limiter *CompareLimiter) (*APIKeyStore, error) {
-	store := &APIKeyStore{
+// newAPIKeyStore builds the store and its index over keys, without the
+// entries it returns as refused.
+func newAPIKeyStore(keys []APIKeyEntry, limiter *CompareLimiter) (store *APIKeyStore, refused []EntryProblem, err error) {
+	store = &APIKeyStore{
 		keys:    keys,
 		limiter: limiter,
 		compare: bcrypt.CompareHashAndPassword,
@@ -293,7 +316,10 @@ func newAPIKeyStore(keys []APIKeyEntry, limiter *CompareLimiter) (*APIKeyStore, 
 		store.scans = NewCompareLimiter(apiKeyScanConcurrency)
 	}
 	if _, err := rand.Read(store.secret[:]); err != nil {
-		return nil, fmt.Errorf("prepare apikeys index: %w", err)
+		return nil, nil, fmt.Errorf("prepare apikeys index: %w", err)
+	}
+	refuse := func(i int, format string, args ...any) {
+		refused = append(refused, EntryProblem{Index: i, Text: fmt.Sprintf(format, args...)})
 	}
 
 	for i := range store.keys {
@@ -305,11 +331,13 @@ func newAPIKeyStore(keys []APIKeyEntry, limiter *CompareLimiter) (*APIKeyStore, 
 			// field meant it to.
 			raw, err := hex.DecodeString(digest)
 			if err != nil || len(raw) != sha256.Size {
-				return nil, fmt.Errorf("apikeys config: key %d (user_id %q): key_sha256 must be the SHA-256 of the key as %d hex characters", i+1, entry.UserID, 2*sha256.Size)
+				refuse(i, "apikeys config: key %d (user_id %q): key_sha256 must be the SHA-256 of the key as %d hex characters", i+1, entry.UserID, 2*sha256.Size)
+				continue
 			}
 			at := store.keyed(raw)
 			if other, dup := store.index[at]; dup {
-				return nil, fmt.Errorf("apikeys config: key %d (user_id %q) has the same key_sha256 as key %d (user_id %q)", i+1, entry.UserID, other+1, store.keys[other].UserID)
+				refuse(i, "apikeys config: key %d (user_id %q) has the same key_sha256 as key %d (user_id %q)", i+1, entry.UserID, other+1, store.keys[other].UserID)
+				continue
 			}
 			store.index[at] = i
 			store.summary.Indexed++
@@ -318,9 +346,10 @@ func newAPIKeyStore(keys []APIKeyEntry, limiter *CompareLimiter) (*APIKeyStore, 
 			store.summary.BcryptOnly++
 		default:
 			store.summary.Unusable = append(store.summary.Unusable, entry.UserID)
+			store.summary.UnusableAt = append(store.summary.UnusableAt, i)
 		}
 	}
-	return store, nil
+	return store, refused, nil
 }
 
 // Summary reports how the loaded keys are found, as they were at load time.

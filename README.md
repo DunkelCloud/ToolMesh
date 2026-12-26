@@ -86,7 +86,7 @@ The script runs in a sandbox (goja), in a process of its own with a memory and a
 
 ToolMesh is at version 0.x. A minor release can still change the configuration; the [changelog](CHANGELOG.md) lists under *Changed* and *Deprecated* what an operator has to adjust.
 
-`docker compose up` pulls the latest release (`ghcr.io/dunkelcloud/toolmesh:latest`, at present v0.7.0). This README describes `main`; when `main` is ahead of the latest release, this section names what the release does not have yet: instructions and skills ([Instructions and Skills](docs/configuration.md#instructions-and-skills)), `toolmesh doctor` and the setup help ([Getting help](#getting-help)), and the error classes and the install source in the [telemetry](#telemetry).
+`docker compose up` pulls the latest release (`ghcr.io/dunkelcloud/toolmesh:latest`, at present v0.7.0). This README describes `main`; when `main` is ahead of the latest release, this section names what the release does not have yet: `toolmesh check` ([Checking the configuration](#checking-the-configuration)), instructions and skills ([Instructions and Skills](docs/configuration.md#instructions-and-skills)), `toolmesh doctor` and the setup help ([Getting help](#getting-help)), and the error classes and the install source in the [telemetry](#telemetry).
 
 ## Getting started
 
@@ -234,6 +234,20 @@ with `CREDENTIAL_NOTES_API_KEY=...` in `.env`. A local MCP server runs with `tra
 5. Apply the change with `docker compose up -d`.
 
 The agent now has one tool per command. `web_service_restart` restarts `caddy` or `toolmesh` and nothing else. On the host, give the account only what the templates need: `restrict` in `authorized_keys`, and `sudoers` entries with the exact commands. All settings are in [SSH backends](docs/configuration.md#ssh-backends).
+
+## Checking the configuration
+
+A misspelled name in a grant does not stop ToolMesh; the rule just does nothing. After a change, and before an update, let ToolMesh check the files:
+
+```bash
+docker compose run --rm toolmesh check
+```
+
+```text
+/app/config/authz.yaml:4: error: grant 1: there is no backend "githb" (similar: github) [backend_unknown]
+```
+
+It reads the environment, `backends.yaml` with its DADLs, `users.yaml`, `apikeys.yaml`, `authz.yaml`, the policies, the instructions and the skills as a start does, compares the names they use for each other, and reports everything it finds with file and line. It writes nothing and connects to no backend, so it runs next to a ToolMesh that is in use. To see whether your configuration works with a new version, run `docker compose pull toolmesh` first: the check then uses the new image, and the running container keeps the old one until `docker compose up -d`. `--json` prints the findings for scripts, and the exit code is 1 when there is an error. The codes are in [Checking the configuration](docs/configuration.md#checking-the-configuration-toolmesh-check).
 
 ## Getting help
 

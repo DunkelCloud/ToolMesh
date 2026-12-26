@@ -80,9 +80,9 @@ func (h *Handler) SetBlobStore(store *blob.Store, limits blob.UploadLimits) {
 	}
 }
 
-// accessFileTools is the access classification of the file broker's tools:
+// AccessFileTools is the access classification of the file broker's tools:
 // they store a file, and upload_file requests a URL of the caller's choice.
-const accessFileTools = "write"
+const AccessFileTools = "write"
 
 // FileToolNames returns the names of the tools that put files into the file
 // broker. They go through authorization, gate policies and audit like the
@@ -97,9 +97,9 @@ func (h *Handler) fileTool(name string) *executor.BuiltinTool {
 	}
 	switch name {
 	case toolUploadFile:
-		return &executor.BuiltinTool{Name: name, Access: accessFileTools, Run: h.handleUploadFile, Audit: auditUploadFile}
+		return &executor.BuiltinTool{Name: name, Access: AccessFileTools, Run: h.handleUploadFile, Audit: auditUploadFile}
 	case toolCreateUploadURL:
-		return &executor.BuiltinTool{Name: name, Access: accessFileTools, Run: func(ctx context.Context, params map[string]any) (*backend.ToolResult, error) {
+		return &executor.BuiltinTool{Name: name, Access: AccessFileTools, Run: func(ctx context.Context, params map[string]any) (*backend.ToolResult, error) {
 			return h.handleCreateUploadURL(ctx, params), nil
 		}}
 	}

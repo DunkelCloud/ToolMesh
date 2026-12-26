@@ -45,8 +45,12 @@ import (
 	"github.com/dop251/goja/file"
 )
 
+// PolicyEvaluator is the name of the evaluator that runs the JavaScript
+// policies.
+const PolicyEvaluator = "goja"
+
 func init() {
-	RegisterEvaluator("goja", func(config map[string]string) (Evaluator, error) {
+	RegisterEvaluator(PolicyEvaluator, func(config map[string]string) (Evaluator, error) {
 		dir := config["policies_dir"]
 		if dir == "" {
 			dir = "/app/policies"
@@ -150,7 +154,16 @@ func New(policiesDir string, logger *slog.Logger) (*Gate, error) {
 
 // Name returns the evaluator name.
 func (g *Gate) Name() string {
-	return "goja"
+	return PolicyEvaluator
+}
+
+// PolicyFiles returns the names of the files the policies were loaded from.
+func (g *Gate) PolicyFiles() []string {
+	names := make([]string, 0, len(g.policies))
+	for _, p := range g.policies {
+		names = append(names, p.name)
+	}
+	return names
 }
 
 // HasPolicies reports whether a policy is loaded.

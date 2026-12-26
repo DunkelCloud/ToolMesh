@@ -40,6 +40,10 @@ const TransportSSH = transportTypeSSH
 // DADL describes.
 const TransportREST = transportTypeREST
 
+// TransportSTDIO is the transport of a backends.yaml entry whose tools are
+// those of an MCP server that ToolMesh starts as a program.
+const TransportSTDIO = transportTypeSTDIO
+
 // KnownTransport reports whether name is a transport of backends.yaml.
 func KnownTransport(name string) bool {
 	switch name {

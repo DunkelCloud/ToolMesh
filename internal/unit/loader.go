@@ -124,50 +124,9 @@ func LoadUnit(ctx context.Context, dir, dadlDir string, creds credentials.Creden
 	if logger == nil {
 		logger = slog.Default()
 	}
-	cfgPath := filepath.Join(dir, configFileName)
-	data, err := os.ReadFile(cfgPath) //nolint:gosec // path from trusted config
+	cfg, implPath, source, err := readUnit(dir)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", cfgPath, err)
-	}
-
-	var cfg Config
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", cfgPath, err)
-	}
-	// A user_credentials key without a name under it decodes to nothing;
-	// refuse it here, so that it is not mistaken for no key at all.
-	if err := backend.CheckUserCredentialsYAML(data); err != nil {
-		return nil, fmt.Errorf("%s: %w", cfgPath, err)
-	}
-	// Two backends with one name would replace each other below without a
-	// trace, and a restriction written in the earlier one would read as in
-	// force while it is not; refused before any of them is connected, as
-	// in backends.yaml.
-	if err := backend.CheckBackendNames(data); err != nil {
-		return nil, fmt.Errorf("%s: %w", cfgPath, err)
-	}
-	if cfg.Unit == "" {
-		return nil, fmt.Errorf("%s: unit name is required", cfgPath)
-	}
-	// The unit name is the prefix of the unit's tool names, and the
-	// collision checks against the other backends compare it as written:
-	// "items " would be registered beside a backend "items". Refused, as a
-	// backend name with white space around it is.
-	if strings.TrimSpace(cfg.Unit) != cfg.Unit {
-		return nil, fmt.Errorf("%s: line %d: unit %w: %q; remove them (tool names should not contain them)",
-			cfgPath, unitNameLine(data), backend.ErrBackendNameSpaces, cfg.Unit)
-	}
-	if cfg.Implementation == "" {
-		return nil, fmt.Errorf("%s: implementation path is required", cfgPath)
-	}
-
-	implPath := cfg.Implementation
-	if !filepath.IsAbs(implPath) {
-		implPath = filepath.Join(dir, implPath)
-	}
-	source, err := os.ReadFile(implPath) //nolint:gosec // path under unit directory
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", implPath, err)
+		return nil, err
 	}
 
 	// Build the MCPAdapter for this unit. We connect synchronously here so
@@ -200,13 +159,78 @@ func LoadUnit(ctx context.Context, dir, dadlDir string, creds credentials.Creden
 		}
 	}
 
-	b := New(cfg.Unit, string(source), implPath, subBackends, cfg.Expose, logger)
+	b := New(cfg.Unit, source, implPath, subBackends, cfg.Expose, logger)
 	b.blobs = blobStore
 	if err := b.Init(ctx); err != nil {
 		adapter.Close()
 		return nil, err
 	}
 	return &LoadResult{Backend: b, Adapter: adapter}, nil
+}
+
+// ConfigFile returns the path of the unit.yaml of the unit in dir.
+func ConfigFile(dir string) string { return filepath.Join(dir, configFileName) }
+
+// ReadConfig reads the unit in dir as LoadUnit does and stops where LoadUnit
+// connects the unit's backends and runs its script. The error is the one for
+// which LoadUnit refuses the unit.
+func ReadConfig(dir string) (*Config, error) {
+	cfg, _, _, err := readUnit(dir)
+	return cfg, err
+}
+
+// readUnit reads and checks the unit.yaml in dir and reads the script it
+// names. It connects nothing and runs nothing.
+func readUnit(dir string) (_ *Config, implPath, script string, err error) {
+	refuse := func(format string, args ...any) (*Config, string, string, error) {
+		return nil, "", "", fmt.Errorf(format, args...)
+	}
+	cfgPath := ConfigFile(dir)
+	data, err := os.ReadFile(cfgPath) //nolint:gosec // path from trusted config
+	if err != nil {
+		return refuse("read %s: %w", cfgPath, err)
+	}
+
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return refuse("parse %s: %w", cfgPath, err)
+	}
+	// A user_credentials key without a name under it decodes to nothing;
+	// refuse it here, so that it is not mistaken for no key at all.
+	if err := backend.CheckUserCredentialsYAML(data); err != nil {
+		return refuse("%s: %w", cfgPath, err)
+	}
+	// Two backends with one name would replace each other below without a
+	// trace, and a restriction written in the earlier one would read as in
+	// force while it is not; refused before any of them is connected, as
+	// in backends.yaml.
+	if err := backend.CheckBackendNames(data); err != nil {
+		return refuse("%s: %w", cfgPath, err)
+	}
+	if cfg.Unit == "" {
+		return refuse("%s: unit name is required", cfgPath)
+	}
+	// The unit name is the prefix of the unit's tool names, and the
+	// collision checks against the other backends compare it as written:
+	// "items " would be registered beside a backend "items". Refused, as a
+	// backend name with white space around it is.
+	if strings.TrimSpace(cfg.Unit) != cfg.Unit {
+		return refuse("%s: line %d: unit %w: %q; remove them (tool names should not contain them)",
+			cfgPath, unitNameLine(data), backend.ErrBackendNameSpaces, cfg.Unit)
+	}
+	if cfg.Implementation == "" {
+		return refuse("%s: implementation path is required", cfgPath)
+	}
+
+	implPath = cfg.Implementation
+	if !filepath.IsAbs(implPath) {
+		implPath = filepath.Join(dir, implPath)
+	}
+	source, err := os.ReadFile(implPath) //nolint:gosec // path under unit directory
+	if err != nil {
+		return refuse("read %s: %w", implPath, err)
+	}
+	return &cfg, implPath, string(source), nil
 }
 
 // unitNameLine returns the line of the unit name in the unit.yaml data, for

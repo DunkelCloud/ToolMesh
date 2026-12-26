@@ -17,6 +17,7 @@ package main
 import (
 	"context"
 	"log/slog"
+	"maps"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -42,13 +43,24 @@ type backendState struct {
 	DADL string
 	// Loaded reports whether the server serves the backend with this entry.
 	Loaded bool
-	// Problems are the messages the loader logs for the entry at level
-	// error, without their details, which can quote the configuration.
-	Problems []string
+	// Messages are what the loaders log about the entry.
+	Messages []loaderMessage
 	// Credentials are the credentials the backend reads.
 	Credentials []credentialUse
 	// Reached is nil when nobody tried to reach the target.
 	Reached *reachState
+}
+
+// problems returns the messages at level error, without their details, which
+// can quote the configuration.
+func (s backendState) problems() []string {
+	var out []string
+	for _, m := range s.Messages {
+		if m.Level >= slog.LevelError {
+			out = append(out, m.Text)
+		}
+	}
+	return out
 }
 
 // credentialUse is a credential of a backend: the variable it is read from,
@@ -74,25 +86,34 @@ type reachState struct {
 // in nowhere. With reach set it tries whether the targets answer, without
 // sending them a credential.
 //
-// It is the one place that knows how to examine a configuration outside a
-// running server.
+// Together with inspectEntries it is the one place that knows how to examine
+// a configuration outside a running server.
 func inspectBackends(ctx context.Context, cfg *config.Config, store credentials.CredentialStore, users *userCredentialSetup, reach bool) ([]backendState, error) {
-	problems := &problemLog{byName: map[string][]string{}}
-	logger := slog.New(problems)
-
-	entries, err := backend.ReadBackendConfig(cfg.BackendsConfigPath, logger)
+	entries, err := backend.ReadBackendConfig(cfg.BackendsConfigPath, slog.New(slog.DiscardHandler))
 	if err != nil {
 		return nil, err
 	}
-	named := make(map[string]backend.ToolBackend)
+	states, _, _ := inspectEntries(ctx, cfg, entries, store, users, reach)
+	return states, nil
+}
+
+// inspectEntries is inspectBackends for entries that are read already. It
+// also returns the REST and SSH backends, by name; the tools of an MCP server
+// are not known without connecting to it. unnamed are the messages of the
+// loaders that do not say which entry they are about.
+func inspectEntries(ctx context.Context, cfg *config.Config, entries *backend.BackendConfig, store credentials.CredentialStore, users *userCredentialSetup, reach bool) (states []backendState, named map[string]backend.ToolBackend, unnamed []loaderMessage) {
+	messages := &loaderLog{byName: map[string][]loaderMessage{}}
+	logger := slog.New(messages)
+
+	named = make(map[string]backend.ToolBackend)
 	owners := dadl.NewCredentialOwners(credentialOwnerNames(entries, cfg.UnitsDir)...)
-	loadRESTBackendsInto(named, entries, cfg.DADLDir, nil, store, owners, nil, logger, problems, nil, nil, users)
-	loadSSHBackendsInto(named, entries, filepath.Dir(cfg.BackendsConfigPath), store, logger, problems, nil, nil)
+	loadRESTEntriesInto(named, entries, cfg.DADLDir, nil, nil, store, owners, nil, logger, messages, nil, nil, users)
+	loadSSHBackendsInto(named, entries, filepath.Dir(cfg.BackendsConfigPath), store, logger, messages, nil, nil)
 	mcpAdapter := backend.NewMCPAdapterFromEntries(entries.Backends, store, logger)
 	defer mcpAdapter.Close()
 	left := notLoadedEntries(entries, named, mcpAdapter)
 
-	states := make([]backendState, len(entries.Backends))
+	states = make([]backendState, len(entries.Backends))
 	var wg sync.WaitGroup
 	for i, entry := range entries.Backends {
 		state := &states[i]
@@ -100,7 +121,7 @@ func inspectBackends(ctx context.Context, cfg *config.Config, store credentials.
 			Name:      entry.Name,
 			Transport: entry.Transport,
 			Loaded:    entry.Name != "" && !slices.Contains(left, entry.Name),
-			Problems:  problems.of(entry.Name),
+			Messages:  messages.of(entry.Name),
 		}
 		if !backend.KnownTransport(entry.Transport) {
 			// The loader refuses such an entry and says so. What stands
@@ -121,7 +142,7 @@ func inspectBackends(ctx context.Context, cfg *config.Config, store credentials.
 		})
 	}
 	wg.Wait()
-	return states, nil
+	return states, named, messages.of("")
 }
 
 // credentialUses lists the credentials of a loaded backend. be is nil for an
@@ -168,53 +189,96 @@ func reachBackend(ctx context.Context, entry backend.BackendEntry, be backend.To
 	case backend.Inspectable:
 		err = b.Reach(ctx)
 	default:
-		if entry.URL == "" {
-			_, err := exec.LookPath(entry.Command)
-			return &reachState{Program: true, OK: err == nil}
+		if entry.Transport == backend.TransportSTDIO {
+			return &reachState{Program: true, OK: programFound(entry)}
 		}
 		err = backend.ReachMCP(ctx, entry)
 	}
 	return &reachState{OK: err == nil, Class: backend.ErrorClass(err)}
 }
 
-// problemLog is the log handler the loaders write to during an inspection. It
-// keeps the messages at level error by the entry they are about, and nothing
-// else: attributes can hold paths, addresses and parts of the configuration.
-type problemLog struct {
+// programFound reports whether the program of a stdio backend is there. It
+// does not start it.
+func programFound(entry backend.BackendEntry) bool {
+	_, err := exec.LookPath(entry.Command)
+	return err == nil
+}
+
+// Keys the loaders log with: the entry a message is about, its reason, and
+// the part of a DADL it is about.
+const (
+	logKeyName  = "name"
+	logKeyError = "error"
+	logKeyScope = "scope"
+)
+
+// loaderMessage is what a loader logs about an entry, at level warn or error.
+type loaderMessage struct {
+	Level slog.Level
+	// Text is the message, in ToolMesh's own words.
+	Text string
+	// Err, File and Details are logged with it. They can hold paths,
+	// addresses and parts of the configuration.
+	Err     error
+	File    string
+	Details []slog.Attr
+}
+
+// loaderLog is the log handler the loaders write to during an inspection. It
+// keeps the messages by the entry they are about.
+type loaderLog struct {
 	mu     sync.Mutex
-	byName map[string][]string
+	byName map[string][]loaderMessage
 }
 
 // of returns the messages about the entry name.
-func (p *problemLog) of(name string) []string {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return slices.Clone(p.byName[name])
+func (l *loaderLog) of(name string) []loaderMessage {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.byName[name])
+}
+
+// names returns the entries there are messages about, sorted.
+func (l *loaderLog) names() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Sorted(maps.Keys(l.byName))
 }
 
 // Enabled implements slog.Handler.
-func (p *problemLog) Enabled(_ context.Context, level slog.Level) bool {
-	return level >= slog.LevelError
+func (l *loaderLog) Enabled(_ context.Context, level slog.Level) bool {
+	return level >= slog.LevelWarn
 }
 
 // Handle implements slog.Handler.
-func (p *problemLog) Handle(_ context.Context, rec slog.Record) error {
+func (l *loaderLog) Handle(_ context.Context, rec slog.Record) error {
 	name := ""
+	msg := loaderMessage{Level: rec.Level, Text: rec.Message}
 	rec.Attrs(func(a slog.Attr) bool {
-		if a.Key == "name" || a.Key == "backend" {
+		switch a.Key {
+		case logKeyName, "backend":
 			name = a.Value.String()
-			return false
+		case "path":
+			msg.File = a.Value.String()
+		case logKeyError:
+			if err, ok := a.Value.Any().(error); ok {
+				msg.Err = err
+				return true
+			}
+			msg.Details = append(msg.Details, a)
+		default:
+			msg.Details = append(msg.Details, a)
 		}
 		return true
 	})
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.byName[name] = append(p.byName[name], rec.Message)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.byName[name] = append(l.byName[name], msg)
 	return nil
 }
 
 // WithAttrs implements slog.Handler. The loaders attach nothing ahead.
-func (p *problemLog) WithAttrs([]slog.Attr) slog.Handler { return p }
+func (l *loaderLog) WithAttrs([]slog.Attr) slog.Handler { return l }
 
 // WithGroup implements slog.Handler.
-func (p *problemLog) WithGroup(string) slog.Handler { return p }
+func (l *loaderLog) WithGroup(string) slog.Handler { return l }

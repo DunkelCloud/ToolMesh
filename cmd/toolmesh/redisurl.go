@@ -29,3 +29,6 @@ func redisURLError(err error) error {
 	}
 	return err
 }
+
+// redisURLUnusable is the warning about a REDIS_URL that is no Redis URL.
+const redisURLUnusable = "failed to parse Redis URL, using file-only token store"

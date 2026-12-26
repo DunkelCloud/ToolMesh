@@ -183,7 +183,7 @@ authorization and pre-execution checks (`CheckChild`), kit included.
 ```
 toolmesh/
 ├── cmd/
-│   ├── toolmesh/       # Main entrypoint (MCP Server), `toolmesh proof`, `toolmesh doctor`
+│   ├── toolmesh/       # Main entrypoint (MCP Server), `toolmesh check`, `toolmesh doctor`, `toolmesh proof`
 │   ├── lint-dadl/      # CLI: Validate DADL composite files
 │   └── openapi2dadl/   # CLI: Convert an OpenAPI document into a DADL
 ├── internal/
@@ -200,6 +200,7 @@ toolmesh/
 │   ├── guidance/       # Instructions and skills of the operator
 │   ├── telemetry/      # Counts per DADL and the daily report
 │   ├── diagnostics/    # Record of how calls ended, setup help (toolmesh doctor)
+│   ├── yamlfile/       # Lines of a YAML file for messages about its content
 │   ├── userctx/        # UserContext propagation
 │   └── config/         # Environment-based configuration
 ├── config/             # Backend configuration (backends.yaml)

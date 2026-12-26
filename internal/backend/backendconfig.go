@@ -21,6 +21,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/DunkelCloud/ToolMesh/internal/yamlfile"
 )
 
 // ErrDuplicateBackendName is the error CheckBackendNames, and with it
@@ -72,11 +74,42 @@ const entryNameKey = "name"
 // cannot read is not expected. It is refused rather than passed, so that no
 // entry escapes the check.
 func CheckBackendNames(data []byte) error {
+	problems, shared := backendNameProblems(data)
+	if len(problems) > 0 {
+		return yamlfile.First(problems)
+	}
+	if len(shared) == 0 {
+		return nil
+	}
+	return sharedNamesError(shared)
+}
+
+// sharedName is a name that several entries have, and where they have it.
+type sharedName struct {
+	name string
+	at   []position
+}
+
+// sharedNamesError is the error about names that entries share.
+func sharedNamesError(shared []sharedName) error {
+	parts := make([]string, len(shared))
+	for i, s := range shared {
+		parts[i] = fmt.Sprintf("%q in lines %s", s.name, joinPositions(s.at))
+	}
+	return fmt.Errorf("%w: %s; every entry needs a name of its own, so remove or rename all but one of them",
+		ErrDuplicateBackendName, strings.Join(parts, ", "))
+}
+
+// backendNameProblems reads the names of a backends list for
+// CheckBackendNames. It returns the names that cannot be read or have white
+// space around them, and the names that entries share, both in the order of
+// the document.
+func backendNameProblems(data []byte) (problems []yamlfile.Problem, shared []sharedName) {
 	var doc struct {
 		Backends []yaml.Node `yaml:"backends"`
 	}
 	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return fmt.Errorf("read the names of the backends: %w", err)
+		return []yamlfile.Problem{{Line: yamlfile.LineOf(err), Err: fmt.Errorf("read the names of the backends: %w", err)}}, nil
 	}
 	at := make(map[string][]position)
 	var names []string // in the order of their first entry
@@ -88,32 +121,29 @@ func CheckBackendNames(data []byte) error {
 			Name string `yaml:"name"`
 		}
 		if err := item.Decode(&entry); err != nil {
-			return fmt.Errorf("line %d: read the name of the backend: %w", item.Line, err)
+			problems = append(problems, yamlfile.Problem{Line: item.Line, Err: fmt.Errorf("line %d: read the name of the backend: %w", item.Line, err)})
+			continue
 		}
 		if entry.Name == "" {
 			continue // an entry without a name is refused by its loader
 		}
 		pos := entryNamePosition(item)
 		if strings.TrimSpace(entry.Name) != entry.Name {
-			return fmt.Errorf("line %d: %w: %q; remove them (credential namespaces ignore them, and tool names should not contain them)",
-				pos.line, ErrBackendNameSpaces, entry.Name)
+			problems = append(problems, yamlfile.Problem{Line: pos.line, Err: fmt.Errorf("line %d: %w: %q; remove them (credential namespaces ignore them, and tool names should not contain them)",
+				pos.line, ErrBackendNameSpaces, entry.Name)})
+			continue
 		}
 		if _, seen := at[entry.Name]; !seen {
 			names = append(names, entry.Name)
 		}
 		at[entry.Name] = append(at[entry.Name], pos)
 	}
-	var shared []string
 	for _, n := range names {
 		if p := at[n]; len(p) > 1 {
-			shared = append(shared, fmt.Sprintf("%q in lines %s", n, joinPositions(p)))
+			shared = append(shared, sharedName{name: n, at: p})
 		}
 	}
-	if len(shared) == 0 {
-		return nil
-	}
-	return fmt.Errorf("%w: %s; every entry needs a name of its own, so remove or rename all but one of them",
-		ErrDuplicateBackendName, strings.Join(shared, ", "))
+	return problems, shared
 }
 
 // position is where the name of an entry is written.

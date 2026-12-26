@@ -16,6 +16,7 @@ package gate
 
 import (
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -49,27 +50,28 @@ func (p *Pipeline) WarnUnknownToolRefs(registeredTools []string) {
 // "gitlab_create_merge_request"), each time as a silent no-op. The scan is a
 // text heuristic, so findings are warnings only and never block startup.
 func (g *Gate) WarnUnknownToolRefs(registeredTools []string) {
-	for _, ref := range g.unknownToolRefs(registeredTools) {
-		attrs := []any{"policy", ref.policy, "literal", ref.literal}
-		if len(ref.closeMatches) > 0 {
-			attrs = append(attrs, "close_matches", ref.closeMatches)
+	for _, ref := range g.UnknownToolRefs(registeredTools) {
+		attrs := []any{"policy", ref.Policy, "literal", ref.Literal}
+		if len(ref.CloseMatches) > 0 {
+			attrs = append(attrs, "close_matches", ref.CloseMatches)
 		}
 		g.logger.Warn("policy references unknown tool", attrs...)
 	}
 }
 
-// unknownToolRef is a tool-name literal in a loaded policy that matches no
+// UnknownToolRef is a tool-name literal in a loaded policy that matches no
 // registered tool.
-type unknownToolRef struct {
-	policy       string
-	literal      string
-	closeMatches []string
+type UnknownToolRef struct {
+	Policy       string // the policy's file name
+	Line         int    // where the literal stands first
+	Literal      string
+	CloseMatches []string
 }
 
-// unknownToolRefs cross-checks every loaded policy against the registered
+// UnknownToolRefs cross-checks every loaded policy against the registered
 // tool names. With an empty tool list the check is skipped entirely — there
 // is nothing to validate against and every literal would be a false alarm.
-func (g *Gate) unknownToolRefs(registeredTools []string) []unknownToolRef {
+func (g *Gate) UnknownToolRefs(registeredTools []string) []UnknownToolRef {
 	if len(registeredTools) == 0 {
 		return nil
 	}
@@ -83,16 +85,17 @@ func (g *Gate) unknownToolRefs(registeredTools []string) []unknownToolRef {
 		}
 	}
 
-	var refs []unknownToolRef
+	var refs []UnknownToolRef
 	for _, p := range g.policies {
 		for _, lit := range toolNameCandidates(p.source, prefixes) {
-			if registered[lit] {
+			if registered[lit.value] {
 				continue
 			}
-			refs = append(refs, unknownToolRef{
-				policy:       p.name,
-				literal:      lit,
-				closeMatches: closeMatches(lit, registeredTools, maxCloseMatches),
+			refs = append(refs, UnknownToolRef{
+				Policy:       p.name,
+				Line:         1 + strings.Count(p.source[:lit.start], "\n"),
+				Literal:      lit.value,
+				CloseMatches: closeMatches(lit.value, registeredTools, maxCloseMatches),
 			})
 		}
 	}
@@ -124,8 +127,8 @@ const cmpWindow = 64
 // its backend prefix (the segment before the first underscore) matches a
 // registered backend — the prefix filter keeps unrelated snake_case strings
 // such as field names ("phone_number") out of the check.
-func toolNameCandidates(source string, knownPrefixes map[string]bool) []string {
-	var out []string
+func toolNameCandidates(source string, knownPrefixes map[string]bool) []stringLiteral {
+	var out []stringLiteral
 	seen := make(map[string]bool)
 	for _, lit := range scanStringLiterals(source) {
 		if lit.value == "" || seen[lit.value] {
@@ -133,7 +136,7 @@ func toolNameCandidates(source string, knownPrefixes map[string]bool) []string {
 		}
 		if isToolComparison(source, lit) {
 			seen[lit.value] = true
-			out = append(out, lit.value)
+			out = append(out, lit)
 			continue
 		}
 		if !toolNameShape.MatchString(lit.value) {
@@ -141,7 +144,7 @@ func toolNameCandidates(source string, knownPrefixes map[string]bool) []string {
 		}
 		if i := strings.IndexByte(lit.value, '_'); i > 0 && knownPrefixes[lit.value[:i]] {
 			seen[lit.value] = true
-			out = append(out, lit.value)
+			out = append(out, lit)
 		}
 	}
 	return out
@@ -279,6 +282,17 @@ const maxCloseMatches = 3
 // maxEditDistance is the highest Levenshtein distance still offered as a
 // "did you mean" suggestion for non-prefix matches.
 const maxEditDistance = 3
+
+// CloseMatches returns the few names of known that are similar to name, the
+// most similar first: suggestions for a message about a name nothing has. A
+// short name has to be more similar than the name of a tool: three edits make
+// any name of four letters out of another.
+func CloseMatches(name string, known []string) []string {
+	known = slices.DeleteFunc(slices.Clone(known), func(k string) bool {
+		return k == "" || levenshtein(name, k) > max(1, len(name)/3) && !strings.HasPrefix(k, name) && !strings.HasPrefix(name, k)
+	})
+	return closeMatches(name, known, maxCloseMatches)
+}
 
 // closeMatches returns up to limit registered tool names similar to the
 // literal. Names extending the literal (or vice versa) rank first — that is

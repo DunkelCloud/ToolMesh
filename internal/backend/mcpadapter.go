@@ -38,6 +38,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/credentials"
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
+	"github.com/DunkelCloud/ToolMesh/internal/yamlfile"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"gopkg.in/yaml.v3"
@@ -73,23 +74,47 @@ type BackendConfig struct {
 // namespaces would not tell apart from the name without it. See
 // CheckBackendNames.
 func UnmarshalBackendConfig(data []byte, cfg *BackendConfig) error {
+	err := yamlfile.First(CheckBackendConfig(data, cfg))
+	if errors.Is(err, ErrDuplicateBackendName) {
+		return CheckBackendNames(data) // names all shared names in one error
+	}
+	return err
+}
+
+// CheckBackendConfig decodes a backends.yaml document as
+// UnmarshalBackendConfig does, and returns everything that refuses it
+// instead of the first reason only, with the lines. cfg then holds what
+// could be decoded, for a report that goes on after a problem.
+func CheckBackendConfig(data []byte, cfg *BackendConfig) []yamlfile.Problem {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
+	var problems []yamlfile.Problem
 	if err := dec.Decode(cfg); err != nil {
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
-		return err
+		problems = append(problems, yamlfile.Problem{Line: yamlfile.LineOf(err), Err: err})
 	}
-	if err := CheckBackendNames(data); err != nil {
-		return err
+	index := yamlfile.NewIndex(data)
+	if index.Root() == nil {
+		return problems // not YAML: there are no entries to look at
 	}
-	for _, entry := range cfg.Backends {
-		if err := validateHintRequiredFor(entry); err != nil {
-			return err
+	names, shared := backendNameProblems(data)
+	for _, p := range names {
+		// A name that is no text is among the values not decoded above.
+		if len(problems) == 0 || errors.Is(p.Err, ErrBackendNameSpaces) {
+			problems = append(problems, p)
 		}
 	}
-	return CheckUserCredentialsYAML(data)
+	for _, s := range shared {
+		problems = append(problems, yamlfile.Problem{Line: s.at[len(s.at)-1].line, Err: sharedNamesError([]sharedName{s})})
+	}
+	for i, entry := range cfg.Backends {
+		if err := validateHintRequiredFor(entry); err != nil {
+			problems = append(problems, yamlfile.Problem{Line: index.Line("backends", i, "hint_required_for"), Err: err})
+		}
+	}
+	return append(problems, userCredentialProblems(data)...)
 }
 
 // BackendEntry represents a single backend server configuration.

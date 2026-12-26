@@ -30,6 +30,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 	"github.com/DunkelCloud/ToolMesh/internal/userctx"
+	"github.com/DunkelCloud/ToolMesh/internal/yamlfile"
 )
 
 // Formats of a user credential (UserCredential.Format): how the credentials
@@ -385,6 +386,13 @@ func (e *RefreshTokenStoreError) Error() string {
 // alone, an empty list, or an empty item. Syntax errors are left to the
 // decoder of the document.
 func CheckUserCredentialsYAML(data []byte) error {
+	return yamlfile.First(userCredentialProblems(data))
+}
+
+// userCredentialProblems returns every entry CheckUserCredentialsYAML
+// refuses a document for.
+func userCredentialProblems(data []byte) []yamlfile.Problem {
+	var problems []yamlfile.Problem
 	var doc yaml.Node
 	if err := yaml.Unmarshal(data, &doc); err != nil || len(doc.Content) == 0 {
 		return nil
@@ -421,11 +429,11 @@ func CheckUserCredentialsYAML(data []byte) error {
 				}
 			}
 			if empty {
-				return fmt.Errorf("line %d: user_credentials of backend %q names no credential in one of its items, or none at all: name the credentials, or remove the key", declared.Line, name)
+				problems = append(problems, yamlfile.Problem{Line: declared.Line, Err: fmt.Errorf("line %d: user_credentials of backend %q names no credential in one of its items, or none at all: name the credentials, or remove the key", declared.Line, name)})
 			}
 		}
 	}
-	return nil
+	return problems
 }
 
 // normalizeAccountParam puts the account label of a call into its stored

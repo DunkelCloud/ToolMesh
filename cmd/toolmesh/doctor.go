@@ -39,6 +39,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/telemetry"
 	"github.com/DunkelCloud/ToolMesh/internal/unit"
 	"github.com/DunkelCloud/ToolMesh/internal/version"
+	"github.com/DunkelCloud/ToolMesh/internal/yamlfile"
 )
 
 // Exit codes of "toolmesh doctor". What the report says does not change the
@@ -193,7 +194,7 @@ func (r *report) backend(s backendState, healthReport *health.Report, calls diag
 	r.line("")
 	r.line("%s (%s)", name, what)
 	r.field("  loaded", yesNo(s.Loaded))
-	for _, p := range s.Problems {
+	for _, p := range s.problems() {
 		r.field("  problem", p)
 	}
 	for _, c := range s.Credentials {
@@ -327,14 +328,11 @@ func settingsIn(err error) string {
 	return "; check " + strings.Join(names, ", ")
 }
 
-// lineNumber finds the place a YAML error names.
-var lineNumber = regexp.MustCompile(`\bline (\d+)`)
-
 // lineIn returns the line a YAML error names, as the end of a sentence. The
 // error itself can quote the file.
 func lineIn(err error) string {
-	if m := lineNumber.FindStringSubmatch(err.Error()); m != nil {
-		return " (line " + m[1] + ")"
+	if line := yamlfile.LineOf(err); line > 0 {
+		return " (line " + strconv.Itoa(line) + ")"
 	}
 	return "; the log of the server has the reason"
 }

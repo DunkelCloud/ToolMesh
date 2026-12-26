@@ -1083,7 +1083,7 @@ func (s *Server) checkBearer(r *http.Request, bearer string, slot *bearerSlot) (
 				s.metrics.RecordLogin(loginMethodAPIKey, "success")
 				return &userctx.UserContext{
 					UserID:        s.cfg.AuthUser,
-					CompanyID:     userDefault,
+					CompanyID:     OwnerCompany,
 					Roles:         s.cfg.AuthRolesList(),
 					Plan:          s.cfg.AuthPlan,
 					Authenticated: true,
@@ -2447,7 +2447,7 @@ func (s *Server) currentIdentityIn(users *auth.UserStore, userID string) (id tok
 	if s.cfg.AuthPassword == "" || userID != s.cfg.AuthUser {
 		return tokenIdentity{}, false
 	}
-	return tokenIdentity{companyID: userDefault, plan: s.cfg.AuthPlan, roles: s.cfg.AuthRolesList(), fp: s.ownerFingerprint()}, true
+	return tokenIdentity{companyID: OwnerCompany, plan: s.cfg.AuthPlan, roles: s.cfg.AuthRolesList(), fp: s.ownerFingerprint()}, true
 }
 
 // handleRevoke implements OAuth 2.0 token revocation (RFC 7009) for the

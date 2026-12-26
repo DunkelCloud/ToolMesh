@@ -23,6 +23,8 @@ import (
 	"os"
 	"time"
 
+	"golang.org/x/crypto/ssh/knownhosts"
+
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 )
@@ -50,6 +52,24 @@ type Inspectable interface {
 	// Reach connects to the target the way a call would, without sending a
 	// credential. ErrorClass tells what the error it returns stands for.
 	Reach(ctx context.Context) error
+}
+
+// CheckMCPTarget returns why ToolMesh can never connect to the MCP server of
+// an entry, whatever runs there: no command to start, or no address. The
+// error does not quote the url, which can hold a password.
+func CheckMCPTarget(entry BackendEntry) error {
+	switch entry.Transport {
+	case transportTypeSTDIO:
+		if entry.Command == "" {
+			return errors.New("transport stdio needs command: the program of the MCP server")
+		}
+	case transportTypeHTTP:
+		u, err := url.Parse(entry.URL)
+		if err != nil || u.Host == "" || (u.Scheme != urlSchemeHTTP && u.Scheme != urlSchemeHTTPS) {
+			return errors.New("transport http needs url: the http or https address of the MCP server")
+		}
+	}
+	return nil
 }
 
 // CredentialStates implements Inspectable.
@@ -86,6 +106,15 @@ func (a *SSHAdapter) CredentialStates(ctx context.Context) []dadl.CredentialStat
 		}
 	}
 	return states
+}
+
+// CheckLogin returns what of the backend's login cannot work whatever the
+// hosts answer: a known_hosts file that cannot be read, and a private key
+// that is none or does not open with the passphrase. It connects to no host.
+func (a *SSHAdapter) CheckLogin(ctx context.Context) (knownHostsErr, keyErr error) {
+	_, knownHostsErr = knownhosts.New(a.knownHosts)
+	_, keyErr = a.signer(ctx)
+	return knownHostsErr, keyErr
 }
 
 // Reach implements Inspectable: it opens a TCP connection to every host and

@@ -569,6 +569,8 @@ Each grant names exactly one subject (`user`, `role`, `plan`, `company`, or
   actually routed to: with the backends `web` and `web_search`, a grant on
   `web` does not cover `web_search_query`.
 - `tools`: single tools by their full name, `<backend>_<tool>`.
+  `upload_file` and `create_upload_url` have no backend and are named as they
+  are.
 - `access`: every tool whose DADL access classification is one of these
   (`read`, `write`, `admin`, `dangerous`, or a custom value). Tools without a
   classification, which includes most tools of MCP backends, are not covered.
@@ -1005,11 +1007,20 @@ append and prepend.
 Up to version 0.4, authorization was off unless `OPENFGA_MODE=restrict` was
 set. So that an upgrade does not lock anybody out, ToolMesh treats the first
 start of the embedded engine as an upgrade when `TOOLMESH_AUTHZ_MODE` is not
-set and either `OPENFGA_MODE=bypass` is set or the data directory already holds
-state from an earlier run. It then records the preset `open`, logs a warning,
+set and either `OPENFGA_MODE=bypass` is set or the data directory holds
+`oauth-state.json` (OAuth clients and tokens) or `audit.db` (the audit trail
+with `AUDIT_STORE=sqlite`) of an earlier run. Other files in the directory do
+not count: a first start that ended early, by a mistake in `backends.yaml` for
+example, leaves some too. ToolMesh then records the preset `open`, logs a warning,
 and reports it in the security-posture summary on every start: every
 authenticated caller may still call every tool. The record stays until you set
 `TOOLMESH_AUTHZ_PRESET` or write a grants file.
+
+An installation whose callers only ever used API keys and whose audit trail
+goes to the log has neither file. It starts with the
+[default preset](#presets), so callers from `apikeys.yaml` get the rights of
+their plan. To keep every tool open to them for now, set
+`TOOLMESH_AUTHZ_PRESET=open`.
 
 To have an upgraded installation start with the restrictive defaults instead,
 set `TOOLMESH_AUTHZ_MODE=embedded` before the first start of the new version,
@@ -1088,11 +1099,12 @@ approval link and fingerprint, so that the link can be handed over later), and
 describes these kits with their warnings.
 
 The built-in tools ToolMesh lists (`discover_tools`, `execute_code`,
-`tell_me_my_rights`, and `request_grant`, `upload_file` and `create_upload_url`
-where offered) are
+`tell_me_my_rights`, and `request_grant` where offered) are
 `allowed` in a preflight: ToolMesh runs them itself, without the authorization
 step and the gate policies, and checks every tool that `execute_code` calls
-when it calls it. The answer shows only the tools the caller may call or get
+when it calls it. The tools of the file broker, `upload_file` and
+`create_upload_url`, are checked like the tools of a backend and get their
+verdict here (see [Rights of the file tools](#rights-of-the-file-tools)). The answer shows only the tools the caller may call or get
 through a kit. For any other name a preflight says `denied` with the reason
 `unknown tool`, both when no tool has the name and when the caller may not see
 the tool, so that it does not tell whether the tool exists.
@@ -1131,8 +1143,8 @@ A policy sees one object, `ctx`:
 | Field | Content |
 |-------|---------|
 | `ctx.phase` | `"pre"` or `"post"` |
-| `ctx.tool` | The tool's full name, `<backend>_<tool>` |
-| `ctx.toolAccess` | The tool's DADL `access` classification; `""` without one |
+| `ctx.tool` | The tool's full name, `<backend>_<tool>`, or `upload_file` or `create_upload_url` |
+| `ctx.toolAccess` | The tool's DADL `access` classification; `""` without one; `write` for `upload_file` and `create_upload_url` |
 | `ctx.params` | The parameters. Changes made in the pre-execution phase reach the backend and are recorded in the audit entry |
 | `ctx.user` | The caller: `userId`, `companyId`, `roles`, `plan`, `authenticated`, `callerId`, `callerName`, `callerClass` |
 | `ctx.response` | The result, in the post-execution phase; changes to `content` reach the caller and are recorded. `null` in the pre-execution phase |
@@ -2068,7 +2080,7 @@ A `ToolError` is an `Error` (`e instanceof ToolError` holds, and so does
 | `message` | What failed, as text. Starts with the call: `toolmesh.<tool> failed: ...`. Cut after 4096 bytes; the response lists the whole error result |
 | `tool` | Canonical name of the tool, `<backend>_<tool>` |
 | `backend` | Name of the backend that owns the tool; empty for a built-in tool such as `request_grant` |
-| `trace_id` | ID of the call in the log and in the audit trail. Empty when the call failed before it was recorded (arguments that could not be coerced) and for a built-in tool |
+| `trace_id` | ID of the call in the log and in the audit trail. Empty when the call failed before it was recorded (arguments that could not be coerced) and for a built-in tool other than `create_upload_url` |
 | `code` | What kind of failure it is, see the next table |
 | `http_status` | The status the API answered with. Only for an API's answer |
 | `provider_code` | The API's own error code (`errors.code_path` of the DADL). Only when the API gave one |
@@ -2115,6 +2127,11 @@ unless the call set `include_results`.
 Three things end a script whatever it catches: a call refused for a missing
 [hint proof](#backend-hints), the time limit of the run
 (`TOOLMESH_CODE_TIMEOUT`) and the limit of 50 calls.
+
+`toolmesh.discover()` and `toolmesh.describe()` reach no backend and do not
+count as calls. A script may call them 100 times together. The query of
+`toolmesh.discover()` and of `discover_tools` has at most 500 bytes, the
+`pattern` of `discover_tools` at most 4096.
 
 In the response every failed call is listed with its arguments (`params`,
 secrets redacted) and with `toolError`, an object with the properties above
@@ -2176,6 +2193,41 @@ The two quota limits must be plain integers of bytes, `0` or more, and the file 
 - **What counts.** A file counts from the moment it is written until it is deleted (`DELETE /blobs/<id>`) or removed after its TTL, which happens within a minute of the TTL running out. Uploads through `/files/upload` and `upload_file` count against the user who made the call, and so do binary responses of that user's tool calls.
 - **A file that does not fit is refused.** `/files/upload` answers `507 Insufficient Storage`; `upload_file` and a tool with a binary response return an error. The message names the limit, the bytes already in use, and how to make room. A file of unknown length stops as soon as it reaches the limit, and nothing of it stays on disk. Each refusal is logged at `WARN` as `blob refused: file broker quota exceeded` with the `owner`.
 - **Lowering a limit** keeps the files already stored; it only keeps new ones out until enough of them are gone.
+
+### Rights of the file tools
+
+`upload_file` requests a URL that the caller chooses, and both it and `create_upload_url` store a file. They therefore go through the same steps as the tools of a backend: [authorization](#authorization), the [gate policies](#gate-policies) in both phases, and the audit trail.
+
+- **Grants.** Both count as `access: write` and belong to no backend. A caller with `all_tools`, with `access: [write]` or with the tool by name may call them; a grant on `backends` does not cover them. With the preset `team`, plan `free` may not. `tools/list` shows them only to callers who may call them. To give them to everyone:
+
+  ```yaml
+  grants:
+    - everyone: true
+      tools: [upload_file, create_upload_url]
+  ```
+
+  With an own OpenFGA server (`TOOLMESH_AUTHZ_MODE=external`) the store needs `can_execute` on `tool:upload_file` and `tool:create_upload_url`.
+- **Policies.** `ctx.tool` is `upload_file` or `create_upload_url` and `ctx.toolAccess` is `write`. `ctx.params.url` is the whole URL, so a policy can limit the hosts `upload_file` may reach:
+
+  ```javascript
+  if (ctx.phase === "pre" && ctx.tool === "upload_file" && ctx.params.url) {
+    if (!/^https:\/\/([a-z0-9-]+\.)*example\.com\//i.test(ctx.params.url)) {
+      throw "upload_file may only fetch from example.com";
+    }
+  }
+  ```
+
+- **Audit.** Every call has an entry, also one that was refused or whose fetch failed, with `toolmesh` as the backend. For `upload_file` the metadata names the host of the URL (`url_host`), and the URL is recorded without userinfo, query and fragment, which often carry a credential.
+- **`POST /files/upload`** is no tool: every authenticated caller may store a file of its own there, within the quota. ToolMesh requests nothing for it.
+
+### File handles in tool arguments
+
+A file in the broker is named by its handle, `tm-blob://<id>`. A `file_url` parameter takes the bare handle and gets the file streamed. Any other string of an argument that is as a whole a handle with a format is replaced: `#base64` by the Base64 text of the file, `#dataurl` by a `data:` URL, `#url` by the download URL.
+
+- **What policies and the audit trail see.** The value is put in before the argument check and the [pre-execution gate](#gate-policies), so that they, the audit entry and the API get the same value, as they would if the caller had written it out. That holds for values of up to 4 KiB. For a longer one the policy and the audit entry see the handle with the size and the SHA-256 of the file: `tm-blob://<id>#base64;size=<bytes>;sha256=<hex>`. The request then carries exactly the file with this digest, or the call fails. A policy that must not let content pass unseen can refuse a value that starts with `tm-blob://`.
+- **Composites and units.** Their arguments are resolved the same way before their own gate check, except that a bare handle stays, since the script may pass it on to a `file_url` parameter.
+- **Only in the request body.** `#base64` and `#dataurl` are for body parameters. In a path, query or header parameter they fail the call; pass the value itself there. `#url` works in any parameter.
+- **Limits.** A file put in with `#base64` or `#dataurl` may have up to 10 MB. All handles of one call together may expand to 50 MB, or to the tool's `max_body_size` if that is smaller; a handle that occurs several times counts each time. The call is refused by the sizes, before a file is read.
 
 ### Upload URLs
 
@@ -2500,6 +2552,7 @@ These rules apply to every REST backend, whatever its `backends.yaml` options:
 - **Path parameters.** A path parameter value fills one path segment. Where its placeholder is a whole segment, with `/` before it and `/`, `?` or the end of the path after it (`/interface/ethernet/{id}`), what RFC 3986 allows in a segment is sent as it is: letters, digits, `-` `.` `_` `~`, `!` `$` `&` `'` `(` `)` `*` `+` `,` `=`, `:` and `@`. Everything else is percent-encoded, `/`, `?`, `#`, `%`, `;`, white space and every byte outside ASCII among it. An ID such as `*3D`, as the RouterOS REST API hands them out, thus reaches the API as `*3D`, and a value that is already percent-encoded is encoded once more: `%2A` is sent as `%252A`. Where the placeholder shares its segment with other text of the tool path (`{id}.json`, `Orders(Id='{id}')`), `!` `'` `(` `)` `*` `,` are encoded as well (`%2A3D.json`): the tool path can give them a meaning there, and a value with `'` and `,` sent as it is could close the quote and add a key of its own. A backend with `auth.type: sigv4` sends the path in the encoding its signature covers, with these characters encoded wherever they stand. The values `.` and `..` are refused, also with white space around them or with `+` there, which a server that form-decodes its path reads as a space, and so is a value with such a part between two `/` (`../admin`). A value with `/` is refused when a part of it is empty, at either end or between two `/` (`/`, `a/`, `a//b`): a proxy that decodes `%2F` and merges slashes would read `/projects/%2F` as `/projects/`, the collection instead of one object. A value that contains a control character, `;` or a backslash is refused as well: a server or proxy can cut a `;` suffix off a path segment or read a backslash as `/`, and would then see `..;` or a `..` followed by a backslash as a dot segment. The same rules apply to the value once percent-decoded, since a proxy that forwards the decoded path to a server that decodes it again reads `%2e%2e` as `..`: `%2e%2e`, `a%2F..%2Fb`, `%2F` and `..%3B` are refused. They are checked through four rounds of decoding, and a value that still holds escapes after the fourth is refused. An object whose name holds such text, such as an S3 key `report%3Bfinal.pdf`, cannot be addressed through ToolMesh. Only the `%XX` escapes are decoded for this check, not decodings of single servers such as `%u002e`. A joined URL that leaves the scheme, host or path prefix of `base_url` is refused before any request is sent, as is a tool path that does not parse. Only a DADL tool path that is itself an absolute `http(s)` URL with a host addresses another host, and parameter values cannot make a relative path into one: a call whose values would turn a path such as `{a}//{b}/x` into a URL is refused. The scheme, host and port of an absolute tool path must not contain a `{placeholder}`, which `lint-dadl` and the loader refuse. They also refuse a `{placeholder}` after a `?` or `#` in a tool path (`/search?q={q}`): a path parameter is escaped as a path segment, which leaves `&` and `=` as they are, so its value could add query parameters. Declare such a parameter with `in: query`. A `/` in a value is sent encoded (`%2F`) and stays one path segment, as `group%2Fproject` needs. A proxy in front of the API that decodes `%2F` still turns such a value into two segments, which the API may route to another resource, so such a proxy should not decode it; the rules above only keep it from turning a value into a step up the path or an empty segment.
 - **Parameter types.** Arguments are checked against the declared DADL types before the [pre-execution gate](#gate-policies) runs: `boolean` takes only `true` or `false`, `integer` a whole number or a string of decimal digits with an optional sign, `number` a number or a plain decimal string, `array` and `object` their JSON forms, `string` a string, number or boolean but no array or object. The file types are passed as given, except that a query parameter takes an array only when it is declared `array` (see [Array query parameters](#array-query-parameters)). A mismatch is answered with an `invalid_input` error and never reaches the gate or the API. Accepted numeric strings become numbers (an integer beyond 2^53 stays a string), a number or boolean for a `string` parameter becomes the text the request carries (`42` becomes `"42"`, also in a JSON body), and declared defaults are filled in before the gate, in the same form as a value the caller sends (the default `"5"` of an `integer` parameter becomes `5`), so the gate and the API see the same values. For this to hold for every parameter, a DADL is refused when it is parsed if a parameter of a tool or composite has no `type` or one other than `string`, `integer`, `number`, `boolean`, `array`, `object` and `file_url` (the types of the DADL schema), or a `default` that does not fit its type, such as `"false"` for a `boolean`, or the array default of a query parameter that could not go out as a caller's array would (see [Array query parameters](#array-query-parameters)).
 - **Error texts.** A transport error names only scheme and host of the request URL, never its path or query, which can hold a query-injected credential; this includes OAuth2 token and session login requests. The text of an error result has userinfo, query and fragment removed from every URL in it. The audit log and the tool result see the same reduced form.
+- **Credentials an API quotes back.** An API may repeat what it was sent, for example in a link it builds from the request URL, in an error page or in an answer that echoes the request headers. ToolMesh replaces the credentials it sent with a call by `[REDACTED]` in the result, the error text and the metadata, for every `auth.type` and every status: keys, tokens and passwords, the token or cookie of a session login, and the secrets of the login or token request, as sent and as JSON, HTML or a URL escapes them. Not searched for are a credential shorter than 8 bytes, a cookie shorter than 16, a user name next to a password, and an extracted value whose name or header names an identity (`userId`, `X-User-Id`, `username`, `email`). A file that a tool with `response.binary` downloads is stored as the API sent it.
 - **Private addresses.** With `allow_private_url: false` a backend may not resolve to loopback, private, link-local, carrier-grade NAT (`100.64.0.0/10`), documentation, benchmarking (`198.18.0.0/15`), multicast or reserved addresses, nor to a NAT64 (`64:ff9b::/96`), 6to4 or IPv4-compatible (`::/96`) address embedding one of them, nor to site-local `fec0::/10`. `allow_private_url` defaults to `true` for backends in `backends.yaml`, since the operator configures their URLs. It covers only the destinations the configuration names: the host and port of `base_url` (or the `backends.yaml` `url`), of `token_url` and of absolute tool paths. Any other destination, such as the target of a redirect, must resolve to a public address, checked when the connection is made. The redirect and credential rules above hold either way.
 
 ### REST backend options

@@ -58,6 +58,15 @@ var toolRefPattern = regexp.MustCompile(
 // maxCodeCalls is the maximum number of toolmesh.* calls allowed per execution.
 const maxCodeCalls = 50
 
+// maxCodeLookups bounds the calls of toolmesh.discover and
+// toolmesh.describe of one run. They reach no backend and do not count as
+// tool calls, but the server does their work.
+const maxCodeLookups = 100
+
+// maxLookupArgBytes bounds the arguments of such a call, as JSON: a query of
+// maxDiscoverQueryBytes fits in with every byte escaped.
+const maxLookupArgBytes = 8 * maxDiscoverQueryBytes
+
 // codeTimeout is the default maximum duration for a single execute_code
 // invocation. It can be overridden per deployment via SetTimeout (wired to
 // TOOLMESH_CODE_TIMEOUT) so an orchestration of several slow backend calls
@@ -908,7 +917,7 @@ func (v *toolView) isReadTool(toolName string) bool {
 // descriptors the calling user may execute or get through a kit, preserving
 // rank order. The notes name the kits of the latter.
 func (r *CodeRunner) visibleMatches(ctx context.Context, view *toolView, query string) ([]backend.ToolDescriptor, grantNotes) {
-	results := view.index.Search(query, 0)
+	results := view.index.Search(ctx, query, 0)
 	descs := make([]backend.ToolDescriptor, 0, len(results))
 	for _, res := range results {
 		if d, ok := view.descBySanitized[res.Doc.Name]; ok {

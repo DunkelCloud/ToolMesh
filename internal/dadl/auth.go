@@ -724,8 +724,18 @@ func (a *RestAuth) CookieJar() http.CookieJar {
 	return a.cookieJar
 }
 
-// InjectAuth adds authentication credentials to an HTTP request.
+// InjectAuth adds authentication credentials to an HTTP request. They are
+// collected in the SentCredentials of the request's context, which the
+// request gets when it has none, so that RedactEchoedCredentials finds them
+// in the answer.
 func (a *RestAuth) InjectAuth(ctx context.Context, req *http.Request) error {
+	collected := sentCredentials(req.Context())
+	if collected == nil {
+		_, collected = WithSentCredentials(ctx)
+		*req = *req.WithContext(context.WithValue(req.Context(), sentCredentialsKey{}, collected))
+	}
+	ctx = context.WithValue(ctx, sentCredentialsKey{}, collected)
+	collected.addUserinfo(req.URL)
 	if a.config.Type != "" {
 		if err := a.checkHost(req.URL.String()); err != nil {
 			return err
@@ -788,6 +798,7 @@ func (a *RestAuth) HandleUnauthorizedFor(ctx context.Context, sent *http.Request
 	if !renewsSession && a.config.Type != authTypeOAuth2 {
 		return nil
 	}
+	ctx, _ = WithSentCredentials(ctx)
 	st, tenant, err := a.stateFor(ctx)
 	if err != nil {
 		return err
@@ -880,6 +891,7 @@ func (a *RestAuth) injectBearer(ctx context.Context, req *http.Request, tenant c
 		prefix = "Bearer "
 	}
 	req.Header.Set(headerName, prefix+token)
+	sentCredentials(ctx).add(token)
 	return nil
 }
 
@@ -905,6 +917,7 @@ func (a *RestAuth) injectBasic(ctx context.Context, req *http.Request, tenant cr
 
 	encoded := base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
 	req.Header.Set(headerAuthorization, "Basic "+encoded)
+	sentCredentials(ctx).addBasic(username, password)
 	return nil
 }
 
@@ -916,6 +929,7 @@ func (a *RestAuth) injectAPIKey(ctx context.Context, req *http.Request, tenant c
 		}
 		return fmt.Errorf("get apikey credential %q: %w", a.config.Credential, err)
 	}
+	sentCredentials(ctx).add(key)
 
 	if a.config.InjectInto == authInjectQuery {
 		q := req.URL.Query()
@@ -945,6 +959,7 @@ func (a *RestAuth) injectOAuth2(ctx context.Context, req *http.Request, st *auth
 		return a.credentialNotSet(ctx, "oauth2 credentials not found, skipping auth header", "oauth2")
 	}
 	req.Header.Set(headerAuthorization, "Bearer "+token)
+	sentCredentials(ctx).add(token)
 	return nil
 }
 
@@ -1008,6 +1023,8 @@ func (a *RestAuth) getOAuth2Token(ctx context.Context, st *authState, tenant cre
 		}
 	}
 
+	collected := sentCredentials(ctx)
+	collected.add(data.Get("client_secret"), data.Get("refresh_token"), data.Get("assertion"))
 	req, err := http.NewRequestWithContext(ctx, "POST", tokenURL, strings.NewReader(data.Encode()))
 	if err != nil {
 		return "", fmt.Errorf("create oauth2 token request: %w", err)
@@ -1057,7 +1074,7 @@ func (a *RestAuth) getOAuth2Token(ctx context.Context, st *authState, tenant cre
 			// caller of the tool.
 			text = "(the body of an answer in the 2xx range is not shown: it may carry tokens)"
 		}
-		return "", &AuthExchangeError{What: "oauth2 token request", Status: resp.StatusCode, Body: text}
+		return "", &AuthExchangeError{What: "oauth2 token request", Status: resp.StatusCode, Body: collected.RedactString(text)}
 	}
 
 	var tokenResp struct {
@@ -1211,9 +1228,16 @@ func (a *RestAuth) injectSession(ctx context.Context, req *http.Request, st *aut
 		}
 	}
 
+	collected := sentCredentials(ctx)
 	for _, rule := range a.config.Inject {
 		req.Header.Set(rule.Header, sessionHeaderValue(rule, st))
+		for name, token := range st.sessionTokens {
+			if strings.Contains(rule.Value, "{{"+name+"}}") && !namesIdentity(rule.Header) {
+				collected.addNamed(name, token)
+			}
+		}
 	}
+	collected.addCookies(a.jarOf(st).Cookies(req.URL))
 	// The cookies of a per-user login travel with that user's requests
 	// only; the clients carry no jar (see CookieJar).
 	if st.jar != nil {
@@ -1280,7 +1304,7 @@ func (a *RestAuth) doSessionLogin(ctx context.Context, st *authState, tenant cre
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &AuthExchangeError{What: "session login", Status: resp.StatusCode, Body: string(respBody)}
+		return &AuthExchangeError{What: "session login", Status: resp.StatusCode, Body: sentCredentials(ctx).RedactString(string(respBody))}
 	}
 
 	// Extract tokens
@@ -1348,6 +1372,7 @@ func (a *RestAuth) resolveLoginCredentials(ctx context.Context, v any, tenant cr
 		if err != nil {
 			return nil, fmt.Errorf("resolve login credential %q: %w", name, err)
 		}
+		sentCredentials(ctx).addNamed(name, resolved)
 		return a.loginValue(name, resolved)
 	case map[string]any:
 		out := make(map[string]any, len(val))

@@ -240,6 +240,12 @@ type ExecuteToolRequest struct {
 // (kit_applied, gate_skipped). Denies decide before that, in the
 // authorization step, and the post-execution gate runs in full.
 func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*backend.ToolResult, error) {
+	return e.execute(ctx, req, nil)
+}
+
+// execute is the pipeline of ExecuteTool, for a tool of a backend or, with
+// builtin set, for that tool of ToolMesh itself.
+func (e *Executor) execute(ctx context.Context, req ExecuteToolRequest, builtin *BuiltinTool) (*backend.ToolResult, error) {
 	uc := userctx.FromContext(ctx)
 	if uc == nil {
 		return nil, fmt.Errorf("no user context found")
@@ -265,17 +271,21 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 		"callerClass", uc.CallerClass,
 	)
 
-	e.logger.DebugContext(ctx, "executor pipeline start",
-		"tool", req.ToolName,
-		"params", SanitizeParams(req.Params),
-	)
-
 	// Resolve the tool's access classification once. The lookup is best-effort —
 	// backends that do not implement ToolMetadataLookup yield an empty string,
 	// in which case gate policies that depend on the value treat the tool as
 	// unclassified. Resolution happens before AuthZ so the access tag is
 	// available on every audit entry, including denied calls.
-	toolAccess := e.lookupToolAccess(req.ToolName)
+	//
+	// The routed backend is resolved once as well. A built-in tool states its
+	// class itself and has no backend.
+	toolAccess, routed, audited := "", "", auditBackendBuiltin
+	if builtin != nil {
+		toolAccess = builtin.Access
+	} else {
+		toolAccess, routed = e.lookupToolAccess(req.ToolName), e.routedBackend(req.ToolName)
+		audited = routed
+	}
 
 	// Build the audit entry — populated at each exit point.
 	// Redact sensitive parameter values before persisting to the audit store.
@@ -291,27 +301,34 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 		CallerClass: uc.CallerClass,
 		Tool:        req.ToolName,
 		ToolAccess:  toolAccess,
-		Params:      SanitizeParams(req.Params),
-		Backend:     e.routedBackend(req.ToolName),
+		Backend:     audited,
 	}
+	auditParams(&entry, builtin, req.Params)
+	e.logger.DebugContext(ctx, "executor pipeline start",
+		"tool", req.ToolName,
+		"params", entry.Params,
+	)
+	// record writes the entry and counts the call under the class of its
+	// failure, "" for a success.
+	record := func(class toolerr.Class) { e.recordCall(ctx, entry, class, builtin != nil) }
 
 	// Step 1: AuthZ check via OpenFGA
 	holding := e.heldKits(ctx, uc)
-	authzReq := e.authzRequest(uc, req.ToolName, toolAccess, holding)
+	authzReq := authzRequest(uc, req.ToolName, routed, toolAccess, holding)
 	// kit is the kit the caller holds that covers the call, "" when none
 	// does. With it the approver's decision replaces the pre-execution gate.
 	var kit string
 	if e.authorizer != nil {
 		e.logger.DebugContext(ctx, "authz check", "tool", req.ToolName, "user", uc.UserID)
 		if len(holding.kits)+len(holding.parts) > 0 {
-			entry.Metadata = map[string]string{"held_kits": holding.names()}
+			addMetadata(&entry, "held_kits", holding.names())
 		}
 		allowed, err := e.authorizer.Check(ctx, authzReq)
 		if err != nil {
 			entry.DurationMs = time.Since(start).Milliseconds()
 			entry.Status = statusError
 			entry.Error = fmt.Sprintf("authz check failed: %v", err)
-			e.recordAudit(ctx, entry, toolerr.ClassPolicy)
+			record(toolerr.ClassPolicy)
 			return nil, callFailure(traceID, fmt.Errorf("authz check failed: %w", err))
 		}
 		if !allowed {
@@ -328,7 +345,7 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 			if len(kits) > 0 {
 				addMetadata(&entry, metaRemedyKits, strings.Join(kits, ","))
 			}
-			e.recordAudit(ctx, entry, toolerr.ClassPolicy)
+			record(toolerr.ClassPolicy)
 			return backend.RefusalResult(toolerr.CodeDenied, traceID,
 				fmt.Sprintf("User %s is not authorized to execute tool %s.%s", uc.UserID, req.ToolName, remedy)), nil
 		}
@@ -342,7 +359,7 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 	// day's proof that the backend's hint was received; without it the
 	// refusal delivers the hint. After authorization, so that a caller
 	// without the right to call the tool learns nothing from it.
-	if hintBackend, refusal := e.hintRefusal(req.ToolName, toolAccess, req.HintProofs); refusal != "" {
+	if hintBackend, refusal := e.hintRefusal(req.ToolName, toolAccess, req.HintProofs); builtin == nil && refusal != "" {
 		e.logger.InfoContext(ctx, "call refused without hint proof, hint delivered",
 			"tool", req.ToolName,
 			"backend", hintBackend,
@@ -352,7 +369,7 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 		entry.Status = statusDenied
 		entry.Error = errHintProofMissing
 		addMetadata(&entry, metaHintRequired, hintBackend)
-		e.recordAudit(ctx, entry, toolerr.ClassPolicy)
+		record(toolerr.ClassPolicy)
 		return &backend.ToolResult{
 			IsError: true,
 			Content: []any{map[string]any{
@@ -367,8 +384,8 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 	// pre-execution gate. A policy then only sees arguments of the declared
 	// types: the string "false" for a boolean would otherwise pass a check
 	// for false and still reach the API.
-	if pv, ok := e.backend.(backend.ParamValidator); ok {
-		effective, err := pv.ValidateToolParams(req.ToolName, req.Params)
+	if pv, ok := e.backend.(backend.ParamValidator); ok && builtin == nil {
+		effective, err := pv.ValidateToolParams(ctx, req.ToolName, req.Params)
 		if err != nil {
 			e.logger.WarnContext(ctx, "tool call rejected: parameters do not match the declaration",
 				"tool", req.ToolName,
@@ -379,7 +396,7 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 			entry.Status = statusError
 			entry.Error = err.Error()
 			rejected := backend.ParamErrorResult(err)
-			e.recordAudit(ctx, entry, backend.ResultClass(rejected))
+			record(backend.ResultClass(rejected))
 			if rejected.Metadata == nil {
 				rejected.Metadata = make(map[string]any)
 			}
@@ -392,7 +409,7 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 		// The audit entry records them too; a policy's change to them is
 		// recorded in its modifications.
 		req.Params = effective
-		entry.Params = SanitizeParams(effective)
+		auditParams(&entry, nil, effective)
 	}
 
 	// Step 3: Pre-execution gate — validate tool + params before calling backend
@@ -424,7 +441,7 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 			if len(kits) > 0 {
 				addMetadata(&entry, metaRemedyKits, strings.Join(kits, ","))
 			}
-			e.recordAudit(ctx, entry, toolerr.ClassPolicy)
+			record(toolerr.ClassPolicy)
 			msg := "Gate rejected (pre-execution): " + err.Error()
 			if remedy != "" {
 				msg = strings.TrimSuffix(msg, ".") + "." + remedy
@@ -433,6 +450,13 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 		}
 		if len(pre.Modifications) > 0 {
 			entry.Modifications = append(entry.Modifications, pre.Modifications...)
+			if builtin != nil {
+				// What the entry says about the call holds for the
+				// arguments the tool gets.
+				shown := entry.Params
+				auditParams(&entry, builtin, req.Params)
+				entry.Params = shown
+			}
 		}
 		if len(pre.Skipped) > 0 {
 			addMetadata(&entry, metaGateSkipped, strings.Join(pre.Skipped, ","))
@@ -455,7 +479,13 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 	// names the trace ID of the call it belongs to.
 	execCtx = toolerr.WithTraceID(execCtx, traceID)
 
-	result, err := e.backend.Execute(execCtx, req.ToolName, req.Params)
+	var result *backend.ToolResult
+	var err error
+	if builtin != nil {
+		result, err = builtin.Run(execCtx, req.Params)
+	} else {
+		result, err = e.backend.Execute(execCtx, req.ToolName, req.Params)
+	}
 	if err != nil {
 		// A transport error can carry the request URL, and with it a
 		// query-injected credential; never let that reach the audit log or
@@ -466,9 +496,9 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 		entry.Status = statusError
 		entry.Error = err.Error()
 		class := backend.ErrorClass(err)
-		e.recordAudit(ctx, entry, class)
+		record(class)
 		failure := callFailure(traceID, fmt.Errorf("backend execution failed for %s: %w", req.ToolName, err))
-		failure.SetupHelp = e.setupHelp(entry.Backend, class)
+		failure.SetupHelp = e.setupHelp(routed, class)
 		return nil, failure
 	}
 	if result != nil && result.IsError {
@@ -482,7 +512,11 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 			addMetadata(&entry, backend.MetadataKeyAccount, account)
 		}
 	}
-	if contentJSON, err := json.Marshal(result.Content); err == nil {
+	if builtin != nil {
+		// The answer of a built-in tool may hold a credential of the
+		// caller, such as an upload URL.
+		e.logger.DebugContext(ctx, "built-in tool complete", "tool", req.ToolName, "isError", result.IsError)
+	} else if contentJSON, err := json.Marshal(result.Content); err == nil {
 		e.logger.DebugContext(ctx, "backend execution complete",
 			"tool", req.ToolName,
 			"isError", result.IsError,
@@ -513,7 +547,7 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 			entry.DurationMs = time.Since(start).Milliseconds()
 			entry.Status = statusDenied
 			entry.Error = fmt.Sprintf("gate rejected (post-execution): %v", err)
-			e.recordAudit(ctx, entry, toolerr.ClassPolicy)
+			record(toolerr.ClassPolicy)
 			return backend.RefusalResult(toolerr.CodeGateRejected, traceID,
 				fmt.Sprintf("Gate rejected (post-execution): %s", err)), nil
 		}
@@ -541,12 +575,12 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 	} else {
 		entry.Status = statusSuccess
 	}
-	e.recordAudit(ctx, entry, class)
+	record(class)
 	// A credential the calling user has to store themselves is no matter of
 	// the setup, and the result says already what to do.
 	code, _ := result.Metadata[backend.MetadataKeyErrorCode].(string)
 	if result.IsError && !toolerr.IsUserCredentialCode(code) {
-		result.SetupHelp = e.setupHelp(entry.Backend, class)
+		result.SetupHelp = e.setupHelp(routed, class)
 	}
 
 	e.logger.InfoContext(ctx, "tool execution complete",
@@ -592,7 +626,7 @@ func (e *Executor) CheckChild(ctx context.Context, toolName string, params map[s
 	holding := e.heldKits(ctx, uc)
 	var kit string
 	if e.authorizer != nil {
-		authzReq := e.authzRequest(uc, toolName, toolAccess, holding)
+		authzReq := authzRequest(uc, toolName, e.routedBackend(toolName), toolAccess, holding)
 		allowed, err := e.authorizer.Check(ctx, authzReq)
 		if err != nil {
 			return toolerr.WithClass(toolerr.ClassPolicy, fmt.Errorf("authz check failed for child tool %s: %w", toolName, err))
@@ -630,14 +664,15 @@ func (e *Executor) CheckChild(ctx context.Context, toolName string, params map[s
 	return nil
 }
 
-// recordAudit persists an audit entry, logging any store errors, and counts
+// recordCall persists an audit entry, logging any store errors, and counts
 // the call. class is the class of the failure the entry is about, "" for a
-// success or a failure that fits none.
+// success or a failure that fits none. A call of a built-in tool is counted
+// as such: it says nothing about a backend.
 // By design, audit recording failures do not block the tool response — availability
 // is prioritized over auditability. The error is logged so operators can detect
 // audit store issues. For strict audit requirements, configure an external audit
 // pipeline or monitor for these log entries.
-func (e *Executor) recordAudit(ctx context.Context, entry audit.AuditEntry, class toolerr.Class) {
+func (e *Executor) recordCall(ctx context.Context, entry audit.AuditEntry, class toolerr.Class, builtin bool) {
 	if e.audit != nil {
 		if err := e.audit.Record(ctx, entry); err != nil {
 			e.logger.ErrorContext(ctx, "failed to record audit entry",
@@ -648,14 +683,15 @@ func (e *Executor) recordAudit(ctx context.Context, entry audit.AuditEntry, clas
 		}
 	}
 	success := entry.Status == statusSuccess
-	if e.telemetry != nil && entry.Backend != "" {
+	ofBackend := entry.Backend != "" && !builtin
+	if e.telemetry != nil && ofBackend {
 		if success {
 			e.telemetry.RecordCall(entry.Backend, true)
 		} else {
 			e.telemetry.RecordFailure(entry.Backend, class)
 		}
 	}
-	if e.watcher != nil && entry.Backend != "" {
+	if e.watcher != nil && ofBackend {
 		e.watcher.CallEnded(entry.Backend, success, class)
 	}
 	// Prometheus metric — recorded here (rather than at the MCP handler) so that
@@ -666,9 +702,13 @@ func (e *Executor) recordAudit(ctx context.Context, entry audit.AuditEntry, clas
 	if e.metrics != nil {
 		backendLabel := entry.Backend
 		toolLabel := strings.TrimPrefix(entry.Tool, entry.Backend+"_")
+		if builtin {
+			backendLabel, toolLabel = MetricsBackendBuiltin, entry.Tool
+		} else if _, listed := e.lookupTool(entry.Tool); !listed {
+			toolLabel = metrics.UnlistedTool
+		}
 		if backendLabel == "" {
 			backendLabel = "unknown"
-			toolLabel = entry.Tool
 		}
 		e.metrics.RecordToolCall(
 			backendLabel,
@@ -772,9 +812,9 @@ func (e *Executor) routedBackend(toolName string) string {
 }
 
 // authzRequest describes a call for the authorizer, with the backend the call
-// is routed to. Without a resolver the backend stays empty, so grants on a
-// backend do not apply.
-func (e *Executor) authzRequest(uc *userctx.UserContext, toolName, toolAccess string, h held) authz.Request {
+// is routed to. For a tool without one, or without a resolver, it is empty,
+// so grants on a backend do not apply.
+func authzRequest(uc *userctx.UserContext, toolName, backendName, toolAccess string, h held) authz.Request {
 	return authz.Request{
 		UserID:    uc.UserID,
 		CompanyID: uc.CompanyID,
@@ -783,7 +823,7 @@ func (e *Executor) authzRequest(uc *userctx.UserContext, toolName, toolAccess st
 		Kits:      h.kits,
 		KitParts:  h.parts,
 		Tool:      toolName,
-		Backend:   e.routedBackend(toolName),
+		Backend:   backendName,
 		Access:    toolAccess,
 	}
 }
@@ -794,13 +834,16 @@ func (e *Executor) authzRequest(uc *userctx.UserContext, toolName, toolAccess st
 // does not own the tool — gate policies and audit entries treat empty as
 // unclassified.
 func (e *Executor) lookupToolAccess(toolName string) string {
+	desc, _ := e.lookupTool(toolName)
+	return desc.Access
+}
+
+// lookupTool returns the descriptor of a tool, and whether a backend lists
+// one with this name.
+func (e *Executor) lookupTool(toolName string) (backend.ToolDescriptor, bool) {
 	lookup, ok := e.backend.(backend.ToolMetadataLookup)
 	if !ok {
-		return ""
+		return backend.ToolDescriptor{}, false
 	}
-	desc, found := lookup.LookupTool(toolName)
-	if !found {
-		return ""
-	}
-	return desc.Access
+	return lookup.LookupTool(toolName)
 }

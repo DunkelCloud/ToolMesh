@@ -46,6 +46,7 @@ type codeRun struct {
 	throws bool // on_error "throw"
 
 	calls    int   // tool calls so far
+	lookups  int   // calls of discover and describe so far
 	argBytes int64 // bytes of the arguments of the calls so far
 	results  []any
 	console  int // lines the script logged
@@ -431,16 +432,43 @@ func (c *codeRun) metaTool(mn string, mfn metaTool, params map[string]any) codeR
 	return codeReply{Kind: replyValue, Value: resultValue(result)}
 }
 
+// lookup admits a call of discover or describe and reads its arguments into
+// req. The answer is the reason when it does not.
+func (c *codeRun) lookup(name string, args json.RawMessage, req any) (refused *codeReply) {
+	refuse := func(reason string) *codeReply {
+		reply := errorReply("toolmesh." + name + ": " + reason)
+		return &reply
+	}
+	if !c.cleared() {
+		return refuse("the call could not be read")
+	}
+	c.lookups++
+	switch {
+	case c.lookups > maxCodeLookups:
+		return refuse(fmt.Sprintf("a script may call discover and describe %d times together", maxCodeLookups))
+	case c.ctx.Err() != nil:
+		return refuse(c.ctx.Err().Error())
+	case len(args) > maxLookupArgBytes:
+		return refuse(fmt.Sprintf("the argument is too long, at most %d bytes are allowed", maxDiscoverQueryBytes))
+	case json.Unmarshal(args, req) != nil:
+		return refuse("the call could not be read")
+	}
+	return nil
+}
+
 // discover answers toolmesh.discover(query, limit?): a BM25 search over the
 // run's tool set, without a backend round trip.
 func (c *codeRun) discover(args json.RawMessage) codeReply {
 	var req codeDiscover
-	if !c.cleared() || json.Unmarshal(args, &req) != nil {
-		return errorReply("toolmesh.discover: the call could not be read")
+	if refused := c.lookup("discover", args, &req); refused != nil {
+		return *refused
 	}
 	query := strings.TrimSpace(req.Query)
 	if query == "" || query == "undefined" {
 		return errorReply("toolmesh.discover: pass a non-empty free-text query, e.g. toolmesh.discover(\"dns record\")")
+	}
+	if len(query) > maxDiscoverQueryBytes {
+		return errorReply(fmt.Sprintf("toolmesh.discover: the query has %d bytes, at most %d are allowed: a few words that describe the tool are enough", len(query), maxDiscoverQueryBytes))
 	}
 	limit := int64(discoverQueryLimit)
 	if req.Limit > 0 {
@@ -473,8 +501,8 @@ func (c *codeRun) discover(args json.RawMessage) codeReply {
 // describe answers toolmesh.describe(name) from the run's tool set.
 func (c *codeRun) describe(args json.RawMessage) codeReply {
 	var req codeDescribe
-	if !c.cleared() || json.Unmarshal(args, &req) != nil {
-		return errorReply("toolmesh.describe: the call could not be read")
+	if refused := c.lookup("describe", args, &req); refused != nil {
+		return *refused
 	}
 	name := req.Name
 	d, ok := c.view.descBySanitized[name]

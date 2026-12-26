@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -684,7 +685,7 @@ func TestRestAuth_RedactEchoedCredentialsXML(t *testing.T) {
 	tests := []struct {
 		name, quoted string
 	}{
-		{"character references", strings.NewReplacer("+", "&#43;", "/", "&#x2F;").Replace(sigV4TestToken)},
+		{"a letter as a character reference", "&#" + strconv.Itoa(int(sigV4TestToken[0])) + ";" + sigV4TestToken[1:]},
 		{"split by a CDATA section", sigV4TestToken[:plus] + "<![CDATA[" + sigV4TestToken[plus:slash] + "]]>" + sigV4TestToken[slash:]},
 		{"split by a comment", sigV4TestToken[:slash] + "<!-- -->" + sigV4TestToken[slash:]},
 		{"split by a child element", sigV4TestToken[:slash] + "<b/>" + sigV4TestToken[slash:]},
@@ -739,10 +740,12 @@ func TestRestAuth_RedactEchoedCredentialsXML(t *testing.T) {
 	if string(got) != string(cut) || replaced || convErr == nil {
 		t.Errorf("cut answer: got %s (replaced %v, err %v), want it unchanged with an error", got, replaced, convErr)
 	}
-	// A successful answer and another auth type are not searched, whole or
-	// cut: nothing was looked for, so there is no error either.
+	// A successful answer is not converted for the search (the result made
+	// of it is searched), and the answer to a request without credentials is
+	// not searched, whole or cut: so there is no error either.
 	ok := &http.Response{StatusCode: http.StatusOK, Request: req}
-	bearer := NewRestAuth(AuthConfig{Type: authTypeBearer, Credential: "c"}, svBucketHost, sigV4Store{}, slog.Default())
+	plainReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, svBucketHost+"/", nil)
+	plainResp := &http.Response{StatusCode: http.StatusForbidden, Request: plainReq}
 	unsearched := []struct {
 		name string
 		auth *RestAuth
@@ -751,8 +754,8 @@ func TestRestAuth_RedactEchoedCredentialsXML(t *testing.T) {
 	}{
 		{"a 200 answer", auth, ok, hidden},
 		{"a cut 200 answer", auth, ok, cut},
-		{"another auth type", bearer, resp, hidden},
-		{"another auth type, cut", bearer, resp, cut},
+		{"no credentials", auth, plainResp, hidden},
+		{"no credentials, cut", auth, plainResp, cut},
 	}
 	for _, tt := range unsearched {
 		got, replaced, convErr := tt.auth.RedactEchoedCredentialsXML(tt.resp, tt.body, XMLOptions{})

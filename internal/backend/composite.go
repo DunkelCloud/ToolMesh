@@ -648,17 +648,17 @@ func (c *CompositeBackend) LookupTool(toolName string) (ToolDescriptor, bool) {
 // owns toolName, with the same longest-prefix rule as Execute. Backends that
 // do not implement ParamValidator, and names no backend owns, yield params
 // unchanged.
-func (c *CompositeBackend) ValidateToolParams(toolName string, params map[string]any) (map[string]any, error) {
+func (c *CompositeBackend) ValidateToolParams(ctx context.Context, toolName string, params map[string]any) (map[string]any, error) {
 	s := c.state.Load()
 	if match, ok := c.longestPrefix(toolName, s); ok && match.isNamed {
 		if pv, ok := match.backend.(ParamValidator); ok {
-			return pv.ValidateToolParams(strings.TrimPrefix(toolName, match.name+"_"), params)
+			return pv.ValidateToolParams(ctx, strings.TrimPrefix(toolName, match.name+"_"), params)
 		}
 		return params, nil
 	}
 	for _, b := range s.passthroughs {
 		if pv, ok := b.(ParamValidator); ok {
-			out, err := pv.ValidateToolParams(toolName, params)
+			out, err := pv.ValidateToolParams(ctx, toolName, params)
 			if err != nil {
 				return nil, err
 			}

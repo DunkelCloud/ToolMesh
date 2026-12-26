@@ -278,30 +278,6 @@ func TestEmbedded_ModelChangeWritesNewModel(t *testing.T) {
 	}
 }
 
-func TestHasPriorState(t *testing.T) {
-	dir := t.TempDir()
-	if HasPriorState(dir) {
-		t.Error("empty dir reported as prior state")
-	}
-	if HasPriorState(filepath.Join(dir, "missing")) {
-		t.Error("missing dir reported as prior state")
-	}
-	for _, name := range []string{DBFileName, DBFileName + "-wal", DBFileName + "-shm"} {
-		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if HasPriorState(dir) {
-		t.Error("authz database files reported as prior state")
-	}
-	if err := os.Mkdir(filepath.Join(dir, "blobs"), 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if !HasPriorState(dir) {
-		t.Error("blobs dir not reported as prior state")
-	}
-}
-
 func TestEscapeID(t *testing.T) {
 	tests := map[string]string{
 		"github_list":     "github_list",

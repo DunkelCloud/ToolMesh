@@ -49,6 +49,9 @@ func init() {
 	})
 }
 
+// DBFileName is the database a SQLiteStore keeps in the data directory.
+const DBFileName = "audit.db"
+
 // SQLiteStore implements AuditStore using an append-only SQLite database.
 type SQLiteStore struct {
 	db            *sql.DB
@@ -59,7 +62,7 @@ type SQLiteStore struct {
 // NewSQLiteStore creates a new SQLiteStore, initializes the schema, and starts
 // background cleanup of expired entries.
 func NewSQLiteStore(dataDir string, retentionDays int) (*SQLiteStore, error) {
-	dbPath := filepath.Join(dataDir, "audit.db")
+	dbPath := filepath.Join(dataDir, DBFileName)
 	db, err := sql.Open("sqlite", dbPath+"?_journal_mode=WAL&_busy_timeout=5000")
 	if err != nil {
 		return nil, fmt.Errorf("audit sqlite: open %s: %w", dbPath, err)

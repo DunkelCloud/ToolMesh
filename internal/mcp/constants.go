@@ -14,6 +14,8 @@
 
 package mcp
 
+import "github.com/DunkelCloud/ToolMesh/internal/executor"
+
 // maxJSCallStackDepth bounds the code-mode goja runtime call stack so
 // unbounded JS recursion throws a catchable RangeError rather than growing
 // the runtime stack toward an out-of-memory condition.
@@ -66,7 +68,7 @@ const (
 
 	// Backend labels of the metrics for calls no backend owns: the built-in
 	// tools, and a tool no backend claims (the executor's label for it).
-	metricsBackendBuiltin = "builtin"
+	metricsBackendBuiltin = executor.MetricsBackendBuiltin
 	metricsBackendUnknown = "unknown"
 
 	// logKeyCredential says what an unauthorized request carried: nothing,

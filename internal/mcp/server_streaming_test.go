@@ -59,7 +59,7 @@ func extractSSEData(t *testing.T, body string) string {
 func TestServer_MCP_ToolsCall_SSE(t *testing.T) {
 	_, mux := newTestServer(t, &config.Config{APIKey: testAPIKey})
 
-	body := `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"test:tool","arguments":{}}}`
+	body := `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"test_tool","arguments":{}}}`
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/mcp", strings.NewReader(body))
 	authorize(req)
 	req.Header.Set("Content-Type", "application/json")
@@ -146,7 +146,7 @@ func TestServer_MCP_ExecuteCode_PromiseSettledByTheScript(t *testing.T) {
 func TestServer_MCP_ToolsCall_JSONFallback(t *testing.T) {
 	_, mux := newTestServer(t, &config.Config{APIKey: testAPIKey})
 
-	body := `{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"test:tool","arguments":{}}}`
+	body := `{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"test_tool","arguments":{}}}`
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/mcp", strings.NewReader(body))
 	authorize(req)
 	req.Header.Set("Content-Type", "application/json")
@@ -187,7 +187,7 @@ func TestServer_MCP_ToolsCall_SSEPanic(t *testing.T) {
 	mux := http.NewServeMux()
 	srv.SetupRoutes(mux)
 
-	body := `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"test:tool","arguments":{}}}`
+	body := `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"test_tool","arguments":{}}}`
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/mcp", strings.NewReader(body))
 	authorize(req)
 	req.Header.Set("Content-Type", "application/json")

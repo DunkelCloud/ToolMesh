@@ -228,7 +228,9 @@ func TestTellMeMyRights_PreflightAllowed(t *testing.T) {
 // TestTellMeMyRights_PreflightBuiltinTools checks that a built-in tool the
 // handler offers is allowed even to a caller that may call no backend tool,
 // as HandleToolCall dispatches it without the executor, and that a built-in
-// tool it does not offer reads like a name no tool has.
+// tool it does not offer reads like a name no tool has. The tools of the
+// file broker need a grant (see TestFileTools_Rights), so this caller sees
+// them as unknown in any case.
 func TestTellMeMyRights_PreflightBuiltinTools(t *testing.T) {
 	always := []string{toolDiscoverTools, toolExecuteCode, toolTellMeMyRights}
 	tests := []struct {
@@ -241,10 +243,10 @@ func TestTellMeMyRights_PreflightBuiltinTools(t *testing.T) {
 	}{
 		{
 			name: "everything offered", blob: true, grants: true, debug: true,
-			allowed: append(slices.Clone(always), toolUploadFile, toolCreateUploadURL, toolRequestGrant, toolDebugEcho, toolDebugGenerate),
+			allowed: append(slices.Clone(always), toolRequestGrant, toolDebugEcho, toolDebugGenerate),
 		},
 		{name: "nothing optional offered", allowed: always},
-		{name: "file broker only", blob: true, allowed: append(slices.Clone(always), toolUploadFile, toolCreateUploadURL)},
+		{name: "file broker only", blob: true, allowed: always},
 		{name: "grant service without kits", grants: true, noKits: true, allowed: always},
 		{name: "debug tools only", debug: true, allowed: append(slices.Clone(always), toolDebugEcho, toolDebugGenerate)},
 	}

@@ -13,6 +13,46 @@ for the full narrative and details.
 
 ### Security
 
+- Policies and the audit log see the value a `tm-blob://` handle with
+  `#base64` or `#dataurl` stands for, not the handle: ToolMesh puts it into
+  the arguments before the argument check and the pre-execution gate. For a
+  value longer than 4 KiB they see the handle with the size and SHA-256 of
+  the file, and the request carries exactly that file. In path, query and
+  header parameters these two formats are refused now, and the handles of
+  one call together may expand to 50 MB or the tool's `max_body_size`. See
+  [File handles in tool arguments](docs/configuration.md#file-handles-in-tool-arguments).
+- **Behavior change:** `upload_file` and `create_upload_url` go through
+  authorization, the gate policies and the audit trail like the tools of a
+  backend. Both count as `access: write` and belong to no backend: callers
+  with `all_tools`, `access: [write]` or a grant that names the tools may
+  call them, others may not any more, such as plan `free` of the preset
+  `team` or a caller whose grants only list backends. The audit entry of
+  `upload_file` names the host of the URL and leaves its query out. See
+  [Rights of the file tools](docs/configuration.md#rights-of-the-file-tools).
+- A credential that an API quotes in its answer no longer reaches the
+  caller: ToolMesh replaces what it sent with the call by `[REDACTED]` in
+  results, error texts and metadata, for every `auth.type` and every status,
+  not only a `sigv4` session token in an error answer. Downloaded files stay
+  as sent. See
+  [Requests to REST backends](docs/configuration.md#requests-to-rest-backends).
+- What a caller can make ToolMesh keep and search is bounded: a tool name in
+  `tools/call` has the form the MCP specification gives it (at most 128
+  characters of `A-Z a-z 0-9 _ - .`) or is refused, a name no backend lists
+  is counted in the metrics under `tool="unlisted"`, and a discovery query
+  has at most 500 bytes. An `execute_code` script may call
+  `toolmesh.discover()` and `toolmesh.describe()` 100 times together, and a
+  search ends with the run.
+- An installation counts as upgraded from a version without authorization,
+  and gets the preset `open`, only when the data directory holds
+  `oauth-state.json` or `audit.db` of an earlier run (or
+  `OPENFGA_MODE=bypass` is set). Until now any file there counted, also one
+  that a first start left which ended early by a mistake in the
+  configuration. If ToolMesh reports at the start that authorization keeps
+  every tool open and the installation was never upgraded, set
+  `TOOLMESH_AUTHZ_PRESET`. An upgraded installation with neither file (API
+  keys only, audit trail in the log) starts with the default preset now;
+  `TOOLMESH_AUTHZ_PRESET=open` keeps every tool open to every caller. See
+  [Upgrading](docs/configuration.md#upgrading-an-installation-that-ran-without-authorization).
 - A DADL that lists `redact` in `requires.features` is no longer loaded when
   its masking may not take effect as written: with an unknown key in a
   `response` block, such as a misspelled `redact`, with `redact` at a place

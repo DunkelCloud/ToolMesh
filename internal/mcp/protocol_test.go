@@ -875,3 +875,55 @@ func TestSDKClient_BothGenerations(t *testing.T) {
 		})
 	}
 }
+
+// TestToolsCall_NameForm pins that a tool name is bounded before it reaches
+// the audit trail, the log and the metrics: 128 bytes of the characters the
+// MCP specification allows, unless a backend lists the name.
+func TestToolsCall_NameForm(t *testing.T) {
+	mux, cb, _ := newProtocolTestServer(t, &config.Config{APIKey: testAPIKey})
+	for _, tc := range []struct {
+		name string
+		ok   bool
+	}{
+		{testCountedTool, true},
+		{"a-b.c_D9", true},
+		{strings.Repeat("a", 128), true},
+		{strings.Repeat("a", 129), false},
+		{"", false},
+		{"a b", false},
+		{"a/b", false},
+		{"\u00e4", false},
+		{"a\\nb", false},
+	} {
+		before := cb.calls.Load()
+		body := postToolCall(t, mux, tc.name, `{}`).Body.String()
+		if called := cb.calls.Load() > before; called != tc.ok || strings.Contains(body, "Invalid tool name") == tc.ok {
+			t.Errorf("name %.20q (%d bytes): called = %v, want %v: %.200s", tc.name, len(tc.name), called, tc.ok, body)
+		}
+	}
+	if !validToolName(testCountedTool) || !(&Handler{backend: &listsAll{}}).listsTool("search/v2") {
+		t.Error("the name of a tool a backend lists is refused")
+	}
+}
+
+// listsAll is a backend that lists every name.
+type listsAll struct{ countingBackend }
+
+// LookupTool implements backend.ToolMetadataLookup.
+func (*listsAll) LookupTool(name string) (backend.ToolDescriptor, bool) {
+	return backend.ToolDescriptor{Name: name}, true
+}
+
+// TestDiscoverTools_LongArguments pins the bounds of discover_tools.
+func TestDiscoverTools_LongArguments(t *testing.T) {
+	cb := &countingBackend{}
+	h := NewHandler(nil, cb, nil, "", nil, newQuietMCPLogger(), false)
+	for arg, limit := range map[string]int{argNameQuery: maxDiscoverQueryBytes, argNamePattern: maxDiscoverPatternBytes} {
+		for _, n := range []int{limit, limit + 1} {
+			failed, text := callTool(t, h, t.Context(), toolDiscoverTools, map[string]any{arg: strings.Repeat("x", n)})
+			if failed != (n > limit) {
+				t.Errorf("%s of %d bytes: failed = %v: %.200s", arg, n, failed, text)
+			}
+		}
+	}
+}

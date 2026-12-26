@@ -325,7 +325,7 @@ func (a *SSHAdapter) BackendSummaries() []BackendInfo {
 // a call against the command's parameters and their limits and returns them
 // with defaults filled in, so that a gate policy sees the values the command
 // line is built from.
-func (a *SSHAdapter) ValidateToolParams(toolName string, params map[string]any) (map[string]any, error) {
+func (a *SSHAdapter) ValidateToolParams(_ context.Context, toolName string, params map[string]any) (map[string]any, error) {
 	t, ok := a.tool(toolName)
 	if !ok {
 		return params, nil

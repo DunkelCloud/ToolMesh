@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"net/http"
 	"net/url"
@@ -28,6 +29,8 @@ import (
 
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
 	"github.com/DunkelCloud/ToolMesh/internal/blob"
+	"github.com/DunkelCloud/ToolMesh/internal/executor"
+	"github.com/DunkelCloud/ToolMesh/internal/urlredact"
 	"github.com/DunkelCloud/ToolMesh/internal/userctx"
 )
 
@@ -62,13 +65,95 @@ func (h *Handler) SetBlobStore(store *blob.Store, limits blob.UploadLimits) {
 	// Reachable from execute_code too, for clients that keep the tool list
 	// they read before this server offered the tool.
 	if store != nil && h.codeRunner != nil && h.codeRunner.metaTools != nil {
-		h.codeRunner.metaTools[toolCreateUploadURL] = h.codeModeMetaTool(toolCreateUploadURL, h.handleCreateUploadURL)
+		h.codeRunner.metaTools[toolCreateUploadURL] = func(ctx context.Context, params map[string]any) *backend.ToolResult {
+			res, err := h.callFileTool(ctx, toolCreateUploadURL, params)
+			if err != nil {
+				return createUploadURLError(err.Error())
+			}
+			return res
+		}
 	}
+}
+
+// accessFileTools is the access classification of the file broker's tools:
+// they store a file, and upload_file requests a URL of the caller's choice.
+const accessFileTools = "write"
+
+// FileToolNames returns the names of the tools that put files into the file
+// broker. They go through authorization, gate policies and audit like the
+// tools of a backend, so grants and policies may name them.
+func FileToolNames() []string { return []string{toolUploadFile, toolCreateUploadURL} }
+
+// fileTool returns the file broker's tool with this name, nil when there is
+// none or when this server has no file broker.
+func (h *Handler) fileTool(name string) *executor.BuiltinTool {
+	if h.blobStore == nil {
+		return nil
+	}
+	switch name {
+	case toolUploadFile:
+		return &executor.BuiltinTool{Name: name, Access: accessFileTools, Run: h.handleUploadFile, Audit: auditUploadFile}
+	case toolCreateUploadURL:
+		return &executor.BuiltinTool{Name: name, Access: accessFileTools, Run: func(ctx context.Context, params map[string]any) (*backend.ToolResult, error) {
+			return h.handleCreateUploadURL(ctx, params), nil
+		}}
+	}
+	return nil
+}
+
+// fileTools describes the file broker's tools this server offers.
+func (h *Handler) fileTools() []backend.ToolDescriptor {
+	var out []backend.ToolDescriptor
+	for _, name := range FileToolNames() {
+		if tool := h.fileTool(name); tool != nil {
+			out = append(out, tool.Descriptor())
+		}
+	}
+	return out
+}
+
+// callFileTool runs a call of one of the file broker's tools through the
+// pipeline of the executor.
+func (h *Handler) callFileTool(ctx context.Context, name string, params map[string]any) (*backend.ToolResult, error) {
+	tool := h.fileTool(name)
+	if tool == nil {
+		return discoverErrorResult(name + ": file broker is not configured on this server"), nil
+	}
+	if h.executor == nil {
+		return nil, fmt.Errorf("%s: this server executes no tools", name)
+	}
+	return h.executor.ExecuteBuiltin(ctx, tool, params)
+}
+
+// metaURLHost is the audit metadata of a call of upload_file that names the
+// host the URL leads to.
+const metaURLHost = "url_host"
+
+// auditUploadFile returns what the audit entry of upload_file shows: the URL
+// without userinfo, query and fragment, which often hold a credential, such
+// as the signature of a presigned URL, and its host.
+func auditUploadFile(params map[string]any) (shown map[string]any, metadata map[string]string) {
+	raw, ok := params[argNameURL].(string)
+	if !ok {
+		return params, nil
+	}
+	shown = maps.Clone(params)
+	u, err := url.Parse(raw)
+	if err != nil {
+		shown[argNameURL] = "(not a URL)"
+		return shown, nil
+	}
+	short := url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path, RawPath: u.RawPath, Opaque: u.Opaque}
+	shown[argNameURL] = short.String()
+	if u.RawQuery != "" {
+		shown[argNameURL] = short.String() + "?" + redactedMark
+	}
+	return shown, map[string]string{metaURLHost: u.Host}
 }
 
 // handleUploadFile implements the upload_file built-in: fetch the given URL
 // server-side, store the body as a blob, and return the handle plus download
-// URL as JSON text content.
+// URL as JSON text content. It runs behind the checks of callFileTool.
 func (h *Handler) handleUploadFile(ctx context.Context, params map[string]any) (*backend.ToolResult, error) {
 	if h.blobStore == nil {
 		return uploadFileError("file broker is not configured on this server"), nil
@@ -154,7 +239,7 @@ func (h *Handler) handleUploadFile(ctx context.Context, params map[string]any) (
 
 	h.logger.InfoContext(ctx, "upload_file stored blob",
 		"blob_id", id,
-		"source_url", rawURL,
+		"source", urlredact.Origin(rawURL),
 		"size_bytes", size,
 		"content_type", contentType,
 	)
@@ -211,7 +296,7 @@ func uploadFileError(msg string) *backend.ToolResult {
 func uploadFileToolDefinition() ToolDefinition {
 	return ToolDefinition{
 		Name:        toolUploadFile,
-		Description: "Store a file in the ToolMesh file broker by URL and get back a tm-blob:// handle. ToolMesh fetches the URL server-side — the file content never enters the conversation. Use the returned handle in any tool parameter: bare in file_url parameters, or with an explicit format fragment in string parameters — #base64 (raw Base64), #dataurl (data: URL, e.g. for vision/image inputs), #url (HTTP download URL). Fetches are public-only; from private networks POST the file to /files/upload instead.",
+		Description: "Store a file in the ToolMesh file broker by URL and get back a tm-blob:// handle. ToolMesh fetches the URL server-side — the file content never enters the conversation. Use the returned handle in any tool parameter: bare in file_url parameters, or with an explicit format fragment in string parameters — #base64 (raw Base64) and #dataurl (data: URL, e.g. for vision/image inputs) for content in the request body, #url (HTTP download URL) anywhere. Fetches are public-only; from private networks POST the file to /files/upload instead.",
 		InputSchema: map[string]any{
 			contentKeyType: jsonTypeObject,
 			schemaKeyProperties: map[string]any{

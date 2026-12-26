@@ -20,6 +20,7 @@ import (
 	"log/slog"
 
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
+	"github.com/DunkelCloud/ToolMesh/internal/blob"
 )
 
 // Backend implements backend.ToolBackend for a single Unit. Each call to
@@ -34,6 +35,7 @@ type Backend struct {
 	expose       ExposeConfig
 	maxCallDepth int
 	maxAPICalls  int
+	blobs        *blob.Store // resolves tm-blob:// handles in the arguments; nil without a file broker
 	logger       *slog.Logger
 }
 
@@ -118,6 +120,8 @@ func (b *Backend) LookupTool(toolName string) (backend.ToolDescriptor, bool) {
 // without this a unit would silently never promote.
 var _ backend.ToolPromoter = (*Backend)(nil)
 
+var _ backend.ParamValidator = (*Backend)(nil)
+
 // PromotedTools implements backend.ToolPromoter. It returns one Promotion per
 // expose.tools entry that matches a describe()-declared tool, so the MCP
 // handler can advertise those tools at the root in addition to
@@ -152,6 +156,14 @@ func (b *Backend) PromotedTools() []backend.Promotion {
 // reported separately by each sub-backend's Healthy() method (and is exposed
 // through the global health endpoints when sub-backends are visible there).
 func (b *Backend) Healthy(_ context.Context) error { return nil }
+
+// ValidateToolParams implements backend.ParamValidator. A unit declares no
+// parameter types to check, but its script may hand an argument on to a tool
+// that takes tm-blob:// handles. The policies run for the unit's call alone,
+// so what a handle stands for is put in here, where they see it.
+func (b *Backend) ValidateToolParams(ctx context.Context, _ string, params map[string]any) (map[string]any, error) {
+	return backend.ResolveBlobParams(ctx, b.blobs, params)
+}
 
 // Execute invokes the named exported function in the unit's JavaScript
 // module. The function is invoked with a single argument: the params object

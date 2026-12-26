@@ -296,7 +296,8 @@ func formatRemaining(d time.Duration) string {
 // preflight gives the verdict for each named tool and the bundle of kits
 // that covers the escalatable ones. A built-in tool the handler offers is
 // allowed: HandleToolCall dispatches it itself, without the authorization
-// and the policies of the executor. all are the tools a sandbox name
+// and the policies of the executor. The tools of the file broker are the
+// exception: they get a verdict like the tool of a backend. all are the tools a sandbox name
 // reaches, by which a name is resolved. Two kinds of name are no sandbox
 // names and are resolved in listed, every tool the backends list, to the
 // tool a direct call reaches, whether a sandbox name reaches it or not: a
@@ -324,6 +325,11 @@ func (h *Handler) preflight(ctx context.Context, uc *userctx.UserContext, all, l
 		name := h.resolveAlias(n)
 		direct := name != n // a name that is no sandbox name
 		direct = direct || name != sanitizeName(name)
+		if tool := h.fileTool(name); tool != nil {
+			at[i] = len(found)
+			found = append(found, tool.Descriptor())
+			continue
+		}
 		if h.offersBuiltinTool(name) {
 			at[i] = builtinTool
 			continue

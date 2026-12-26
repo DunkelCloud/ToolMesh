@@ -323,10 +323,10 @@ func TestRESTAdapter_UserCredentials_Schema(t *testing.T) {
 			}
 		}
 	}
-	if _, err := f.adapter.ValidateToolParams(ucToolList, map[string]any{credentials.AccountParam: ucAccount}); err != nil {
+	if _, err := f.adapter.ValidateToolParams(t.Context(), ucToolList, map[string]any{credentials.AccountParam: ucAccount}); err != nil {
 		t.Errorf("the argument check refuses the account: %v", err)
 	}
-	if _, err := f.adapter.ValidateToolParams(ucToolList, map[string]any{"acount": ucAccount}); err == nil {
+	if _, err := f.adapter.ValidateToolParams(t.Context(), ucToolList, map[string]any{"acount": ucAccount}); err == nil {
 		t.Error("the argument check accepts an undeclared parameter")
 	}
 	if got := f.adapter.UserCredentials(); len(got) != 1 || got[0].Name != ucCredential {

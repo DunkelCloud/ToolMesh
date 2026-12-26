@@ -300,11 +300,15 @@ func (e *Executor) authzRequests(ctx context.Context, uc *userctx.UserContext, t
 	h := e.heldKits(ctx, uc)
 	reqs := make([]authz.Request, len(tools))
 	for i, t := range tools {
+		if t.Builtin {
+			reqs[i] = authzRequest(uc, t.Name, "", t.Access, h)
+			continue
+		}
 		access := t.Access
 		if access == "" {
 			access = e.lookupToolAccess(t.Name)
 		}
-		reqs[i] = e.authzRequest(uc, t.Name, access, h)
+		reqs[i] = authzRequest(uc, t.Name, e.routedBackend(t.Name), access, h)
 	}
 	return reqs
 }
@@ -471,7 +475,7 @@ func (e *Executor) AuditRightsQuery(ctx context.Context, params map[string]any, 
 		CallerName:  uc.CallerName,
 		CallerClass: uc.CallerClass,
 		Tool:        RightsToolName,
-		Backend:     "toolmesh",
+		Backend:     auditBackendBuiltin,
 		Params:      SanitizeParams(params),
 		DurationMs:  time.Since(start).Milliseconds(),
 		Status:      statusSuccess,

@@ -527,7 +527,7 @@ func TestSSHAdapter_RefusedArguments(t *testing.T) {
 		if result.Metadata[metadataKeyErrorCode] != dadl.ErrCodeInvalidInput {
 			t.Errorf("%s %v: metadata = %v", tt.tool, tt.params, result.Metadata)
 		}
-		if _, err := adapter.ValidateToolParams(tt.tool, tt.params); err == nil {
+		if _, err := adapter.ValidateToolParams(t.Context(), tt.tool, tt.params); err == nil {
 			t.Errorf("%s %v: ValidateToolParams accepted the call", tt.tool, tt.params)
 		}
 	}
@@ -541,7 +541,7 @@ func TestSSHAdapter_RefusedArguments(t *testing.T) {
 
 func TestSSHAdapter_ValidateToolParams(t *testing.T) {
 	_, adapter := sshFixture(t)
-	got, err := adapter.ValidateToolParams(sshToolProbe, map[string]any{sshParamCode: "3"})
+	got, err := adapter.ValidateToolParams(t.Context(), sshToolProbe, map[string]any{sshParamCode: "3"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -550,7 +550,7 @@ func TestSSHAdapter_ValidateToolParams(t *testing.T) {
 	}
 	// A tool of another backend passes unchanged.
 	params := map[string]any{"x": 1}
-	if got, err := adapter.ValidateToolParams("other", params); err != nil || !reflect.DeepEqual(got, params) {
+	if got, err := adapter.ValidateToolParams(t.Context(), "other", params); err != nil || !reflect.DeepEqual(got, params) {
 		t.Errorf("ValidateToolParams of an unknown tool = %v, %v", got, err)
 	}
 }

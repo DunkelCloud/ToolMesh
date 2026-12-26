@@ -20,6 +20,7 @@ package blob
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -65,6 +66,8 @@ type blobEntry struct {
 	Filename    string // original upload filename; empty when none was provided
 	Owner       string // user the blob counts against in the quota; empty for none
 	ExpiresAt   time.Time
+
+	sha256 string // hex digest of the content, set by the first Digest; guarded by Store.mu
 }
 
 // BlobInfo describes a stored blob.
@@ -237,6 +240,49 @@ func (s *Store) Open(id string) (io.ReadCloser, *BlobInfo, error) {
 		return nil, nil, fmt.Errorf("open blob %q: %w", id, err)
 	}
 	return f, entry.info(id), nil
+}
+
+// Digest returns the SHA-256 of a non-expired blob in lower-case hex. The
+// content of a blob never changes, so it is read for this once.
+func (s *Store) Digest(ctx context.Context, id string) (string, error) {
+	s.mu.RLock()
+	entry, ok := s.blobs[id]
+	known := ""
+	if ok {
+		known = entry.sha256
+	}
+	s.mu.RUnlock()
+	if ok && known != "" && !time.Now().After(entry.ExpiresAt) {
+		return known, nil
+	}
+	f, _, err := s.Open(id)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, &ctxReader{ctx: ctx, r: f}); err != nil {
+		return "", fmt.Errorf("read blob %q: %w", id, err)
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	s.mu.Lock()
+	entry.sha256 = sum
+	s.mu.Unlock()
+	return sum, nil
+}
+
+// ctxReader stops reading once its context has ended.
+type ctxReader struct {
+	ctx context.Context //nolint:containedctx // lives as long as one read of one blob
+	r   io.Reader
+}
+
+// Read implements io.Reader.
+func (c *ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
 
 // Delete removes a blob and its on-disk file. Deleting an unknown ID returns

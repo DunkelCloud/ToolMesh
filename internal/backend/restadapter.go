@@ -779,12 +779,17 @@ func (a *RESTAdapter) included(name string) bool {
 // returns them normalized by dadl.NormalizeParams. Names this adapter does
 // not expose yield params unchanged; Execute reports them.
 //
+// The values tm-blob:// handles stand for are put in before the check, so
+// the declared types apply to them and the pre-execution gate, the audit
+// trail and the API get the same value. Content too long to show there
+// appears as a handle with its size and digest (see blobParams).
+//
 // For a backend with user credentials the account label is put into its
 // stored form first, so the pre-execution gate and the backend see the same
 // label, whatever case or padding the caller wrote. The audit entry records
 // the arguments in that form, as the gate saw them, and names the account
 // the call used in its metadata.
-func (a *RESTAdapter) ValidateToolParams(toolName string, params map[string]any) (map[string]any, error) {
+func (a *RESTAdapter) ValidateToolParams(ctx context.Context, toolName string, params map[string]any) (map[string]any, error) {
 	if !a.included(toolName) {
 		return params, nil
 	}
@@ -793,6 +798,10 @@ func (a *RESTAdapter) ValidateToolParams(toolName string, params map[string]any)
 		if params, err = normalizeAccountParam(toolName, params); err != nil {
 			return nil, err
 		}
+	}
+	params, err := a.showBlobParams(ctx, toolName, params)
+	if err != nil {
+		return nil, toolerr.WithClass(toolerr.ClassSchema, err)
 	}
 	var declared map[string]dadl.ParamDef
 	if comp, ok := a.spec.Backend.Composites[toolName]; ok {
@@ -818,7 +827,72 @@ func (a *RESTAdapter) ValidateToolParams(toolName string, params map[string]any)
 // The account is resolved here, once, before anything is built or sent:
 // every request of the call, the child calls of a composite included, uses
 // that account, and the result names it in its metadata.
+//
+// Credentials that the requests of the call sent and the API quotes back do
+// not reach the caller. The answers are searched as they come in, and the
+// result once more: reading an answer as JSON or XML may decode a form of a
+// credential that the search of the answer did not see. A file that a binary
+// tool downloads is stored as the API sent it.
 func (a *RESTAdapter) Execute(ctx context.Context, toolName string, params map[string]any) (*ToolResult, error) {
+	ctx, sent := dadl.WithSentCredentials(ctx)
+	result, err := a.executeForAccount(ctx, toolName, params)
+	redactSentCredentials(result, sent)
+	if err != nil {
+		if text := err.Error(); sent.RedactString(text) != text {
+			err = &redactedError{text: sent.RedactString(text), err: err}
+		}
+	}
+	return result, err
+}
+
+// redactedError is an error whose text was redacted. It still unwraps to the
+// error it stands for, which gives the failure its class.
+type redactedError struct {
+	text string
+	err  error
+}
+
+// Error implements error.
+func (e *redactedError) Error() string { return e.text }
+
+// Unwrap returns the error the text was taken from.
+func (e *redactedError) Unwrap() error { return e.err }
+
+// redactSentCredentials replaces the credentials of the call's requests in
+// every text of result.
+func redactSentCredentials(result *ToolResult, sent *dadl.SentCredentials) {
+	if result == nil {
+		return
+	}
+	for i, item := range result.Content {
+		result.Content[i] = redactSentIn(item, sent)
+	}
+	for key, value := range result.Metadata {
+		result.Metadata[key] = redactSentIn(value, sent)
+	}
+}
+
+// redactSentIn replaces credentials in the strings of a JSON-like value, in
+// place where v is a map or a slice.
+func redactSentIn(v any, sent *dadl.SentCredentials) any {
+	switch val := v.(type) {
+	case string:
+		return sent.RedactString(val)
+	case map[string]any:
+		for key, child := range val {
+			val[key] = redactSentIn(child, sent)
+		}
+	case []any:
+		for i, child := range val {
+			val[i] = redactSentIn(child, sent)
+		}
+	}
+	return v
+}
+
+// executeForAccount is Execute without the search for credentials in the
+// result.
+func (a *RESTAdapter) executeForAccount(ctx context.Context, toolName string, params map[string]any) (*ToolResult, error) {
 	account := ""
 	if a.userAccounts != nil {
 		var err error
@@ -902,6 +976,20 @@ func (a *RESTAdapter) execute(ctx context.Context, toolName string, params map[s
 		return nil, fmt.Errorf("tool %q not found in REST backend %q", toolName, a.spec.Backend.Name)
 	}
 
+	// Put in what the tm-blob:// handles that are left stand for (DADL spec
+	// §6.2.4). Those of up to maxShownBlobValue were put in before the
+	// pre-execution gate (ValidateToolParams). file_url parameters keep
+	// their bare handles: the file_url pipeline streams those directly from
+	// the store.
+	params, err := a.substituteBlobHandles(ctx, &tool, params)
+	if err != nil {
+		return &ToolResult{
+			Content:      []any{textContent(fmt.Sprintf("Error: %s", err))},
+			IsError:      true,
+			FailureClass: toolerr.ClassSchema,
+		}, nil
+	}
+
 	// Validate the call against the declared parameters (DADL spec §6.1)
 	// before anything else touches them. Request building only ever reads
 	// declared parameters, so without this an undeclared argument is dropped
@@ -911,18 +999,6 @@ func (a *RESTAdapter) execute(ctx context.Context, toolName string, params map[s
 	// misleading answer.
 	if err := dadl.ValidateParams(toolName, tool.Params, params); err != nil {
 		return a.paramErrorResult(ctx, toolName, err), nil
-	}
-
-	// Materialize tm-blob:// handles in string parameters before any request
-	// building (DADL spec §6.2.4). file_url parameters keep their bare
-	// handles — the file_url pipeline streams those directly from the store.
-	params, err := a.substituteBlobHandles(&tool, params)
-	if err != nil {
-		return &ToolResult{
-			Content:      []any{textContent(fmt.Sprintf("Error: %s", err))},
-			IsError:      true,
-			FailureClass: toolerr.ClassSchema,
-		}, nil
 	}
 
 	a.logger.InfoContext(ctx, "executing REST tool",
@@ -1304,9 +1380,12 @@ func (a *RESTAdapter) doRequest(ctx context.Context, tool *dadl.ToolDef, params 
 	if int64(len(body)) > limit {
 		return nil, nil, a.responseTooLarge(ctx, tool, resp, int64(len(body)), limit, binaryResp)
 	}
-	// An API may quote a credential of the request in its answer (S3 quotes
-	// the session token in some error answers); it never reaches the caller.
-	body = a.redactEchoed(tool, resp, body)
+	// An API may quote a credential of the request in its answer, such as in
+	// a link built from the request URL; it never reaches the caller. A file
+	// is stored as it came: a changed byte would make it a corrupt download.
+	if !binaryResp || resp.StatusCode >= http.StatusMultipleChoices {
+		body = a.redactEchoed(tool, resp, body)
+	}
 
 	return resp, body, nil
 }
@@ -2224,6 +2303,22 @@ func (a *RESTAdapter) apiErrorResultNote(err error, note string) *ToolResult {
 	return result
 }
 
+// childFailure is the error a script gets for an api.* call of a composite
+// that ended with an error result.
+func childFailure(toolName string, result *ToolResult) error {
+	class := ResultClass(result)
+	// Surface the §8.2 structured error so the sandbox can expose
+	// e.code / e.http_status / e.provider_code to composite code.
+	if apiErr := apiErrorFromMetadata(result); apiErr != nil {
+		return toolerr.WithClass(class, apiErr)
+	}
+	// No API answer behind the result: keep the code it carries (timeout, or
+	// none).
+	failure := ToolErrorOf(result)
+	failure.Message = fmt.Sprintf("tool %s returned error: %v", toolName, result.Content)
+	return toolerr.WithClass(class, failure)
+}
+
 // apiErrorFromMetadata reconstructs the structured §8.2 error from an
 // IsError ToolResult, or nil when the result carries no semantic code or
 // only a code.
@@ -3005,12 +3100,9 @@ func (a *RESTAdapter) executeComposite(ctx context.Context, name string, comp *d
 		// Check the arguments before the guard runs the pre-execution gate,
 		// as the executor does for a direct call. The failure surfaces
 		// exactly as the same check inside Execute would surface it.
-		toolParams, err := a.ValidateToolParams(toolName, toolParams)
+		toolParams, err := a.ValidateToolParams(ctx, toolName, toolParams)
 		if err != nil {
-			if apiErr := apiErrorFromMetadata(a.paramErrorResult(ctx, toolName, err)); apiErr != nil {
-				return nil, apiErr
-			}
-			return nil, err
+			return nil, childFailure(toolName, a.paramErrorResult(ctx, toolName, err))
 		}
 		ref := a.childGuard.Load()
 		if ref == nil {
@@ -3026,17 +3118,7 @@ func (a *RESTAdapter) executeComposite(ctx context.Context, name string, comp *d
 			return nil, err
 		}
 		if result.IsError {
-			class := ResultClass(result)
-			// Surface the §8.2 structured error so the sandbox can expose
-			// e.code / e.http_status / e.provider_code to composite code.
-			if apiErr := apiErrorFromMetadata(result); apiErr != nil {
-				return nil, toolerr.WithClass(class, apiErr)
-			}
-			// No API answer behind the result: keep the code it carries
-			// (timeout, or none).
-			failure := ToolErrorOf(result)
-			failure.Message = fmt.Sprintf("tool %s returned error: %v", toolName, result.Content)
-			return nil, toolerr.WithClass(class, failure)
+			return nil, childFailure(toolName, result)
 		}
 		return extractToolResultContent(result), nil
 	}

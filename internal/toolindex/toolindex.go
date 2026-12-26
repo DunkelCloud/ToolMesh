@@ -20,6 +20,7 @@
 package toolindex
 
 import (
+	"context"
 	"math"
 	"sort"
 	"strings"
@@ -117,9 +118,11 @@ func (ix *Index) Len() int {
 
 // Search returns the topK docs ranked by BM25 relevance to the free-text
 // query. Docs matching no query term are omitted. topK <= 0 returns all
-// matching docs. Ties are broken by name for deterministic output.
-func (ix *Index) Search(query string, topK int) []Result {
-	terms := Tokenize(query)
+// matching docs. Ties are broken by name for deterministic output. A term
+// counts once, however often the query repeats it. The search ends without a
+// result when ctx does.
+func (ix *Index) Search(ctx context.Context, query string, topK int) []Result {
+	terms := uniqueTerms(Tokenize(query))
 	if len(terms) == 0 || len(ix.docs) == 0 {
 		return nil
 	}
@@ -129,6 +132,9 @@ func (ix *Index) Search(query string, topK int) []Result {
 	matched := make([]bool, len(ix.docs))
 
 	for _, term := range terms {
+		if ctx.Err() != nil {
+			return nil
+		}
 		df, ok := ix.df[term]
 		if !ok {
 			continue
@@ -163,6 +169,19 @@ func (ix *Index) Search(query string, topK int) []Result {
 		results = results[:topK]
 	}
 	return results
+}
+
+// uniqueTerms returns the terms without repetitions, in their order.
+func uniqueTerms(terms []string) []string {
+	seen := make(map[string]struct{}, len(terms))
+	unique := terms[:0]
+	for _, t := range terms {
+		if _, dup := seen[t]; !dup {
+			seen[t] = struct{}{}
+			unique = append(unique, t)
+		}
+	}
+	return unique
 }
 
 // addTokens accumulates tokens into a term-frequency map with the given

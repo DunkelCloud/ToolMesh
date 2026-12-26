@@ -97,12 +97,13 @@ from inside `execute_code`'s JS body are counted with their real backend/tool
 labels rather than collapsed under `execute_code`. The MCP meta-tools
 (`discover_tools`, `execute_code`, `tell_me_my_rights`, `request_grant`) are recorded at the
 handler under the synthetic `builtin` backend so they remain visible in their
-own right.
+own right. The file tools (`upload_file`, `create_upload_url`) go through the
+executor and count under the same backend.
 
 | Label     | Values                                                              |
 | --------- | ------------------------------------------------------------------- |
-| `backend` | Name of the backend the call is routed to, as configured (e.g., `hetzner`, `deepl`, `web_search`), `builtin` for `discover_tools`/`execute_code`/`tell_me_my_rights`/`request_grant`, or `unknown` for tools no backend claims. |
-| `tool`    | Tool name without that backend's prefix (`web_search_query` of backend `web_search` is `query`), the full name for `unknown`, or `*` if `TOOLMESH_METRICS_LABEL_TOOL=false`. |
+| `backend` | Name of the backend the call is routed to, as configured (e.g., `hetzner`, `deepl`, `web_search`), `builtin` for `discover_tools`/`execute_code`/`tell_me_my_rights`/`request_grant`/`upload_file`/`create_upload_url`, or `unknown` for tools no backend claims. |
+| `tool`    | Tool name without that backend's prefix (`web_search_query` of backend `web_search` is `query`), `unlisted` for a name no backend lists, so that callers cannot create series, or `*` if `TOOLMESH_METRICS_LABEL_TOOL=false`. |
 | `result`  | `success`, `error`, `denied`                                        |
 
 - `success` — completed without error.

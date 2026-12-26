@@ -105,8 +105,12 @@ func NewFileTokenStore(dataDir string) (*FileTokenStore, error) {
 	return s, nil
 }
 
+// StateFileName is the file in the data directory that a FileTokenStore keeps
+// OAuth clients and tokens in.
+const StateFileName = "oauth-state.json"
+
 func (s *FileTokenStore) statePath() string {
-	return filepath.Join(s.dataDir, "oauth-state.json")
+	return filepath.Join(s.dataDir, StateFileName)
 }
 
 // loadState reads persisted state from disk and filters expired entries.

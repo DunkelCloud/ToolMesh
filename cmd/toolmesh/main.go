@@ -33,7 +33,6 @@ import (
 
 	"github.com/DunkelCloud/ToolMesh/internal/audit"
 	"github.com/DunkelCloud/ToolMesh/internal/auth"
-	"github.com/DunkelCloud/ToolMesh/internal/authz"
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
 	"github.com/DunkelCloud/ToolMesh/internal/blob"
 	"github.com/DunkelCloud/ToolMesh/internal/config"
@@ -82,10 +81,10 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Whether an earlier run left state in the data directory, decided before
+	// Whether ToolMesh ran on the data directory before, decided before
 	// anything below writes to it. The embedded authorization engine uses it
 	// to tell an upgraded installation from a fresh one.
-	priorState := authz.HasPriorState(cfg.DataDir)
+	priorState := ranBefore(cfg.DataDir)
 
 	// Setup logger
 	var logLevel slog.Level
@@ -946,7 +945,7 @@ func warnUnknownPolicyToolRefs(ctx context.Context, be backend.ToolBackend, pipe
 		logger.Warn("policy tool-name check skipped: listing tools failed", "error", err)
 		return
 	}
-	names := make([]string, 0, len(tools))
+	names := mcp.FileToolNames()
 	for _, t := range tools {
 		names = append(names, t.Name)
 	}

@@ -22,6 +22,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -49,6 +50,22 @@ func (p *passthroughSubBackend) Execute(ctx context.Context, toolName string, pa
 
 func (p *passthroughSubBackend) BackendSummaries() []backend.BackendInfo {
 	return []backend.BackendInfo{{Name: p.name}}
+}
+
+// LookupTool implements backend.ToolMetadataLookup.
+func (p *passthroughSubBackend) LookupTool(toolName string) (backend.ToolDescriptor, bool) {
+	return backend.ToolDescriptor{Name: toolName}, toolName == p.name+"_download"
+}
+
+// listingBackend is a mockBackend that lists tools by name.
+type listingBackend struct {
+	mockBackend
+	tools []string
+}
+
+// LookupTool implements backend.ToolMetadataLookup.
+func (l *listingBackend) LookupTool(toolName string) (backend.ToolDescriptor, bool) {
+	return backend.ToolDescriptor{Name: toolName}, slices.Contains(l.tools, toolName)
 }
 
 // TestExecuteTool_RoutedBackendName checks that the audit entry, telemetry
@@ -92,14 +109,14 @@ func TestExecuteTool_RoutedBackendName(t *testing.T) {
 			name:       "tool no backend claims",
 			tool:       "ghost_lookup",
 			wantErr:    true,
-			wantSeries: `toolmesh_tool_calls_total{backend="unknown",result="error",tool="ghost_lookup"} 1`,
+			wantSeries: `toolmesh_tool_calls_total{backend="unknown",result="error",tool="unlisted"} 1`,
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			composite := backend.NewCompositeBackend(map[string]backend.ToolBackend{
-				testBackendWeb:       &mockBackend{},
-				testBackendWebSearch: &mockBackend{},
+				testBackendWeb:       &listingBackend{tools: []string{"fetch"}},
+				testBackendWebSearch: &listingBackend{tools: []string{auditValInQuery}},
 			})
 			composite.AddPassthrough(&passthroughSubBackend{name: "opnsense_backup"})
 
@@ -183,4 +200,26 @@ func telemetryCallCounts(t *testing.T, c *telemetry.Collector, dataDir string) m
 		counts[hash] = c.CallCount
 	}
 	return counts
+}
+
+// TestExecuteTool_CallerChosenNamesShareASeries pins that a caller cannot
+// fill the metrics with names no backend lists: a series is never removed.
+func TestExecuteTool_CallerChosenNamesShareASeries(t *testing.T) {
+	composite := backend.NewCompositeBackend(map[string]backend.ToolBackend{testBackendWeb: &listingBackend{tools: []string{"fetch"}}})
+	reg := metrics.New(metrics.Options{LabelTool: true})
+	exec := New(nil, nil, composite, nil, nil, time.Second, newTestLogger(), nil, reg)
+	ctx := userctx.WithUserContext(t.Context(), &userctx.UserContext{UserID: testUserID})
+	for i := range 20 {
+		for _, name := range []string{"ghost%d", testBackendWeb + "_ghost%d"} {
+			_, _ = exec.ExecuteTool(ctx, ExecuteToolRequest{ToolName: fmt.Sprintf(name, i)})
+		}
+	}
+	for _, line := range toolCallSeries(t, reg) {
+		if !strings.Contains(line, `tool="`+metrics.UnlistedTool+`"`) {
+			t.Errorf("series %s carries a name the caller chose", line)
+		}
+	}
+	if got := toolCallSeries(t, reg); len(got) != 2 {
+		t.Errorf("series = %q, want one for the backend and one for names no backend claims", got)
+	}
 }

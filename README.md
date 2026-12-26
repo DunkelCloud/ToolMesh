@@ -371,7 +371,7 @@ denies:
     tools: [stripe_create_refund]
 ```
 
-An installation upgraded from a version without authorization keeps every tool open to every authenticated caller (preset `open`) and says so at every start, until you pick a preset or write grants. Kits, approvers and the approval page are described in [docs/configuration.md](docs/configuration.md#kits).
+An installation that [counts as upgraded](docs/configuration.md#upgrading-an-installation-that-ran-without-authorization) from a version without authorization keeps every tool open to every authenticated caller (preset `open`) and says so at every start, until you pick a preset or write grants. Kits, approvers and the approval page are described in [docs/configuration.md](docs/configuration.md#kits).
 
 ## Configuration
 

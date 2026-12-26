@@ -44,19 +44,19 @@ const (
 func TestRESTAdapter_UserCredentials_GateSeesTheNormalizedAccount(t *testing.T) {
 	f := newUCFixture(t)
 	for _, tool := range []string{ucToolList, "inbox", dadl.HealthToolName} {
-		got, err := f.adapter.ValidateToolParams(tool, map[string]any{credentials.AccountParam: ucMixedCase})
+		got, err := f.adapter.ValidateToolParams(t.Context(), tool, map[string]any{credentials.AccountParam: ucMixedCase})
 		if err != nil || got[credentials.AccountParam] != ucSecond {
 			t.Errorf("%s: params = %v, %v; want the account as %q", tool, got, err, ucSecond)
 		}
 		// A blank label is no label: the parameter is taken out, so a
 		// policy sees a call that names no account.
-		got, err = f.adapter.ValidateToolParams(tool, map[string]any{credentials.AccountParam: "   "})
+		got, err = f.adapter.ValidateToolParams(t.Context(), tool, map[string]any{credentials.AccountParam: "   "})
 		if _, named := got[credentials.AccountParam]; err != nil || named {
 			t.Errorf("%s: blank label: params = %v, %v", tool, got, err)
 		}
 	}
 	for name, value := range map[string]any{"a number": 7, "a list": []any{"a"}, "no label": "two words", "too long": strings.Repeat("a", 101)} {
-		_, err := f.adapter.ValidateToolParams(ucToolList, map[string]any{credentials.AccountParam: value})
+		_, err := f.adapter.ValidateToolParams(t.Context(), ucToolList, map[string]any{credentials.AccountParam: value})
 		var apiErr *dadl.APIError
 		if !errors.As(err, &apiErr) || apiErr.Code != dadl.ErrCodeInvalidInput {
 			t.Errorf("%s: err = %v, want invalid_input", name, err)
@@ -64,7 +64,7 @@ func TestRESTAdapter_UserCredentials_GateSeesTheNormalizedAccount(t *testing.T) 
 	}
 	// The input is not changed in place.
 	in := map[string]any{credentials.AccountParam: ucMixedCase}
-	if _, err := f.adapter.ValidateToolParams(ucToolList, in); err != nil || in[credentials.AccountParam] != ucMixedCase {
+	if _, err := f.adapter.ValidateToolParams(t.Context(), ucToolList, in); err != nil || in[credentials.AccountParam] != ucMixedCase {
 		t.Errorf("the caller's map was changed: %v, %v", in, err)
 	}
 }

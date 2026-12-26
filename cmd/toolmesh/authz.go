@@ -24,6 +24,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -135,8 +136,21 @@ func (s *authzSetup) close() {
 	}
 }
 
-// setupAuthz creates the authorization engine. priorState tells whether the
-// data directory held state of an earlier run before this start touched it;
+// ranBefore reports whether ToolMesh served callers from dataDir before: it
+// holds the OAuth clients and tokens or the audit trail of an earlier run.
+// Both are written only once authorization is set up. Other files prove
+// nothing: a start that ended before that point, by a mistake in
+// backends.yaml for example, leaves some of its own, and a volume can come
+// with a lost+found directory.
+func ranBefore(dataDir string) bool {
+	return slices.ContainsFunc([]string{auth.StateFileName, audit.DBFileName}, func(name string) bool {
+		info, err := os.Stat(filepath.Join(dataDir, name))
+		return err == nil && info.Mode().IsRegular()
+	})
+}
+
+// setupAuthz creates the authorization engine. priorState tells whether
+// ToolMesh ran on the data directory before this start (see ranBefore);
 // together with how the mode was chosen it tells an installation that ran
 // without authorization (OPENFGA_MODE=bypass, the old default) from a fresh
 // one.

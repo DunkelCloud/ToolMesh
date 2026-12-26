@@ -399,7 +399,7 @@ func sigv4XMLCreds(token string) *testCredStore {
 // without an errors block: the converted answer is searched too.
 func TestRESTAdapter_XMLResponse_EchoedTokenDecoded(t *testing.T) {
 	const token = "EXAMPLE-session-token/of+the==trial98765" //nolint:gosec // test fixture, not a credential
-	hidden := strings.NewReplacer("+", "&#43;", "/", "&#x2F;").Replace(token)
+	hidden := strings.NewReplacer("+", "<![CDATA[+]]>", "/", "<![CDATA[/]]>").Replace(token)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Amz-Security-Token") != token {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -467,7 +467,7 @@ func TestRESTAdapter_XMLResponse_EchoedTokenDecoded(t *testing.T) {
 // the tool redacts reaches the caller.
 func TestRESTAdapter_XMLResponse_EchoedTokenOnRedirectStatus(t *testing.T) {
 	const token = "EXAMPLE-session-token/of+the==trial54321" //nolint:gosec // test fixture, not a credential
-	hidden := strings.NewReplacer("+", "&#43;", "/", "&#x2F;").Replace(token)
+	hidden := strings.NewReplacer("+", "<![CDATA[+]]>", "/", "<![CDATA[/]]>").Replace(token)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set(testHeaderContentType, "application/xml")
 		w.WriteHeader(http.StatusMultipleChoices)
@@ -535,7 +535,7 @@ func TestRESTAdapter_XMLResponse_EchoedTokenOnRedirectStatus(t *testing.T) {
 // same fields shows that each path does redact them in a result.
 func TestRESTAdapter_XMLResponse_EchoedTokenErrorRedacted(t *testing.T) {
 	const token = "EXAMPLE-session-token/of+the==trial24680" //nolint:gosec // test fixture, not a credential
-	hidden := strings.NewReplacer("+", "&#43;", "/", "&#x2F;").Replace(token)
+	hidden := strings.NewReplacer("+", "<![CDATA[+]]>", "/", "<![CDATA[/]]>").Replace(token)
 	paths := []struct {
 		name string
 		// path is the redact path below $.Result, inner the XML of the
@@ -630,7 +630,7 @@ func TestRESTAdapter_XMLResponse_EchoedTokenErrorRedacted(t *testing.T) {
 // call whose read breaks off and quotes nothing.
 func TestRESTAdapter_XMLResponse_EchoedTokenStreamedError(t *testing.T) {
 	const token = "EXAMPLE-session-token/of+the==trial13579" //nolint:gosec // test fixture, not a credential
-	hidden := strings.NewReplacer("+", "&#43;", "/", "&#x2F;").Replace(token)
+	hidden := strings.NewReplacer("+", "<![CDATA[+]]>", "/", "<![CDATA[/]]>").Replace(token)
 	short := `<Error><Code>InvalidToken</Code><Message>The provided token is malformed.</Message><Token-0>` +
 		hidden + `</Token-0></Error>`
 	// Longer than the 64 KiB a streamed call reads of an error answer.
@@ -729,7 +729,7 @@ backend:
 					if !result.IsError {
 						t.Fatalf("want an error result: %.300s", text)
 					}
-					decoded := strings.NewReplacer("&#43;", "+", "&#x2F;", "/").Replace(text)
+					decoded := strings.NewReplacer("<![CDATA[", "", "]]>", "").Replace(text)
 					if tc.token != "" && (strings.Contains(text, "trial13579") || strings.Contains(decoded, token)) {
 						t.Fatalf("the session token reached the caller: %.300s", text)
 					}

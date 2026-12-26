@@ -43,6 +43,10 @@ type ToolDescriptor struct {
 	// whose hints the operator trusts (backends.yaml trust_annotations).
 	// nil for every other tool; the hints of a DADL tool follow from Access.
 	Annotations *ToolAnnotations `json:"-"`
+	// Builtin marks a tool of ToolMesh itself that goes through the checks
+	// of a backend's tool. It is routed to no backend, also when a backend's
+	// tool has the same full name.
+	Builtin bool `json:"-"`
 }
 
 // ToolResult holds the result of a tool execution.
@@ -104,10 +108,12 @@ type ToolMetadataLookup interface {
 // strings as numbers, and numbers or booleans of string parameters as their
 // text. Gate policies thus see what the backend uses:
 // a policy that tests a declared boolean is never handed the string "false",
-// and sees a default the caller left out. A backend that does not own the
-// tool returns params unchanged and leaves the verdict to Execute.
+// and sees a default the caller left out. The value a tm-blob:// handle
+// stands for is put in as well, or for a long one its size and digest (see
+// blobParams). A backend that does not own the tool returns params unchanged
+// and leaves the verdict to Execute.
 type ParamValidator interface {
-	ValidateToolParams(toolName string, params map[string]any) (map[string]any, error)
+	ValidateToolParams(ctx context.Context, toolName string, params map[string]any) (map[string]any, error)
 }
 
 // ParamErrorResult renders an argument check failure from ParamValidator as

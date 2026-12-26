@@ -47,7 +47,7 @@ func TestSecretMask_Apply(t *testing.T) {
 // What does not read like a name can be a secret in the wrong place.
 func TestReadsLikeName(t *testing.T) {
 	for _, name := range []string{
-		"github_token", "MORE_KEY", "list_items_v2", "get_ipv4", "key_sha256", "apiKeyEnv", "baseURL", "userID", "OPNsense", "navigationTimeout", "getMaintenanceWindowDetails",
+		"github_token", "MORE_KEY", "list_items_v2", "get_ipv4", "key_sha256", "apiKeyEnv", "baseURL", "userID", "OPNsense", "navigationTimeout", "getMaintenanceWindowDetails", "userId", "orderBy", "networkIdByName", "S3_SECRET_KEY", "k8s_token", "n8n.dadl", "1password.dadl",
 		"web1.example.com", "https://api.example.com:8443/v1", "carrier pigeon", "10s", "32", "Grüße", "oauth2", "SHA256", "kd10003-wiki", "2026-01-31",
 	} {
 		if !readsLikeName(name) {
@@ -108,7 +108,15 @@ func TestSecretMask_HideAddress(t *testing.T) {
 func TestSecretMask_Hide(t *testing.T) {
 	var m secretMask
 	m.hide("hunter2\nab1\n")
-	if got, want := m.apply(`(hunter2, "ab1", ab1, hunter22)`), `((hidden), "(hidden)", ab1, hunter22)`; got != want {
-		t.Errorf("%q, want %q", got, want)
+	m.hide("my-key")
+	m.hide("toolmesh") // a word stays in the names of settings
+	for _, tc := range []struct{ msg, want string }{
+		{`(hunter2, "ab1", ab1, hunter22)`, `((hidden), "(hidden)", ab1, hunter22)`},
+		{"CREDENTIAL_MY-KEY, CREDENTIAL_ITEMS_MY_KEY.", "CREDENTIAL(hidden), CREDENTIAL_ITEMS(hidden)."},
+		{"MY-KEY or HUNTER2 in TOOLMESH_API_KEY", "(hidden) or (hidden) in TOOLMESH_API_KEY"},
+	} {
+		if got := m.apply(tc.msg); got != tc.want {
+			t.Errorf("%q, want %q", got, tc.want)
+		}
 	}
 }

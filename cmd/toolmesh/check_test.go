@@ -321,6 +321,9 @@ func TestCheck_Findings(t *testing.T) {
 		{"a program that is not there", backends("  - name: more\n    transport: stdio\n    command: toolmesh-no-such-program\n"), []want{
 			{severityWarning, fileBackends, 18, codeEntryDoubtful, `backend "more": the program under command is not found`},
 		}},
+		{"a program that is not there, next to an address", backends("  - name: more\n    transport: stdio\n    command: toolmesh-no-such-program\n    url: https://more.example.com/mcp\n"), []want{
+			{severityWarning, fileBackends, 18, codeEntryDoubtful, `backend "more": the program under command is not found`},
+		}},
 		{"a second document", file(fileBackends, checkBackends+"---\nbackends:\n  - name: more\n    transport: rset\n"), []want{
 			{severityWarning, fileBackends, 16, codeEntryDoubtful, "a second YAML document begins here"},
 		}},

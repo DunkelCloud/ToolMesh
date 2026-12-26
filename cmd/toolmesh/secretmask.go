@@ -37,8 +37,7 @@ import (
 type secretMask struct {
 	// hidden are the texts to take out, with how to find them.
 	hidden map[string]hiding
-	// known are the names the configuration gives to backends, tools and
-	// callers, which stay in: the report names them anyway.
+	// known are names that stay in, also with such a text in them.
 	known map[string]bool
 	// sorted are the keys of hidden, the longest first.
 	sorted []string
@@ -65,7 +64,7 @@ const (
 	// wherever it stands.
 	minHiddenAnywhere = 8
 	// minMisplaced is the length from which a text can be a secret in the
-	// wrong place.
+	// wrong place. Below it, too many names look like one.
 	minMisplaced = 6
 	// maxWord is the length up to which words written as one read as such.
 	maxWord = 30
@@ -95,9 +94,27 @@ func (m *secretMask) hide(value string) {
 		how := hideQuoted
 		if len(strings.TrimSpace(line)) >= minMisplaced {
 			how = hideWord
+			if strings.ContainsFunc(line, func(r rune) bool { return !unicode.IsLetter(r) }) {
+				m.addForms(strings.TrimSpace(line)) // a word can be one of ToolMesh's own
+			}
 		}
 		m.add(line, how)
 	}
+}
+
+// addForms adds how messages write a text that stands where a name belongs:
+// as it is, in lower case, in upper case and in the variables they propose.
+// The unit of a size is what stands behind the number.
+func (m *secretMask) addForms(text string) {
+	upper := strings.ToUpper(text)
+	for _, form := range []string{text, strings.ToLower(text), upper} {
+		m.add(form, hideWord)
+	}
+	if unit := strings.TrimLeft(upper, "0123456789."); len(unit) >= minMisplaced {
+		m.add(unit, hideWord)
+	}
+	m.add("_"+upper, hideAnywhere)
+	m.add("_"+strings.ReplaceAll(upper, "-", "_"), hideAnywhere)
 }
 
 // hideAddress adds the parts of an address that can hold a secret: the user
@@ -162,12 +179,7 @@ func (m *secretMask) hideMisplaced(text string) {
 		if len(part) < minMisplaced || readsLikeName(part) || m.known[part] {
 			return false
 		}
-		upper := strings.ToUpper(part)
-		for _, form := range []string{part, strings.ToLower(part), upper} {
-			m.add(form, hideWord)
-		}
-		// As a part of the variables a message proposes.
-		m.add("_"+strings.ReplaceAll(upper, "-", "_"), hideAnywhere)
+		m.addForms(part)
 		return true
 	}
 	hidden := false
@@ -200,14 +212,16 @@ func readsLikeName(text string) bool {
 }
 
 var (
-	// plainWord matches a word, two or more written as one as in "baseUrl", a
-	// number with or without a unit, and what is called by a name with a
-	// number.
-	plainWord = regexp.MustCompile(`^(?:\p{Lu}?\p{Ll}{0,20}|\p{Lu}{1,20}|\p{Lu}{0,5}\p{Ll}{2,20}(?:\p{Lu}{1,5}\p{Ll}{2,20}){0,5}\p{Lu}{0,5}|v?\d{1,6}\p{L}{0,2}|(?i:oauth2|base64|bech32|sha\d{3}))$`)
-	// numberedWord matches a word with a number behind it. On its own it can
+	// plainWord matches a word, two or more written as one as in "baseUrl"
+	// and "userId", a number with or without a unit, and what is called by a
+	// name with a number, "k8s" for example.
+	plainWord = regexp.MustCompile(`^(?:\p{Lu}?\p{Ll}{0,20}|\p{Lu}{1,20}|` +
+		`\p{Lu}{0,5}\p{Ll}{2,20}(?:\p{Lu}{1,5}\p{Ll}{2,20}|As|At|By|Id|In|Is|Of|On|Or|To){0,5}\p{Lu}{0,5}|` +
+		`v?\d{1,6}\p{L}{0,2}|(?i:\p{L}\d{1,2}\p{L}|oauth2|base64|bech32|sha\d{3}))$`)
+	// numberedWord matches a word with a number at one end. On its own it can
 	// be a password; next to other words, as in "web1.example.com", it is a
 	// name.
-	numberedWord = regexp.MustCompile(`^(?:\p{Lu}?\p{Ll}{1,20}|\p{Lu}{2,20})\d{1,5}$`)
+	numberedWord = regexp.MustCompile(`^(?:(?:\p{Lu}?\p{Ll}{1,20}|\p{Lu}{1,20})\d{1,5}|\d{1,2}\p{Ll}{3,20})$`)
 )
 
 // walkScalars calls fn for every key and every value of a document that is a

@@ -75,13 +75,13 @@ func (f *File) References(data []byte) []Reference {
 			add(ReferencePlan, g.Plan, "plan")
 			add(ReferenceCompany, g.Company, "company")
 			for j, name := range g.Backends {
-				add(ReferenceBackend, name, "backends", j)
+				add(ReferenceBackend, name, "backends", yamlfile.Text(j))
 			}
 			for j, name := range g.Tools {
-				add(ReferenceTool, name, "tools", j)
+				add(ReferenceTool, name, "tools", yamlfile.Text(j))
 			}
 			for j, name := range g.Access {
-				add(ReferenceAccess, name, "access", j)
+				add(ReferenceAccess, name, "access", yamlfile.Text(j))
 			}
 		}
 	}
@@ -95,7 +95,7 @@ func (f *File) References(data []byte) []Reference {
 			if err != nil {
 				continue // among the problems of CheckFile
 			}
-			line := index.Line(keyKits, name, keyGrants, i)
+			line := index.Line(keyKits, name, keyGrants, yamlfile.Text(i))
 			if s.backend != "" {
 				refs = append(refs, Reference{Kind: ReferenceBackend, Name: s.backend, Rule: rule, Line: line})
 			}
@@ -104,7 +104,7 @@ func (f *File) References(data []byte) []Reference {
 			}
 		}
 		for i, tool := range f.Kits[name].Tools {
-			refs = append(refs, Reference{Kind: ReferenceTool, Name: tool, Rule: rule, Line: index.Line(keyKits, name, "tools", i)})
+			refs = append(refs, Reference{Kind: ReferenceTool, Name: tool, Rule: rule, Line: index.Line(keyKits, name, "tools", yamlfile.Text(i))})
 		}
 	}
 	return refs

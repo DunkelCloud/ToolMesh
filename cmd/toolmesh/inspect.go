@@ -189,7 +189,7 @@ func reachBackend(ctx context.Context, entry backend.BackendEntry, be backend.To
 	case backend.Inspectable:
 		err = b.Reach(ctx)
 	default:
-		if entry.URL == "" {
+		if entry.Transport == backend.TransportSTDIO {
 			return &reachState{Program: true, OK: programFound(entry)}
 		}
 		err = backend.ReachMCP(ctx, entry)

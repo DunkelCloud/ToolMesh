@@ -40,6 +40,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/tsdef"
 	"github.com/DunkelCloud/ToolMesh/internal/unit"
 	"github.com/DunkelCloud/ToolMesh/internal/yamlfile"
+	"gopkg.in/yaml.v3"
 )
 
 // configCheck collects what is wrong with a configuration. It reads the
@@ -55,12 +56,9 @@ type configCheck struct {
 	// the messages that quote a file. Those about a name that does not exist
 	// have to say it.
 	misplaced secretMask
-	// names are the names in the files that stay in the messages. Both masks
-	// share them.
-	names    map[string]bool
-	files    []string
-	findings []finding
-	store    credentials.CredentialStore
+	files     []string
+	findings  []finding
+	store     credentials.CredentialStore
 	// secretsUnknown reports that the credential store cannot be used, and
 	// with it that ToolMesh's own secrets can be missing in cfg.
 	secretsUnknown bool
@@ -74,8 +72,7 @@ type configCheck struct {
 // checkConfiguration checks the configuration the environment describes.
 func checkConfiguration(ctx context.Context) checkReport {
 	cfg, errs, warnings := config.Check()
-	names := map[string]bool{}
-	c := &configCheck{cfg: cfg, names: names, secrets: secretMask{known: names}, misplaced: secretMask{known: names}}
+	c := &configCheck{cfg: cfg, secrets: secretMask{known: map[string]bool{}}, misplaced: secretMask{known: map[string]bool{}}}
 	for _, err := range errs {
 		c.setting(severityError, codeSettingInvalid, err.Error())
 	}
@@ -110,7 +107,7 @@ func (c *configCheck) hideSecrets(tools *knownTools, ids *identities) {
 		maps.Keys(ids.users), maps.Keys(ids.roles), maps.Keys(ids.plans), maps.Keys(ids.companies),
 	} {
 		for name := range list {
-			c.names[name] = true
+			c.keepName(name)
 		}
 	}
 	for i := range c.findings {
@@ -118,7 +115,7 @@ func (c *configCheck) hideSecrets(tools *knownTools, ids *identities) {
 		f.Message = c.secrets.apply(f.Message)
 		if f.File == "" {
 			// The values of the settings it names.
-			values := secretMask{known: c.names}
+			values := secretMask{known: c.secrets.known}
 			for _, setting := range settingInMessage.FindAllString(f.Message, -1) {
 				values.hideMisplaced(os.Getenv(setting))
 			}
@@ -135,6 +132,13 @@ func (c *configCheck) hideSecrets(tools *knownTools, ids *identities) {
 
 // settingInMessage finds the names of settings in the environment.
 var settingInMessage = regexp.MustCompile(`\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b`)
+
+// keepName keeps a name in the messages that a secret can be a part of. The
+// report names it anyway.
+func (c *configCheck) keepName(name string) {
+	c.secrets.known[name] = true
+	c.misplaced.known[name] = true
+}
 
 func (c *configCheck) add(s severity, file string, line int, code, msg string) {
 	c.findings = append(c.findings, finding{Severity: s, File: file, Line: line, Code: code, Message: msg})
@@ -173,21 +177,39 @@ func (c *configCheck) addDocument(path string, data []byte) {
 	index := yamlfile.NewIndex(data)
 	for _, keys := range [][]any{{keyBackend, "tools"}, {keyBackend, "composites"}, {"commands"}, {"kits"}} {
 		for _, name := range index.Keys(keys...) {
-			c.names[name] = true
+			c.keepName(name)
 		}
 	}
 	walkScalars(index.Root(), func(text string) {
 		name := strings.TrimPrefix(text, "credential:")
 		if v, _ := credentials.LookupKey(c.store, credentials.EnvKeyPrefix+credentials.CanonicalEnvKey(name)); v != "" {
-			c.names[name] = true // of a credential that is set
+			c.keepName(name) // of a credential that is set
 		}
 		c.secrets.hideAddress(text)
 		c.misplaced.hideMisplaced(text)
+		if m := hostOrFile.FindStringSubmatch(text); m != nil {
+			c.misplaced.known[cmp.Or(m[1], m[2])] = true
+		}
 	})
+	// The variables that take the place of a CREDENTIAL_ one.
+	var file struct {
+		Backends []struct{ Env map[string]string }
+	}
+	_ = yaml.Unmarshal(data, &file) // what is wrong with it is a finding of the loader
+	for _, entry := range file.Backends {
+		for _, variable := range entry.Env {
+			value, _ := credentials.LookupKey(c.store, variable)
+			c.secrets.hide(value)
+		}
+	}
 	if line := yamlfile.SecondDocument(data); line > 0 {
 		c.add(severityWarning, path, line, codeEntryDoubtful, "a second YAML document begins here; ToolMesh reads the first one and ignores the rest of the file")
 	}
 }
+
+// hostOrFile finds the host of an address and the name of a DADL or a command
+// file, which stay in the messages however they read.
+var hostOrFile = regexp.MustCompile(`^https?://(?:[^/?#]*@)?([\w-]+(?:\.[\w-]+)+)|([^/\\\s]+\.(?:dadl|ya?ml))$`)
 
 // reasonOf returns the reason of a file error without the path, which the
 // finding has.
@@ -769,7 +791,7 @@ func (e *entryCheck) checkTarget() {
 	}
 	if err := backend.CheckMCPTarget(e.entry); err != nil {
 		e.add(severityError, e.line("transport"), codeEntryInvalid, err.Error())
-	} else if e.entry.URL == "" && !programFound(e.entry) {
+	} else if e.entry.Transport == backend.TransportSTDIO && !programFound(e.entry) {
 		e.add(severityWarning, e.line("command"), codeEntryDoubtful, "the program under command is not found, and ToolMesh does not get the tools of this backend without it")
 	}
 	for _, list := range []struct {

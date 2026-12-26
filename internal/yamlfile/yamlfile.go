@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -68,10 +67,13 @@ func (x *Index) Root() *yaml.Node {
 	return x.root
 }
 
+// Text is a position in a list of texts, from 0, for a path of an Index.
+type Text int
+
 // Line returns the line of the value a path leads to, or of the last value on
 // the way that exists. A path consists of the keys of mappings (string) and
-// the positions in lists (int, from 0); the line of a key's value is that of
-// the key.
+// the positions in lists of mappings (int, from 0) and of texts (Text); the
+// line of a key's value is that of the key.
 func (x *Index) Line(path ...any) int {
 	_, line, _ := x.find(path)
 	return line
@@ -151,9 +153,9 @@ func (x *Index) find(path []any) (node *yaml.Node, line int, ok bool) {
 		case string:
 			next, at = value(node, s)
 		case int:
-			if kept := items(node); s >= 0 && s < len(kept) {
-				next, at = kept[s], kept[s].Line
-			}
+			next, at = item(node, s, yaml.MappingNode)
+		case Text:
+			next, at = item(node, int(s), yaml.ScalarNode)
 		}
 		if next == nil {
 			return node, line, false
@@ -163,21 +165,23 @@ func (x *Index) find(path []any) (node *yaml.Node, line int, ok bool) {
 	return node, line, true
 }
 
-// items returns the items of a sequence that the YAML package decodes. It
-// drops empty ones, and those of another kind from a list of mappings.
-func items(node *yaml.Node) []*yaml.Node {
+// item returns the item of a sequence that is at a position after the YAML
+// package decoded it into a list of one kind, and its line. The package drops
+// the items that are empty or of another kind.
+func item(node *yaml.Node, position int, kind yaml.Kind) (found *yaml.Node, line int) {
 	if node.Kind != yaml.SequenceNode {
-		return nil
+		return nil, 0
 	}
-	isMapping := func(n *yaml.Node) bool { return resolve(n).Kind == yaml.MappingNode }
-	mappings := slices.ContainsFunc(node.Content, isMapping)
-	kept := make([]*yaml.Node, 0, len(node.Content))
 	for _, n := range node.Content {
-		if resolve(n).ShortTag() != "!!null" && (isMapping(n) || !mappings) {
-			kept = append(kept, n)
+		if v := resolve(n); v.Kind != kind || v.ShortTag() == "!!null" {
+			continue
 		}
+		if position == 0 {
+			return n, n.Line
+		}
+		position--
 	}
-	return kept
+	return nil, 0
 }
 
 // value returns the value of a key in a mapping and the line of the key.

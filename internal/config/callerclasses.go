@@ -67,7 +67,7 @@ func CheckCallerClasses(data []byte) (*CallerClasses, []yamlfile.Problem, error)
 		for i, pattern := range cc.Classes[class] {
 			if other, listed := of[pattern]; listed && other != class {
 				problems = append(problems, yamlfile.Problem{
-					Line: index.Line("classes", class, i),
+					Line: index.Line("classes", class, yamlfile.Text(i)),
 					Err:  fmt.Errorf("the pattern %q is listed under two classes, %s and %s; keep it under one", pattern, other, class),
 				})
 				continue

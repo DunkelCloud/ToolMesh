@@ -340,6 +340,9 @@ func (c *configCheck) checkAuthz(tools *knownTools, ids *identities) {
 	}
 	index := yamlfile.NewIndex(data)
 	for i, a := range file.Approvers {
+		for _, kit := range a.Kits {
+			c.misplaced.known[kit] = true // as in every other rule
+		}
 		for _, sums := range []map[string]string{envKeySums(cfg), ids.keySums} {
 			if err := authz.CheckApproverKeys([]authz.Approver{a}, sums); err != nil {
 				c.problem(path, index.Line("approvers", i, "key_sha256"), codeEntryInvalid, err)

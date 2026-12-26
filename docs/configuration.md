@@ -3105,7 +3105,7 @@ Read: /app/config/backends.yaml, /app/dadl/github.dadl, /app/config/authz.yaml
 
 **Credentials.** The report does not show the values of the configured credentials, nor the user, password, query and fragment of an address: `(hidden)` stands in their place. A credential can also stand where it does not belong, for example where the name of its variable should be. The check cannot tell that it is one, so where a message quotes a file or a setting, it hides everything that does not read like a name: `CREDENTIAL_GITHUB_TOKEN` stays, `tok_8sK2xq7V` does not. File, line and message still say where to look.
 
-Some things the report shows as they are written: the names of backends, tools, users, kits and files, and every name in a rule or a policy that does not exist, because that name is the finding. A password of letters only can read like a name too. So read the report before you pass it on, or use `toolmesh doctor` for a request for help.
+Some things the report shows as they are written: the names of backends, tools, users, kits, files and hosts, and every name in a rule or a policy that does not exist, because that name is the finding. A password in the wrong place shows too when it reads like a name, as one of letters only or of words and a year does, and when it is shorter than six characters. So read the report before you pass it on, or use `toolmesh doctor` for a request for help.
 
 ## Diagnostics (`toolmesh doctor`)
 

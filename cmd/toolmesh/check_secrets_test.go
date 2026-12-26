@@ -88,6 +88,9 @@ func TestCheck_SecretInTheWrongPlace(t *testing.T) {
 		{"a credential no file names", both(set("CREDENTIAL_OTHER_TOKEN", secret), user(secret)), secret, noUserHidden},
 		{"the password with an unusable store", both(set("CREDENTIAL_STORE", "none", "TOOLMESH_AUTH_PASSWORD", secret), user(secret)), secret, `the user "(hidden)" is not checked`},
 
+		{"a credential under another variable", both(set("OTHER_VARIABLE", secret), backends("  - {name: more, transport: rest, dadl: items.dadl, env: {CREDENTIAL_ITEMS_TOKEN: OTHER_VARIABLE}}\n"), user(secret)), secret, noUserHidden},
+		{"the password in the place of a credential", both(set("TOOLMESH_AUTH_PASSWORD", "my-pass-word"), backends("  - {name: more, transport: http, url: https://more.example.com/mcp, api_key_env: my-pass-word}\n")), "my-pass-word", moreNotSet},
+
 		// A credential where its name belongs.
 		{"in a DADL", dadl("items_token", secret), secret, noNameHidden},
 		{"in a DADL, short", dadl("items_token", short), short, `auth.credential "(hidden)" (in no entry's namespace)`},
@@ -107,6 +110,7 @@ func TestCheck_SecretInTheWrongPlace(t *testing.T) {
 		{"in the place of the spec", dadl("https://dadl.ai/spec/dadl-spec-v0.2.md", secret), secret, `unsupported spec "(hidden)"`},
 		{"in the place of an interval", more("    health_check: {interval: " + secret + "}\n"), secret, `interval: "(hidden)" is not a duration`},
 		{"in the place of a size", more("    options: {max_response_size: " + secret + "}\n"), secret, `unknown unit "(hidden)"`},
+		{"behind the number of a size", more("    options: {max_response_size: 5Zq8vN3kpW}\n"), "Zq8vN3kpW", `unknown unit "(hidden)" in size "(hidden)"`},
 		{"as a variable", more("    env: {CREDENTIAL_ITEMS_TOKEN: " + short + "}\n"), short, moreNotSet},
 		{"in a policy that does not compile", file(filePolicy, "let a = /"+secret+"(/;\n"), secret, "Invalid regular expression"},
 		{"with other characters", more("    url: Zq8$vN3!k\n"), "Zq8$vN3!k", `base_url "(hidden)" has no host`},
@@ -203,6 +207,38 @@ func TestCheck_NameOfASetCredentialStays(t *testing.T) {
 			t.Errorf("with the value %q: %s", value, rep.Findings[0].Message)
 		}
 	}
+}
+
+// The host of an address, the name of a file and the kit in a rule stay too,
+// unless one is a configured credential.
+func TestCheck_HostsFilesAndKitsStay(t *testing.T) {
+	const kit = "Zq8vN3kpW"
+	d := newCheckInstallation(t)
+	d.write(t, "dadl/x9q2w7e4.dadl", strings.Replace(checkItemsDADL, "path: /items\n", "path: https://d1a2b3c4e5.example.org/items\n", 1))
+	d.write(t, fileBackends, checkBackends+`  - name: more
+    transport: rest
+    dadl: x9q2w7e4.dadl
+    credentials: [items_token]
+  - name: lost
+    transport: rest
+    dadl: y9q2w7e4.dadl
+`)
+	d.write(t, fileAuthz, "preset: open\napprovers:\n  - name: bob\n    key_sha256: "+strings.Repeat("ab", 32)+"\n    kits: ["+kit+"]\n")
+	rep, _ := check(t)
+	checkFindings(t, d, rep, []want{
+		{severityError, fileBackends, 18, codeBackendRefused, "allowed_hosts: [d1a2b3c4e5.example.org]"},
+		{severityError, fileBackends, 22, codeBackendRefused, "y9q2w7e4.dadl does not exist"},
+		{severityError, fileAuthz, 3, codeEntryInvalid, `there is no kit "` + kit + `" to limit it to`},
+	})
+	t.Setenv("CREDENTIAL_OTHER", kit)
+	fileName := "y9q2w7e4.dadl"
+	t.Setenv("CREDENTIAL_THIRD", fileName)
+	rep, _ = check(t)
+	checkFindings(t, d, rep, []want{
+		{severityError, fileBackends, 18, codeBackendRefused, "allowed_hosts: [d1a2b3c4e5.example.org]"},
+		{severityError, fileBackends, 22, codeBackendRefused, "(hidden) does not exist"},
+		{severityError, fileAuthz, 3, codeEntryInvalid, `there is no kit "(hidden)" to limit it to`},
+	})
 }
 
 // Values that users stored and that the key does not open are a warning, as

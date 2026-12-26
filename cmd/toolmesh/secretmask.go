@@ -91,14 +91,15 @@ func (m *secretMask) add(text string, how hiding) {
 func (m *secretMask) hide(value string) {
 	m.add(value, hideQuoted)
 	for line := range strings.Lines(value) {
-		how := hideQuoted
-		if len(strings.TrimSpace(line)) >= minMisplaced {
-			how = hideWord
-			if strings.ContainsFunc(line, func(r rune) bool { return !unicode.IsLetter(r) }) {
-				m.addForms(strings.TrimSpace(line)) // a word can be one of ToolMesh's own
-			}
+		line = strings.TrimSpace(line)
+		if len(line) < minMisplaced {
+			m.add(line, hideQuoted)
+			continue
 		}
-		m.add(line, how)
+		m.add(line, hideWord)
+		if strings.ContainsFunc(line, func(r rune) bool { return !unicode.IsLetter(r) }) {
+			m.addForms(line) // a word can be one of ToolMesh's own
+		}
 	}
 }
 

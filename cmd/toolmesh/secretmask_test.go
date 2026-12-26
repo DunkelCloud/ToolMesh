@@ -109,10 +109,12 @@ func TestSecretMask_Hide(t *testing.T) {
 	var m secretMask
 	m.hide("hunter2\nab1\n")
 	m.hide("my-key")
-	m.hide("toolmesh") // a word stays in the names of settings
+	m.hide("toolmesh\n") // a word stays in the names of settings
+	m.hide("qwertz")
 	for _, tc := range []struct{ msg, want string }{
 		{`(hunter2, "ab1", ab1, hunter22)`, `((hidden), "(hidden)", ab1, hunter22)`},
 		{"CREDENTIAL_MY-KEY, CREDENTIAL_ITEMS_MY_KEY.", "CREDENTIAL(hidden), CREDENTIAL_ITEMS(hidden)."},
+		{"no qwertz, qwertzu", "no (hidden), qwertzu"},
 		{"MY-KEY or HUNTER2 in TOOLMESH_API_KEY", "(hidden) or (hidden) in TOOLMESH_API_KEY"},
 	} {
 		if got := m.apply(tc.msg); got != tc.want {

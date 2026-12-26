@@ -560,6 +560,9 @@ func main() {
 	}
 	go authReload.run(ctx, authReloadInterval)
 
+	// What the operator tells the models: the instructions and the skills.
+	go startGuidance(guidanceSource(cfg), mcpServer, logger).run(ctx, guidanceReloadInterval)
+
 	// Kit grants (embedded authorization only, where kits exist): requests
 	// and grants live in Redis when there is one, so that they survive a
 	// restart and are shared between instances, otherwise in process memory.

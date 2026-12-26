@@ -229,7 +229,7 @@ away over their revision or their routing headers.
 
 | Label      | Values |
 | ---------- | ------ |
-| `method`   | `initialize`, `ping`, `server/discover`, `tools/list`, `tools/call`, `subscriptions/listen`, `notification` (any JSON-RPC notification), `other` (a method the endpoint does not have) |
+| `method`   | `initialize`, `ping`, `server/discover`, `tools/list`, `tools/call`, `skills/list`, `skills/get`, `resources/list`, `resources/templates/list`, `resources/read`, `subscriptions/listen`, `notification` (any JSON-RPC notification), `other` (any other method, none of which the endpoint has) |
 | `protocol` | `2026-07-28`; for a request of the generation with the `initialize` handshake the revision its `MCP-Protocol-Version` header names (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`), or `unspecified` when it names none, as every `initialize` does; `refused` for a request turned away over its revision or its headers |
 
 Both labels take values from these lists only, whatever a client sends. A

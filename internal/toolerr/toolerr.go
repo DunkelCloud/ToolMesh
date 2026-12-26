@@ -83,6 +83,10 @@ type Error struct {
 	// handed to a script. It is no part of Fields: an execute_code
 	// response lists the result itself.
 	Result any
+	// SetupHelp tells the operator of the installation where to get help
+	// with a failure that looks like an unfinished setup; "" for none. It is
+	// no part of Fields: a script has no use for it.
+	SetupHelp string
 
 	cause error
 }

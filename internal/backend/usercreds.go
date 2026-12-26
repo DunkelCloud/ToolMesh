@@ -28,6 +28,7 @@ import (
 
 	"github.com/DunkelCloud/ToolMesh/internal/credentials"
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
+	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 	"github.com/DunkelCloud/ToolMesh/internal/userctx"
 )
 
@@ -637,7 +638,7 @@ func userCredentialResult(err error) (*ToolResult, bool) {
 		Content: []any{textContent("Error: " + uce.Error())},
 		IsError: true,
 		Metadata: map[string]any{
-			metadataKeyErrorCode:    "user_credential_" + uce.Reason,
+			metadataKeyErrorCode:    toolerr.UserCredentialCodePrefix + uce.Reason,
 			metadataKeyErrorMessage: uce.Error(),
 			metadataKeyBackend:      uce.Backend,
 		},

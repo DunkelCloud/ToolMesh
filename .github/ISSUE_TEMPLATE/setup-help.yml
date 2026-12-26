@@ -1,0 +1,37 @@
+name: Setup Help
+description: Get help when ToolMesh runs, but a backend or a client does not work yet
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This form is public. Leave out credentials, and host names you do not want to share.
+  - type: input
+    id: version
+    attributes:
+      label: ToolMesh Version
+      placeholder: "v0.7.0"
+    validations:
+      required: true
+  - type: input
+    id: error-class
+    attributes:
+      label: Error class
+      description: "One of auth, permission, schema, timeout, connection, target, policy, if a call failed. `toolmesh doctor` lists the latest ones."
+      placeholder: "auth"
+    validations:
+      required: false
+  - type: textarea
+    id: description
+    attributes:
+      label: What are you trying to set up, and what happens instead?
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Report
+      description: "Output of `docker compose exec toolmesh /toolmesh doctor`. It holds no credential values, host names or error texts, but it names your backends and the variables of their credentials. Read it before you paste it."
+      render: text
+    validations:
+      required: false

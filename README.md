@@ -4,9 +4,11 @@
 
 ToolMesh is a self-hosted MCP gateway. Claude, ChatGPT and other MCP clients connect to one endpoint and call tools from GitHub, NetBox, Stripe, Zammad or your own REST API. ToolMesh holds the API keys, checks for every call whether the caller may make it, and writes each call to an audit log.
 
-REST APIs come in through DADL files, a few lines of YAML per endpoint that an LLM can write for you. Existing MCP servers, over HTTP or stdio, sit behind the same endpoint, and so do commands on your own hosts, run over SSH from templates you write. Use it when agents need your internal systems and you want to decide who may call what without handing out API keys.
+REST APIs come in through DADL (Dunkel API Description Language) files, a few lines of YAML per endpoint that an LLM can write for you. Existing MCP servers, over HTTP or stdio, sit behind the same endpoint, and so do commands on your own hosts, run over SSH from templates you write. Use it when agents need your internal systems and you want to decide who may call what without handing out API keys.
 
 [![CI](https://github.com/DunkelCloud/ToolMesh/actions/workflows/ci.yml/badge.svg)](https://github.com/DunkelCloud/ToolMesh/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/DunkelCloud/ToolMesh.svg)](https://pkg.go.dev/github.com/DunkelCloud/ToolMesh)
+[![Coverage: 80 % or more, checked by CI](https://img.shields.io/badge/coverage-%E2%89%A580%25-brightgreen.svg)](https://github.com/DunkelCloud/ToolMesh/actions/workflows/ci.yml?query=branch%3Amain)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
 ## Why
@@ -64,7 +66,7 @@ tools:
       state: { type: string, in: query }
 ```
 
-The file also declares how the API authenticates (bearer token, API key, OAuth2, session login, [AWS Signature Version 4](docs/configuration.md#aws-signature-version-4) for S3 and the stores that speak its API), how it pages, when to retry, whether it answers in XML ([converted to JSON](docs/configuration.md#xml-responses), as for S3, IAM and STS) and whether it takes large files in chunks ([resumable uploads](docs/configuration.md#resumable-uploads), as YouTube and Drive do). ToolMesh does the HTTP work. The [DADL registry](https://dadl.ai/browse) holds descriptions that are ready to use; for an API it does not have, ask an LLM that knows the [DADL spec](https://dadl.ai/spec/dadl-spec-v0.2) and test the result against the real API.
+The file also declares how the API authenticates (bearer token, API key, OAuth2, session login, [AWS Signature Version 4](docs/configuration.md#aws-signature-version-4) for S3 and the stores that speak its API), how it pages, when to retry, whether it answers in XML ([converted to JSON](docs/configuration.md#xml-responses), as for S3, IAM and STS) and whether it takes large files in chunks ([resumable uploads](docs/configuration.md#resumable-uploads), as YouTube and Drive do). ToolMesh does the HTTP work. The [DADL registry](https://dadl.ai/browse) holds descriptions that are ready to use; for an API it does not have, ask an LLM that knows the [DADL spec](https://dadl.ai/spec/dadl-spec-v0.2) and test the result against the real API. The paper [DADL: A Declarative Description Language for Enterprise Tool Libraries in LLM Agent Systems](https://arxiv.org/abs/2605.05247) explains the design.
 
 In Code Mode the model calls these tools from JavaScript:
 
@@ -83,7 +85,7 @@ The script runs in a sandbox (goja), in a process of its own with a memory and a
 
 ToolMesh is at version 0.x. A minor release can still change the configuration; the [changelog](CHANGELOG.md) lists under *Changed* and *Deprecated* what an operator has to adjust.
 
-`docker compose up` pulls the latest release (`ghcr.io/dunkelcloud/toolmesh:latest`, at present v0.7.0). This README describes `main`; when `main` is ahead of the latest release, this section names what the release does not have yet.
+`docker compose up` pulls the latest release (`ghcr.io/dunkelcloud/toolmesh:latest`, at present v0.7.0). This README describes `main`; when `main` is ahead of the latest release, this section names what the release does not have yet: `toolmesh doctor` and the setup help ([Getting help](#getting-help)), and the error classes and the install source in the [telemetry](#telemetry).
 
 ## Getting started
 
@@ -108,9 +110,12 @@ The following steps end with a first tool call. They use the Hacker News DADL th
 
    ```bash
    cp .env.example .env
+   echo "TOOLMESH_INSTALL_SOURCE=readme" >> .env
    # in .env:
    #   TOOLMESH_API_KEY=<output of: openssl rand -hex 32>
    ```
+
+   The second line tells us which instructions people use: the word `readme` goes out with the [telemetry](#telemetry), and nothing else changes. Leave it out if you prefer.
 
 3. Register the Hacker News backend.
 
@@ -216,6 +221,20 @@ with `CREDENTIAL_NOTES_API_KEY=...` in `.env`. A local MCP server runs with `tra
 
 The agent now has one tool per command. `web_service_restart` restarts `caddy` or `toolmesh` and nothing else. On the host, give the account only what the templates need: `restrict` in `authorized_keys`, and `sudoers` entries with the exact commands. All settings are in [SSH backends](docs/configuration.md#ssh-backends).
 
+## Getting help
+
+When a backend or a client does not work, start with a report about your installation:
+
+```bash
+docker compose exec toolmesh /toolmesh doctor
+```
+
+It prints the version, every backend with the state of its credentials (set or not set), whether its host answers, and how the latest calls failed (`auth`, `connection`, `timeout` and so on). It holds no credential values, host names or error texts, and ToolMesh sends it nowhere. When ToolMesh does not start at all, `docker compose run --rm toolmesh doctor` prints the same report.
+
+If you do not get on with it, open a [request for help](https://github.com/DunkelCloud/ToolMesh/issues/new?template=setup-help.yml). The report has a field of its own there; it names your backends, so read it before you paste it. The start log has a link that fills in your version, and so does the answer to a call of a backend that has not worked yet. What the report shows is described in [Diagnostics](docs/configuration.md#diagnostics-toolmesh-doctor).
+
+To hear about new versions, choose *Watch*, *Custom*, *Releases* on the [repository page](https://github.com/DunkelCloud/ToolMesh).
+
 ## What it does not do
 
 - It serves plain HTTP until you turn TLS on. For anything beyond localhost, give it a certificate ([TLS](docs/configuration.md#tls)) or put a reverse proxy in front.
@@ -230,7 +249,7 @@ The agent now has one tool per command. `web_service_restart` restarts `caddy` o
 
 ## Telemetry
 
-ToolMesh sends usage statistics once every 24 hours, the first time a few minutes after the first start: a random site ID, the SHA-256 hash of each DADL file, the number of tool calls and errors per DADL, the number of MCP server backends and the ToolMesh version. It sends no user IDs, keys, parameters, URLs, host names or request content; the receiving endpoint sees the sender's IP address. To switch it off, set `DO_NOT_SEND_ANONYMOUS_STATISTICS=yes` in `.env`. Details are in [.env.example](.env.example).
+ToolMesh sends usage statistics once every 24 hours, the first time a few minutes after the first start: a random site ID, the SHA-256 hash of each DADL file, the number of tool calls and errors per DADL, how many of these errors fell into each of seven classes such as `auth` or `timeout`, the number of MCP server backends, the ToolMesh version and, if you set one, the install source. It sends no user IDs, keys, parameters, URLs, host names, error texts or request content; the receiving endpoint sees the sender's IP address. To switch it off, set `DO_NOT_SEND_ANONYMOUS_STATISTICS=yes` in `.env`. Every field is described in [Telemetry](docs/configuration.md#telemetry).
 
 ## Connecting clients
 

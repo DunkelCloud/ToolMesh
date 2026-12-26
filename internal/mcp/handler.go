@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -323,6 +324,7 @@ func (h *Handler) HandleToolCall(ctx context.Context, toolName string, params ma
 			return nil, err
 		}
 		h.attachBackendHint(ctx, toolName, result)
+		attachSetupHelp(result)
 		h.logger.DebugContext(ctx, "tool execution result", logKeyTool, toolName, "isError", result.IsError)
 		return result, nil
 	}
@@ -350,6 +352,18 @@ func (h *Handler) attachBackendHint(ctx context.Context, toolName string, result
 		contentKeyType: contentKeyText,
 		contentKeyText: notice,
 	}}, result.Content...)
+}
+
+// attachSetupHelp adds the pointer to help with the setup to the result of a
+// failed call, as a text block of its own after the failure itself.
+func attachSetupHelp(result *backend.ToolResult) {
+	if result == nil || result.SetupHelp == "" {
+		return
+	}
+	result.Content = append(slices.Clone(result.Content), map[string]any{
+		contentKeyType: contentKeyText,
+		contentKeyText: result.SetupHelp,
+	})
 }
 
 func (h *Handler) handleDiscoverTools(ctx context.Context, params map[string]any) (*backend.ToolResult, error) {

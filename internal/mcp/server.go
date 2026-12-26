@@ -45,6 +45,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/config"
 	"github.com/DunkelCloud/ToolMesh/internal/health"
 	"github.com/DunkelCloud/ToolMesh/internal/metrics"
+	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 	"github.com/DunkelCloud/ToolMesh/internal/userctx"
 	"github.com/redis/go-redis/v9"
 )
@@ -763,16 +764,21 @@ const msgInternalError = "Internal error"
 
 // toolCallErrorMessage maps a handler error to a client-safe JSON-RPC message.
 // Timeouts and cancellations get a specific, actionable message; every other
-// error stays generic so internal details are not leaked (M-17).
+// error stays generic so internal details are not leaked (M-17). A failure
+// that looks like an unfinished setup adds where the operator gets help, a
+// text of ToolMesh's own that quotes nothing of the error.
 func toolCallErrorMessage(err error) string {
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		return "Tool call timed out before the backend responded"
 	case errors.Is(err, context.Canceled):
 		return "Tool call was canceled"
-	default:
-		return msgInternalError
 	}
+	var failure *toolerr.Error
+	if errors.As(err, &failure) && failure.SetupHelp != "" {
+		return msgInternalError + ". " + failure.SetupHelp
+	}
+	return msgInternalError
 }
 
 func toolResultToMCP(result *backend.ToolResult) map[string]any {

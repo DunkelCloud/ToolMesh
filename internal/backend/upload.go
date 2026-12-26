@@ -34,6 +34,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/blob"
 	"github.com/DunkelCloud/ToolMesh/internal/credentials"
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
+	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 	"github.com/DunkelCloud/ToolMesh/internal/urlredact"
 	"github.com/DunkelCloud/ToolMesh/internal/userctx"
 )
@@ -545,14 +546,15 @@ func (u *uploadRun) run(raw string) *ToolResult {
 		case answerUnauthorized:
 			failures++
 			if err := a.auth.HandleUnauthorizedFor(u.ctx, ans.sent); err != nil {
-				return u.incomplete(fmt.Sprintf("renewing the credential failed: %v", err))
+				return withResultClass(u.incomplete(fmt.Sprintf("renewing the credential failed: %v", err)),
+					ErrorClass(withClass(err, toolerr.ClassAuth)))
 			}
 			query = true
 		case answerAuthFailed:
 			if remedy, ok := userCredentialResult(ans.err); ok {
 				return remedy
 			}
-			return u.incomplete(fmt.Sprintf("the credential could not be applied: %v", ans.err))
+			return withResultClass(u.incomplete(fmt.Sprintf("the credential could not be applied: %v", ans.err)), ErrorClass(ans.err))
 		case answerTransient:
 			query = true
 			if ans.cutOff {
@@ -584,7 +586,11 @@ func (u *uploadRun) run(raw string) *ToolResult {
 			if ans.err != nil {
 				reason += fmt.Sprintf(" (last: %v)", ans.err)
 			}
-			return u.incomplete(reason)
+			class := ErrorClass(ans.err)
+			if class == "" {
+				class = toolerr.ClassOfCode("", ans.status)
+			}
+			return withResultClass(u.incomplete(reason), class)
 		}
 	}
 }
@@ -685,7 +691,7 @@ func (u *uploadRun) openSession(retryer *dadl.Retryer) *ToolResult {
 			if remedy, ok := userCredentialResult(err); ok {
 				return remedy
 			}
-			return u.apiErrorText(err)
+			return u.apiErrorText(withClass(err, toolerr.ClassSchema))
 		}
 		resp, err := a.uploadHTTPClient.Do(req)
 		u.requests++
@@ -693,7 +699,7 @@ func (u *uploadRun) openSession(retryer *dadl.Retryer) *ToolResult {
 		var failure error
 		switch {
 		case err != nil:
-			failure = fmt.Errorf("session request: %w", redactTransportError(err))
+			failure = fmt.Errorf("session request: %w", withClass(redactTransportError(err), toolerr.ClassConnection))
 		default:
 			body, tooLarge := u.readBody(resp, a.responseLimit())
 			retryAfter = parseRetryAfter(resp.Header.Get(headerRetryAfter))
@@ -706,7 +712,7 @@ func (u *uploadRun) openSession(retryer *dadl.Retryer) *ToolResult {
 				sessionURI, err := sessionLocation(req.URL, resp.Header.Get(headerLocation))
 				if err != nil {
 					u.drop = true
-					return u.apiErrorText(err)
+					return u.apiErrorText(withClass(err, toolerr.ClassTarget))
 				}
 				sess.uri, sess.size, sess.mediaType, sess.stored, sess.sentLast = sessionURI, u.src.size, mediaType, 0, false
 				sess.secrets = addedQueryValues(req.URL, sessionURI)
@@ -864,7 +870,7 @@ func (u *uploadRun) send(ctx context.Context, offset, n int64) sessionAnswer {
 	}
 	req.Header.Set(headerContentRange, contentRange)
 	if err := a.auth.InjectAuth(ctx, req); err != nil {
-		return sessionAnswer{kind: answerAuthFailed, err: err}
+		return sessionAnswer{kind: answerAuthFailed, err: withClass(err, toolerr.ClassAuth)}
 	}
 
 	resp, err := a.uploadHTTPClient.Do(req)
@@ -872,7 +878,7 @@ func (u *uploadRun) send(ctx context.Context, offset, n int64) sessionAnswer {
 	if err != nil {
 		a.logger.DebugContext(u.ctx, "resumable upload request failed",
 			"backend", a.spec.Backend.Name, "tool", u.toolName, "offset", offset, "bytes", n, "error", redactTransportError(err))
-		return sessionAnswer{kind: answerTransient, err: redactTransportError(err)}
+		return sessionAnswer{kind: answerTransient, err: withClass(redactTransportError(err), toolerr.ClassConnection)}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	a.logger.DebugContext(u.ctx, "resumable upload request",
@@ -916,7 +922,7 @@ func (u *uploadRun) send(ctx context.Context, offset, n int64) sessionAnswer {
 func (u *uploadRun) readBody(resp *http.Response, limit int64) ([]byte, error) {
 	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return nil, fmt.Errorf("read response: %w", redactTransportError(err))
+		return nil, fmt.Errorf("read response: %w", withClass(redactTransportError(err), toolerr.ClassConnection))
 	}
 	if int64(len(b)) > limit {
 		return nil, u.a.responseTooLarge(u.ctx, u.tool, resp, int64(len(b)), limit, false)
@@ -1108,15 +1114,16 @@ func (u *uploadRun) apiError(err error, note string) *ToolResult {
 	if note != "" {
 		text += ". " + note
 	}
-	return u.apiErrorText(errors.New(text))
+	return withResultClass(u.apiErrorText(errors.New(text)), ErrorClass(err))
 }
 
 // apiErrorText returns an error that is not an API error as the call's
 // error result.
 func (u *uploadRun) apiErrorText(err error) *ToolResult {
 	return u.withUploadMetadata(&ToolResult{
-		Content: []any{textContent("Error: " + u.redact(err.Error()))},
-		IsError: true,
+		Content:      []any{textContent("Error: " + u.redact(err.Error()))},
+		IsError:      true,
+		FailureClass: ErrorClass(err),
 	}, nil)
 }
 

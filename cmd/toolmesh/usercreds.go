@@ -57,24 +57,9 @@ const (
 // data directory. It returns nil without TOOLMESH_USER_CREDENTIALS_KEY: the
 // store is opt-in, because its key is the operator's to create and keep.
 func newUserCredentialSetup(cfg *config.Config, logger *slog.Logger) (*userCredentialSetup, error) {
-	if cfg.UserCredentialsKey == "" {
-		if cfg.UserCredentialsKeyNext != "" {
-			return nil, fmt.Errorf("%s is set without %s: it only names the key to change to. Put the key in use into %s", userCredentialsKeyNextEnv, userCredentialsKeyEnv, userCredentialsKeyEnv)
-		}
-		return nil, nil
-	}
-	key, err := credentials.ParseUserCredentialsKey(cfg.UserCredentialsKey)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", userCredentialsKeyEnv, err)
-	}
-	var next []byte
-	if cfg.UserCredentialsKeyNext != "" {
-		if next, err = credentials.ParseUserCredentialsKey(cfg.UserCredentialsKeyNext); err != nil {
-			return nil, fmt.Errorf("%s: %w", userCredentialsKeyNextEnv, err)
-		}
-		if subtle.ConstantTimeCompare(key, next) == 1 {
-			return nil, fmt.Errorf("%s is the same key as %s: there is nothing to change to. Remove it, or set a new key", userCredentialsKeyNextEnv, userCredentialsKeyEnv)
-		}
+	key, next, err := userCredentialKeys(cfg)
+	if err != nil || key == nil {
+		return nil, err
 	}
 	// The keys are taken out of the configuration and out of the environment
 	// once they are read: child processes such as stdio backends are started
@@ -129,6 +114,31 @@ func newUserCredentialSetup(cfg *config.Config, logger *slog.Logger) (*userCrede
 	}
 	logger.Info("user credential store initialized", "dataDir", cfg.DataDir, "keyId", state.KeyID, "values", state.Readable+state.Unreadable)
 	return setup, nil
+}
+
+// userCredentialKeys reads the key of the store for credentials of users and
+// the key to change to from the configuration. key is nil when the store is
+// off, and next when there is no change.
+func userCredentialKeys(cfg *config.Config) (key, next []byte, err error) {
+	if cfg.UserCredentialsKey == "" {
+		if cfg.UserCredentialsKeyNext != "" {
+			return nil, nil, fmt.Errorf("%s is set without %s: it only names the key to change to. Put the key in use into %s", userCredentialsKeyNextEnv, userCredentialsKeyEnv, userCredentialsKeyEnv)
+		}
+		return nil, nil, nil
+	}
+	if key, err = credentials.ParseUserCredentialsKey(cfg.UserCredentialsKey); err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", userCredentialsKeyEnv, err)
+	}
+	if cfg.UserCredentialsKeyNext == "" {
+		return key, nil, nil
+	}
+	if next, err = credentials.ParseUserCredentialsKey(cfg.UserCredentialsKeyNext); err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", userCredentialsKeyNextEnv, err)
+	}
+	if subtle.ConstantTimeCompare(key, next) == 1 {
+		return nil, nil, fmt.Errorf("%s is the same key as %s: there is nothing to change to. Remove it, or set a new key", userCredentialsKeyNextEnv, userCredentialsKeyEnv)
+	}
+	return key, next, nil
 }
 
 // credentialsPageBase is the address users reach the credentials page at,

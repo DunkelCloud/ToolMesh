@@ -69,6 +69,8 @@ type Executor struct {
 	// kitHolder tells which kits a caller has been granted; nil when kits
 	// cannot be granted.
 	kitHolder KitHolder
+	// watcher follows how calls end; nil when nobody does.
+	watcher CallWatcher
 	// now dates hint proofs; nil means the wall clock (see SetClock).
 	now func() time.Time
 }
@@ -78,6 +80,28 @@ type Executor struct {
 // ([userctx.UserContext.GrantBinding]).
 type KitHolder interface {
 	HeldKits(ctx context.Context, userID, binding string) (whole []string, parts []authz.KitPart)
+}
+
+// CallWatcher follows how the calls of an installation end, for its operator.
+type CallWatcher interface {
+	// CallEnded is told of every call of a backend: whether it succeeded,
+	// and if not, the class of the failure ("" when it fits none).
+	CallEnded(backend string, success bool, class toolerr.Class)
+	// SetupHelp returns a note that points to help with the setup, for the
+	// answer to a call that failed with this class; "" when there is none
+	// to give.
+	SetupHelp(backend string, class toolerr.Class) string
+}
+
+// SetCallWatcher makes the executor report how calls end to w.
+func (e *Executor) SetCallWatcher(w CallWatcher) { e.watcher = w }
+
+// setupHelp returns the note of the call watcher for a failed call.
+func (e *Executor) setupHelp(backendName string, class toolerr.Class) string {
+	if e.watcher == nil || backendName == "" {
+		return ""
+	}
+	return e.watcher.SetupHelp(backendName, class)
 }
 
 // SetKitHolder makes every check pass the kits the caller holds according to
@@ -287,7 +311,7 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 			entry.DurationMs = time.Since(start).Milliseconds()
 			entry.Status = statusError
 			entry.Error = fmt.Sprintf("authz check failed: %v", err)
-			e.recordAudit(ctx, entry)
+			e.recordAudit(ctx, entry, toolerr.ClassPolicy)
 			return nil, callFailure(traceID, fmt.Errorf("authz check failed: %w", err))
 		}
 		if !allowed {
@@ -304,7 +328,7 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 			if len(kits) > 0 {
 				addMetadata(&entry, metaRemedyKits, strings.Join(kits, ","))
 			}
-			e.recordAudit(ctx, entry)
+			e.recordAudit(ctx, entry, toolerr.ClassPolicy)
 			return backend.RefusalResult(toolerr.CodeDenied, traceID,
 				fmt.Sprintf("User %s is not authorized to execute tool %s.%s", uc.UserID, req.ToolName, remedy)), nil
 		}
@@ -328,7 +352,7 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 		entry.Status = statusDenied
 		entry.Error = errHintProofMissing
 		addMetadata(&entry, metaHintRequired, hintBackend)
-		e.recordAudit(ctx, entry)
+		e.recordAudit(ctx, entry, toolerr.ClassPolicy)
 		return &backend.ToolResult{
 			IsError: true,
 			Content: []any{map[string]any{
@@ -354,8 +378,8 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 			entry.DurationMs = time.Since(start).Milliseconds()
 			entry.Status = statusError
 			entry.Error = err.Error()
-			e.recordAudit(ctx, entry)
 			rejected := backend.ParamErrorResult(err)
+			e.recordAudit(ctx, entry, backend.ResultClass(rejected))
 			if rejected.Metadata == nil {
 				rejected.Metadata = make(map[string]any)
 			}
@@ -400,7 +424,7 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 			if len(kits) > 0 {
 				addMetadata(&entry, metaRemedyKits, strings.Join(kits, ","))
 			}
-			e.recordAudit(ctx, entry)
+			e.recordAudit(ctx, entry, toolerr.ClassPolicy)
 			msg := "Gate rejected (pre-execution): " + err.Error()
 			if remedy != "" {
 				msg = strings.TrimSuffix(msg, ".") + "." + remedy
@@ -441,8 +465,11 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 		entry.DurationMs = time.Since(start).Milliseconds()
 		entry.Status = statusError
 		entry.Error = err.Error()
-		e.recordAudit(ctx, entry)
-		return nil, callFailure(traceID, fmt.Errorf("backend execution failed for %s: %w", req.ToolName, err))
+		class := backend.ErrorClass(err)
+		e.recordAudit(ctx, entry, class)
+		failure := callFailure(traceID, fmt.Errorf("backend execution failed for %s: %w", req.ToolName, err))
+		failure.SetupHelp = e.setupHelp(entry.Backend, class)
+		return nil, failure
 	}
 	if result != nil && result.IsError {
 		redactErrorResult(result)
@@ -486,7 +513,7 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 			entry.DurationMs = time.Since(start).Milliseconds()
 			entry.Status = statusDenied
 			entry.Error = fmt.Sprintf("gate rejected (post-execution): %v", err)
-			e.recordAudit(ctx, entry)
+			e.recordAudit(ctx, entry, toolerr.ClassPolicy)
 			return backend.RefusalResult(toolerr.CodeGateRejected, traceID,
 				fmt.Sprintf("Gate rejected (post-execution): %s", err)), nil
 		}
@@ -505,14 +532,22 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 	result.Metadata["user"] = uc.UserID
 	result.Metadata[backend.MetadataKeyTraceID] = traceID
 
-	// Step 6: Record audit entry (success)
+	// Step 6: Record audit entry: the call went through the pipeline, and
+	// its result says whether it succeeded.
 	entry.DurationMs = duration
+	class := backend.ResultClass(result)
 	if result.IsError {
 		entry.Status = statusError
 	} else {
 		entry.Status = statusSuccess
 	}
-	e.recordAudit(ctx, entry)
+	e.recordAudit(ctx, entry, class)
+	// A credential the calling user has to store themselves is no matter of
+	// the setup, and the result says already what to do.
+	code, _ := result.Metadata[backend.MetadataKeyErrorCode].(string)
+	if result.IsError && !toolerr.IsUserCredentialCode(code) {
+		result.SetupHelp = e.setupHelp(entry.Backend, class)
+	}
 
 	e.logger.InfoContext(ctx, "tool execution complete",
 		"tool", req.ToolName,
@@ -528,7 +563,7 @@ func (e *Executor) ExecuteTool(ctx context.Context, req ExecuteToolRequest) (*ba
 // callFailure is the error of a call that ended without a result, with the
 // trace ID of the call, so that a script that catches it can name the call.
 // Its text is err's own.
-func callFailure(traceID string, err error) error {
+func callFailure(traceID string, err error) *toolerr.Error {
 	failure := toolerr.From(err)
 	failure.TraceID = traceID
 	return failure
@@ -560,7 +595,7 @@ func (e *Executor) CheckChild(ctx context.Context, toolName string, params map[s
 		authzReq := e.authzRequest(uc, toolName, toolAccess, holding)
 		allowed, err := e.authorizer.Check(ctx, authzReq)
 		if err != nil {
-			return fmt.Errorf("authz check failed for child tool %s: %w", toolName, err)
+			return toolerr.WithClass(toolerr.ClassPolicy, fmt.Errorf("authz check failed for child tool %s: %w", toolName, err))
 		}
 		if !allowed {
 			return toolerr.New(toolerr.CodeDenied,
@@ -595,12 +630,14 @@ func (e *Executor) CheckChild(ctx context.Context, toolName string, params map[s
 	return nil
 }
 
-// recordAudit persists an audit entry, logging any store errors.
+// recordAudit persists an audit entry, logging any store errors, and counts
+// the call. class is the class of the failure the entry is about, "" for a
+// success or a failure that fits none.
 // By design, audit recording failures do not block the tool response — availability
 // is prioritized over auditability. The error is logged so operators can detect
 // audit store issues. For strict audit requirements, configure an external audit
 // pipeline or monitor for these log entries.
-func (e *Executor) recordAudit(ctx context.Context, entry audit.AuditEntry) {
+func (e *Executor) recordAudit(ctx context.Context, entry audit.AuditEntry, class toolerr.Class) {
 	if e.audit != nil {
 		if err := e.audit.Record(ctx, entry); err != nil {
 			e.logger.ErrorContext(ctx, "failed to record audit entry",
@@ -610,8 +647,16 @@ func (e *Executor) recordAudit(ctx context.Context, entry audit.AuditEntry) {
 			)
 		}
 	}
+	success := entry.Status == statusSuccess
 	if e.telemetry != nil && entry.Backend != "" {
-		e.telemetry.RecordCall(entry.Backend, entry.Status == statusSuccess)
+		if success {
+			e.telemetry.RecordCall(entry.Backend, true)
+		} else {
+			e.telemetry.RecordFailure(entry.Backend, class)
+		}
+	}
+	if e.watcher != nil && entry.Backend != "" {
+		e.watcher.CallEnded(entry.Backend, success, class)
 	}
 	// Prometheus metric — recorded here (rather than at the MCP handler) so that
 	// individual tool calls made from inside execute_code's JS body are counted

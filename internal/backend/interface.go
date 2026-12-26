@@ -15,7 +15,11 @@
 // Package backend defines the core abstractions for tool execution backends.
 package backend
 
-import "context"
+import (
+	"context"
+
+	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
+)
 
 // ToolDescriptor describes a single tool exposed by a backend.
 type ToolDescriptor struct {
@@ -46,6 +50,19 @@ type ToolResult struct {
 	Content  []any          `json:"content"` // MCP content blocks
 	IsError  bool           `json:"isError"`
 	Metadata map[string]any `json:"metadata"` // latency, backend name, etc.
+
+	// FailureClass is the class of the failure, set by a backend that knows
+	// more than the metadata tells (see ResultClass). It counts failures and
+	// is no part of what the caller gets.
+	FailureClass toolerr.Class `json:"-"`
+	// notSent says that the call was refused before anything was sent. Its
+	// status is then none of the API's.
+	notSent bool
+	// SetupHelp tells the operator of the installation where to get help
+	// with a failure that looks like an unfinished setup; "" for none. It
+	// stays out of Content, which a script and a response transform read as
+	// one unit; the place that answers the caller adds it.
+	SetupHelp string `json:"-"`
 }
 
 // ToolBackend is the interface that all tool execution backends must implement.

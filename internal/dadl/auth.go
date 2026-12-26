@@ -436,21 +436,58 @@ func (a *RestAuth) PerUser() bool { return a.perUser }
 // does not make a name missing.
 func (a *RestAuth) MissingCredentials(ctx context.Context) []string {
 	var missing []string
+	for _, c := range a.CredentialStates(ctx) {
+		if c.Missing && !c.Optional {
+			missing = append(missing, c.Name)
+		}
+	}
+	return missing
+}
+
+// CredentialState says whether a credential a backend reads is there. It
+// never holds the value.
+type CredentialState struct {
+	// Name is the credential name as the configuration writes it, and Field
+	// the setting it stands in, such as "auth.credential". A name that is
+	// not set may be the credential itself, written into the wrong place;
+	// Field never holds anything of the operator's.
+	Name, Field string
+	// PerUser marks a credential every user stores for themselves; neither
+	// Set nor Missing is true for it.
+	PerUser bool
+	// Optional marks a credential the backend may go without.
+	Optional bool
+	// Set reports that the credential store of the instance has a value, and
+	// Missing that it has none. Neither is true when the store fails.
+	Set, Missing bool
+}
+
+// StateOfCredential asks the credential store of the instance whether it has
+// the credential name, which stands in the setting field.
+func StateOfCredential(ctx context.Context, creds credentials.CredentialStore, field, name string) CredentialState {
+	_, err := creds.Get(ctx, name, credentials.TenantInfo{})
+	return CredentialState{Name: name, Field: field, Set: err == nil, Missing: errors.Is(err, credentials.ErrCredentialNotFound)}
+}
+
+// CredentialStates returns the credentials the auth block reads, each once,
+// in the order it reads them.
+func (a *RestAuth) CredentialStates(ctx context.Context) []CredentialState {
+	var states []CredentialState
 	seen := make(map[string]bool)
-	for _, name := range a.config.CredentialNames() {
-		key := strings.ToLower(name)
+	for _, ref := range readCredentialRefs(a.config) {
+		key := strings.ToLower(ref.name)
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
-		if (a.perUser && a.accounts.PerUser(name)) || a.worksWithout(ctx, name) {
-			continue
+		state := CredentialState{Name: ref.name, Field: ref.where, PerUser: true}
+		if a.accounts == nil || !a.accounts.PerUser(ref.name) {
+			state = StateOfCredential(ctx, a.creds, ref.where, ref.name)
 		}
-		if _, err := a.creds.Get(ctx, name, credentials.TenantInfo{}); errors.Is(err, credentials.ErrCredentialNotFound) {
-			missing = append(missing, name)
-		}
+		state.Optional = a.worksWithout(ctx, ref.name)
+		states = append(states, state)
 	}
-	return missing
+	return states
 }
 
 // sigV4TemporaryKeyPrefix starts the access key IDs AWS STS issues. Such a

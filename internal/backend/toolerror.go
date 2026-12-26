@@ -92,8 +92,10 @@ func failureCode(err error) string {
 }
 
 // withFailureCode puts the semantic code err carries into the metadata of
-// the error result built for it, unless the result has one already.
+// the error result built for it, unless the result has one already, and
+// notes the class of the failure.
 func withFailureCode(result *ToolResult, err error) *ToolResult {
+	result.FailureClass = ErrorClass(err)
 	code := failureCode(err)
 	if code == "" {
 		return result

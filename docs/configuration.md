@@ -3031,7 +3031,7 @@ docker compose up -d
 
 **What it leaves alone.** It writes nothing, also not to the data directory, and connects to no backend and not to Redis. It starts no stdio server, logs in nowhere and runs no policy and no script of a unit. There are two things it does as a start does: with `CREDENTIAL_STORE=command` it runs the credential command once, and for a REST backend with `allow_private_url: false` it looks up the host name of the API. Whether a host answers, [`toolmesh doctor`](#diagnostics-toolmesh-doctor) tells.
 
-**What it cannot check.** Which tools an MCP server has is known only once ToolMesh is connected to it, and which tools a unit has only once its backends are connected and its script has run. The check reports the names of such tools as not checked, and for a unit also its backends and its script. A backend that does not load is an error of its own; the names of its tools are then not checked either.
+**What it cannot check.** Which tools an MCP server has is known only once ToolMesh is connected to it, and which tools a unit has only once its backends are connected and its script has run. The check reports the names of such tools as not checked, and for a unit also its backends and its script. A backend that does not load is an error of its own; the names of its tools are then not checked either. The security controls that are relaxed (`SECURITY POSTURE` in the start log) are not part of the report: they are choices, not mistakes in a file.
 
 **Findings.** Each has a severity, the file, the line, a code and a message:
 

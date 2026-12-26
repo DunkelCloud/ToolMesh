@@ -170,6 +170,7 @@ Full spec: [dadl.ai/spec](https://dadl.ai/spec/dadl-spec-v0.2)
 docker compose up -d              # Start ToolMesh
 docker compose logs -f toolmesh   # View logs
 docker compose up -d              # Apply a changed .env
+docker compose run --rm toolmesh check  # Check the configuration, changes nothing
 curl http://localhost:8123/health  # Health check
 ```
 

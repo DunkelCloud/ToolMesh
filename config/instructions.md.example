@@ -1,0 +1,5 @@
+ToolMesh gives you the systems of Example Inc.
+
+- Tasks and their state: `tickets`. Look for an existing ticket before you create one.
+- Documentation and decisions: `wiki`. When a question is about how we do something, search there first.
+- `netbox` has the hosts and addresses. It is the source of truth; the wiki can be out of date.

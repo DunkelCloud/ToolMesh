@@ -24,7 +24,7 @@ All configuration is done via environment variables. Copy `.env.example` to `.en
 
 The MCP endpoint speaks two generations of the protocol and decides per request which one a request belongs to. A client needs no setting for it, and neither does ToolMesh.
 
-- **2026-07-28**, the revision without sessions and without an `initialize` handshake. Every request names the revision and the client's capabilities in the `_meta` of its params, and repeats the revision, the method and, on a tool call, the tool name in the headers `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name`. A client may ask `server/discover` first; it does not have to.
+- **2026-07-28**, the revision without sessions and without an `initialize` handshake. Every request names the revision and the client's capabilities in the `_meta` of its params, and repeats the revision, the method and, on a tool call, the tool name in the headers `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name`. On `resources/read`, which reads a file of a [skill](#skills), `Mcp-Name` has the address of the file. A client may ask `server/discover` first; it does not have to.
 - **2025-11-25** and the revisions before it, which open with `initialize`. A request that names no revision in its body, and none or one of these in its `MCP-Protocol-Version` header, is answered as before.
 
 ToolMesh keeps nothing between two requests in either generation, so several instances behind a load balancer need no session affinity.
@@ -33,7 +33,7 @@ What a request of revision 2026-07-28 says in its headers has to be what it says
 
 | Request | Status | JSON-RPC error |
 |---------|--------|----------------|
-| A header is missing, occurs twice, or names another revision, method or tool than the body | `400` | `-32020` (`HeaderMismatch`) |
+| A header is missing, occurs twice, or names another revision, method, tool or address than the body | `400` | `-32020` (`HeaderMismatch`) |
 | `_meta` lacks the revision or the client capabilities | `400` | `-32602` |
 | The revision is one ToolMesh does not speak | `400` | `-32022`, with the revisions it does speak in `data.supported` |
 | The method does not exist in this revision, `initialize` and `ping` among them | `404` | `-32601` |
@@ -2255,6 +2255,82 @@ grows, scripts on this server get failures they may not look at.
 
 The reasons for the change are in
 [ADR-0008](adr/0008-tool-errors-in-execute-code.md).
+
+## Instructions and Skills
+
+Tool descriptions say what a tool does. They do not say that your tickets are in one system and the documentation in another, or how your team writes a wiki page. Two kinds of text tell the model, and you write both:
+
+- **Instructions**, a short text every client gets when it connects: which systems are here and what to use when.
+- **Skills**, longer texts for one kind of task each. The client gets their names and descriptions and loads a skill when a task calls for it.
+
+What an agent must know before it uses one backend belongs in the [hint of the backend](#backend-hints), which ToolMesh can enforce. Instructions and skills are advice: whether a client passes them on and whether the model follows them is up to those two.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `TOOLMESH_INSTRUCTIONS_FILE` | `/app/config/instructions.md` | The file with the instructions |
+| `TOOLMESH_SKILLS_DIR` | `/app/config/skills` | The directory of the skills, one directory for each |
+
+Both are optional. Without them the endpoint behaves as if there were no such settings.
+
+**Every authenticated caller can read all of it**, whatever its [grants](#authorization) allow, also the names of systems it may not use. So put no credentials and nothing confidential into these texts. And they reach the agents of all users: whoever can write to these files influences what those agents do. Reading them passes no [policy](#gate-policies) and leaves no audit entry; the log has a line `skill file read` with the file and the user.
+
+### Instructions
+
+```bash
+cp config/instructions.md.example config/instructions.md
+```
+
+```markdown
+ToolMesh gives you the systems of Example Inc.
+
+- Tasks and their state: `tickets`. Look for an existing ticket before you create one.
+- Documentation and decisions: `wiki`. When a question is about how we do something, search there first.
+- `netbox` has the hosts and addresses. It is the source of truth; the wiki can be out of date.
+```
+
+The text is sent as `instructions` with `initialize` and `server/discover`. Keep it short, because it takes up room in the context of every conversation. Claude Code shows a model the first 4,096 characters, so ToolMesh logs a warning above that; it does not use a file of more than 32 KiB.
+
+### Skills
+
+A skill is a directory with a `SKILL.md` and, if you like, more files it refers to:
+
+```text
+config/skills/
+└── wiki-pages/
+    ├── SKILL.md
+    └── references/
+        └── naming.md
+```
+
+```markdown
+---
+name: wiki-pages
+description: How to write or change a page in the wiki. Use it before creating a page and when asked about naming or structure.
+---
+
+1. Search the wiki for the topic first and extend an existing page where there is one.
+2. Name the page as described in references/naming.md.
+```
+
+`name` is the name of the directory: lowercase letters, digits and single hyphens. By the `description` a model decides whether to load the skill, so say in it what the skill is for and when to use it.
+
+ToolMesh serves them with the MCP extension [Skills](https://modelcontextprotocol.io/extensions/skills/overview) (`io.modelcontextprotocol/skills`: `skills/list`, `skills/get` and `resources/read`, with addresses such as `skill://wiki-pages/SKILL.md`). A client has to support that extension; one that does not sees no skills, and its tools work as before. Skills that the MCP servers behind ToolMesh offer are not passed on.
+
+What a skill can have:
+
+- **Text files only**: `.md`, `.txt`, `.csv`, `.json`, `.yaml`, `.yml`, encoded in UTF-8. A skill with any other file, a script for example, is not used, since a client could run it on the machine of the user. Hidden files and what editors save on the side (`SKILL.md~`, `#SKILL.md#`) are ignored.
+- **Names** of files with letters, digits, `.`, `-` and `_`.
+- **Symbolic links** to a file, or for the whole directory of a skill, when they are relative and stay in the directory of the skills. Any other link is refused.
+- **A frontmatter every parser reads the same way.** Clients compare it with what ToolMesh says about it and drop a skill where the two differ. So values that YAML parsers disagree about have to be in quotes, such as `"yes"`, `"12:30"`, `"0755"` or `"2026-01-31"`; anchors, tags, tabs and `---` inside a value are refused. For a description over several lines use `>-`: with `>` it ends in a line break, which some clients lose.
+- **Limits**: 64 characters for the name, 1,024 for the description and 32 KiB for the whole frontmatter; 512 files in a skill, 1 MB per file, with paths of up to 10 levels and 400 characters. All skills together have at most 100 skills, 16 MiB of files and 512 KiB in the list a client gets; the skills that no longer fit, in alphabetical order, are left out.
+
+### Changing them
+
+ToolMesh looks at the files every 5 seconds and puts a change in force once two looks in a row find the same, so 5 to 10 seconds after it is saved and without a restart. New and removed skills are covered as well. The log line is `instructions and skills loaded, in force now`, with the names of the skills that were added, removed and changed. As long as one of the files keeps changing, ToolMesh waits with all of them.
+
+- **A text with a mistake does not stop anything.** ToolMesh starts without it and loads the others. When a text that is in force gets a mistake, the version from before stays in force until the file is right again or ToolMesh restarts. Both are logged at `ERROR` with the file, the line and the reason.
+- **Clients notice it later.** ToolMesh sends no change notifications. A client reads the instructions when it connects, and many keep the list of skills for a while: in Claude Code a new session or `/mcp` and *Reconnect* gets the new texts, and hosted clients can take longer.
+- **Mount the directory**, not single files, as for [users.yaml](#changing-users-and-api-keys). The shipped `docker-compose.yml` does.
 
 ## File Broker
 

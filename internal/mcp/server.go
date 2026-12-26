@@ -45,6 +45,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/blob"
 	"github.com/DunkelCloud/ToolMesh/internal/config"
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
+	"github.com/DunkelCloud/ToolMesh/internal/guidance"
 	"github.com/DunkelCloud/ToolMesh/internal/health"
 	"github.com/DunkelCloud/ToolMesh/internal/metrics"
 	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
@@ -66,6 +67,8 @@ type Server struct {
 	// decides on that snapshot.
 	users   atomic.Pointer[auth.UserStore]
 	apiKeys atomic.Pointer[auth.APIKeyStore]
+	// guidance is what the operator tells the models (see SetGuidance).
+	guidance atomic.Pointer[guidance.Set]
 	// approverKey reports whether a key, by its SHA-256, belongs to an
 	// approver; nil without approvers (see SetApproverKeyCheck).
 	approverKey func(keySHA256 string) bool
@@ -482,7 +485,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	// body says before anything is executed.
 	era, perr := negotiateProtocol(r, &req)
 	if perr == nil {
-		perr = validateRequest(r, &req, era)
+		perr = validateRequest(r, &req, era, len(s.Guidance().Skills()) > 0)
 	}
 	if perr != nil {
 		s.rejectRequest(w, r, &req, perr)
@@ -505,6 +508,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		s.handleInitialize(w, &req)
 	case era == eraHandshake && req.Method == methodPing:
 		s.writeResult(w, &req, map[string]any{})
+	case s.serveSkills(w, ctx, &req):
 	default:
 		s.writeError(w, &req, codeMethodNotFound, methodNotFoundMessage(&req))
 	}
@@ -635,11 +639,10 @@ func (s *Server) credentialConfigured() bool {
 // handleInitialize answers the handshake of the revisions up to 2025-11-25,
 // with that revision. A client of the stateless revision does not send it.
 func (s *Server) handleInitialize(w http.ResponseWriter, req *jsonRPCRequest) {
-	s.writeResult(w, req, map[string]any{
+	s.writeResult(w, req, s.describe(map[string]any{
 		"protocolVersion": protocolVersion20251125,
-		"capabilities":    serverCapabilities(),
 		"serverInfo":      serverInfo(),
-	})
+	}))
 }
 
 func (s *Server) handleToolsList(w http.ResponseWriter, ctx context.Context, req *jsonRPCRequest) {
@@ -669,10 +672,16 @@ func (s *Server) handleToolsList(w http.ResponseWriter, ctx context.Context, req
 		// The list is the caller's own: it holds only what they may use.
 		cacheable(result)
 	}
+	s.writeLargeResult(w, ctx, req, result)
+}
+
+// writeLargeResult answers a request whose result can be large enough to
+// count towards the answers that wait to be read (see roomForAnswer).
+func (s *Server) writeLargeResult(w http.ResponseWriter, ctx context.Context, req *jsonRPCRequest, result map[string]any) {
 	body := s.marshalResult(ctx, req, result)
 	release, err := s.roomForAnswer(ctx, len(body))
 	if err != nil {
-		s.logger.WarnContext(ctx, "tool list not sent: the client does not read its answers", "bytes", len(body), outcomeError, err)
+		s.logger.WarnContext(ctx, "answer not sent: the client does not read its answers", "method", req.Method, "bytes", len(body), outcomeError, err)
 		s.writeError(w, req, -32603, "the answers to your other requests that have not been read yet leave no room for this one")
 		return
 	}

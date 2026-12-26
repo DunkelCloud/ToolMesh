@@ -525,7 +525,7 @@ func TestToolsList_AnnotationsReadBySDKClient(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	client := mcpsdk.NewClient(&mcpsdk.Implementation{Name: "sdk-test", Version: "1"}, &mcpsdk.ClientOptions{Capabilities: &mcpsdk.ClientCapabilities{}})
+	client := mcpsdk.NewClient(&mcpsdk.Implementation{Name: testSDKClient, Version: "1"}, &mcpsdk.ClientOptions{Capabilities: &mcpsdk.ClientCapabilities{}})
 	session, err := client.Connect(ctx, &mcpsdk.StreamableClientTransport{
 		Endpoint:   ts.URL + "/mcp",
 		HTTPClient: &http.Client{Transport: bearerRoundTripper{base: http.DefaultTransport}},

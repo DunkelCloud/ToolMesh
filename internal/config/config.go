@@ -213,6 +213,11 @@ type Config struct {
 	// existing config volume mount covers it without extra plumbing.
 	UnitsDir string
 
+	// What the operator tells the models: a file with the instructions of
+	// the MCP server and a directory with skills.
+	InstructionsPath string
+	SkillsDir        string
+
 	// Tool definitions directory (TypeScript canonical source)
 	ToolsDir string
 
@@ -404,6 +409,8 @@ func Load() (*Config, error) {
 		DADLDir:                 envStr("TOOLMESH_DADL_DIR", "/app/dadl"),
 		PoliciesDir:             envStr("TOOLMESH_POLICIES_DIR", "/app/policies"),
 		UnitsDir:                envStr("TOOLMESH_UNITS_DIR", "/app/config/units"),
+		InstructionsPath:        envStr("TOOLMESH_INSTRUCTIONS_FILE", "/app/config/instructions.md"),
+		SkillsDir:               envStr("TOOLMESH_SKILLS_DIR", "/app/config/skills"),
 		ToolsDir:                envStr("TOOLMESH_TOOLS_DIR", "/app/tools"),
 		UsersConfigPath:         envStr("TOOLMESH_USERS_CONFIG", "/app/config/users.yaml"),
 		APIKeysConfigPath:       envStr("TOOLMESH_APIKEYS_CONFIG", "/app/config/apikeys.yaml"),

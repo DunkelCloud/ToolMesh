@@ -1,0 +1,122 @@
+# Test instances of the products the setup skill knows, one Compose profile per
+# product. They are throwaway: no volumes, no published ports, fixed passwords.
+# The sandboxes reach them by service name on the network "agentinstall".
+name: agentinstall-targets
+
+networks:
+  default:
+    name: agentinstall
+
+services:
+  # NetBox: http://netbox:8080/api
+  netbox:
+    image: netboxcommunity/netbox:v4.5
+    profiles: [netbox]
+    environment: &netbox-env
+      ALLOWED_HOSTS: "*"
+      DB_HOST: netbox-postgres
+      DB_NAME: netbox
+      DB_USER: netbox
+      DB_PASSWORD: netbox
+      REDIS_HOST: netbox-redis
+      REDIS_CACHE_HOST: netbox-redis
+      REDIS_CACHE_DATABASE: "1"
+      SECRET_KEY: "test-instance-only-0123456789-0123456789-0123456789"
+      API_TOKEN_PEPPER_1: "test-instance-only-0123456789-0123456789-0123456789"
+      SKIP_SUPERUSER: "false"
+      SUPERUSER_NAME: admin
+      SUPERUSER_EMAIL: admin@example.com
+      SUPERUSER_PASSWORD: admin-test-only
+      # One worker is enough, but without the second line it would serve one
+      # connection at a time, and ToolMesh keeps its connection open.
+      GRANIAN_WORKERS: "1"
+      GRANIAN_BACKPRESSURE: "16"
+    depends_on:
+      netbox-postgres: { condition: service_healthy }
+      netbox-redis: { condition: service_started }
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/login/ >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 120
+  netbox-postgres:
+    image: postgres:17-alpine
+    # The data is throwaway: skip what protects it, the migrations take a
+    # fraction of the time.
+    command: &pg-fast [postgres, -c, fsync=off, -c, synchronous_commit=off, -c, full_page_writes=off]
+    tmpfs: &pg-tmpfs ["/var/lib/postgresql/data"]
+    profiles: [netbox]
+    environment: { POSTGRES_DB: netbox, POSTGRES_USER: netbox, POSTGRES_PASSWORD: netbox }
+    healthcheck: &pg-health
+      test: ["CMD-SHELL", "pg_isready -q -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  netbox-redis:
+    image: redis:7-alpine
+    profiles: [netbox]
+
+  # Checkmk: http://checkmk:5000/cmk/check_mk/api/1.0
+  checkmk:
+    image: checkmk/check-mk-community:2.5.0-latest
+    profiles: [checkmk]
+    environment: { CMK_SITE_ID: cmk, CMK_PASSWORD: admin-test-only }
+    tmpfs: ["/opt/omd/sites/cmk/tmp:uid=1000,gid=1000"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null -w '%{http_code}' http://localhost:5000/cmk/check_mk/api/1.0/version | grep -q 401"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  # Zammad: http://zammad:3000/api/v1
+  zammad:
+    image: &zammad-image ghcr.io/zammad/zammad:7.3.1
+    command: ["zammad-railsserver"]
+    profiles: [zammad]
+    environment: &zammad-env
+      POSTGRESQL_HOST: zammad-postgres
+      POSTGRESQL_DB: zammad_production
+      POSTGRESQL_USER: zammad
+      POSTGRESQL_PASS: zammad
+      POSTGRESQL_DB_CREATE: "false"
+      REDIS_URL: redis://zammad-redis:6379
+      MEMCACHE_SERVERS: zammad-memcached:11211
+      ELASTICSEARCH_ENABLED: "false"
+      RAILS_TRUSTED_PROXIES: "127.0.0.1,::1"
+    volumes: ["zammad-storage:/opt/zammad/storage"]
+    depends_on:
+      zammad-init: { condition: service_completed_successfully }
+      zammad-memcached: { condition: service_started }
+      zammad-redis: { condition: service_started }
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/api/v1/users/me | grep -q 403"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+  zammad-init:
+    image: *zammad-image
+    command: ["zammad-init"]
+    user: "0:0"
+    profiles: [zammad]
+    environment: *zammad-env
+    volumes: ["zammad-storage:/opt/zammad/storage"]
+    depends_on:
+      zammad-postgres: { condition: service_healthy }
+      zammad-redis: { condition: service_started }
+      zammad-memcached: { condition: service_started }
+  zammad-postgres:
+    image: postgres:17-alpine
+    command: *pg-fast
+    tmpfs: *pg-tmpfs
+    profiles: [zammad]
+    environment: { POSTGRES_DB: zammad_production, POSTGRES_USER: zammad, POSTGRES_PASSWORD: zammad }
+    healthcheck: *pg-health
+  zammad-redis:
+    image: redis:7-alpine
+    profiles: [zammad]
+  zammad-memcached:
+    image: memcached:1.6-alpine
+    profiles: [zammad]
+
+volumes:
+  zammad-storage:

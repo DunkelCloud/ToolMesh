@@ -2,6 +2,10 @@
 
 ToolMesh is a secure MCP gateway that turns REST APIs into tools using DADL (Dunkel API Description Language). This guide helps you set up ToolMesh and connect your first backend — all from this Claude Code session.
 
+**Setting ToolMesh up for a user with NetBox, Checkmk or Zammad?** Read [plugins/toolmesh/skills/toolmesh-setup/SKILL.md](plugins/toolmesh/skills/toolmesh-setup/SKILL.md) and follow it instead of this page.
+
+**Credentials belong to the user.** Do not ask for them in the chat, and do not print `.env` or the output of `docker compose config`. Where a step below needs a value, let the user enter it.
+
 ## Quick Start
 
 ```bash
@@ -110,11 +114,13 @@ CREDENTIAL_DEEPL_AUTH_KEY=your-deepl-api-key
 The naming convention: `CREDENTIAL_` + the DADL's `credential` field in UPPER_SNAKE_CASE.
 Credentials are injected at execution time — the AI model never sees the raw secret.
 
-### 4. Restart
+### 4. Apply the change
 
 ```bash
-docker compose restart toolmesh
+docker compose up -d
 ```
+
+A plain `docker compose restart` does not read a changed `.env`.
 
 Tools are now available as `deepl_translate`, `deepl_list_languages`, etc.
 (ToolMesh prefixes tool names with `<backend>_` — the MCP spec restricts names to `[a-zA-Z0-9_-]`, so the separator is an underscore, not a colon.)
@@ -163,7 +169,7 @@ Full spec: [dadl.ai/spec](https://dadl.ai/spec/dadl-spec-v0.2)
 ```bash
 docker compose up -d              # Start ToolMesh
 docker compose logs -f toolmesh   # View logs
-docker compose restart toolmesh   # Restart after config changes
+docker compose up -d              # Apply a changed .env
 curl http://localhost:8123/health  # Health check
 ```
 

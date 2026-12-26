@@ -16,7 +16,7 @@
 // implements. Exit code 1 if any file has an error; warnings do not fail the
 // run.
 //
-// It covers three classes:
+// It covers four classes:
 //
 //   - Structural faults that stop a file loading at all (spec §15.2) — a
 //     missing method, an unknown auth type, a composite naming a tool that
@@ -30,12 +30,19 @@
 //     A key the spec does not define is an error. It was invented or
 //     misspelled — `next_link_header` where the spec says `total_pages_header`
 //     — and nothing will ever honor it. Without a linter it reaches production
-//     as a line in a startup log nobody reads.
+//     as a line in a startup log nobody reads. The same holds for a key the
+//     spec defines at another place: `redact` directly under a tool instead
+//     of under its response masks nothing, in any version.
 //
-//     A key the spec does define is a warning: the file is correct and this
+//     A key the spec does define at that place is a warning: the file is correct and this
 //     build is behind. `max_body_size` sat in that state for months. Failing
 //     an author's build over a gap in the runtime would put the complaint on
 //     the wrong side.
+//
+//   - Features that a file uses and does not list in requires.features
+//     although the spec demands it (spec §15.3): redact, idempotency and
+//     refresh_token_rotation. A runtime without the feature would load the
+//     file and hand out what it was told to mask.
 //
 //   - Security violations in composite JavaScript.
 //
@@ -172,8 +179,9 @@ Flags:
   -warn          report every key this ToolMesh version does not implement as a
                  warning, not an error (for files targeting a newer spec version)
   -schema PATH   canonical DADL JSON Schema (default docs/schema/dadl-v0.2.schema.json).
-                 A key the spec defines but this build does not implement is a
-                 warning; a key the spec does not define at all is an error.
+                 A key the spec defines at its place but this build does not
+                 implement is a warning; a key the spec does not define, or
+                 defines at another place only, is an error.
 
 Exit codes:
   0  no errors
@@ -230,7 +238,7 @@ func collectPaths(args []string) ([]string, error) {
 
 // lintFile runs every check against one file. A parse failure is terminal for
 // that file — the later checks need a parsed spec — so it is reported alone.
-func lintFile(path string, keys specKeys, warnOnly bool) fileReport {
+func lintFile(path string, keys *specKeys, warnOnly bool) fileReport {
 	r := fileReport{path: path}
 
 	spec, err := dadl.Parse(path)
@@ -240,18 +248,26 @@ func lintFile(path string, keys specKeys, warnOnly bool) fileReport {
 	}
 
 	for _, w := range spec.Warnings {
-		switch {
-		case !dadl.IsUnknownKeyWarning(w):
+		if !dadl.IsUnknownKeyWarning(w) || warnOnly {
 			// Not a §15.3 finding — e.g. a requires.toolmesh range a
-			// non-semver build could not check. Informational either way.
+			// non-semver build could not check — is informational either way.
 			r.warnings = append(r.warnings, w)
-		case warnOnly:
-			r.warnings = append(r.warnings, w)
-		case keys.definedBySpec(w):
+			continue
+		}
+		switch origin, context := keys.origin(w); origin {
+		case keyDefined:
 			r.warnings = append(r.warnings, w+" [the spec defines this key; the gap is in ToolMesh, not in the file]")
+		case keyMisplaced:
+			r.errors = append(r.errors, w+fmt.Sprintf(" [the spec defines this key, but not in %s]", context))
 		default:
 			r.errors = append(r.errors, w+" [the spec does not define this key]")
 		}
+	}
+
+	for _, feature := range dadl.UndeclaredFeatures(spec) {
+		r.errors = append(r.errors, fmt.Sprintf(
+			"the file uses %s, so requires.features must list %q: a runtime without the feature would load the file and ignore it (DADL spec 15.3)",
+			feature, feature))
 	}
 
 	if spec.ContainsCode() {

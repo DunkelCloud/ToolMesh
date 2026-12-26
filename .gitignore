@@ -57,3 +57,6 @@ docker-compose.override.yml
 
 # Claude Code project rules (local only, not checked in)
 CLAUDE.local.md
+
+# Reports of test/agentinstall
+agentinstall-results/

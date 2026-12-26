@@ -15,6 +15,7 @@
 package dadl
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -388,5 +389,286 @@ backend:
 	}
 	if got := spec.Backend.Tools["get_item"].DependsOn; len(got) != 1 || got[0] != testToolListItems {
 		t.Errorf("tool depends_on not parsed, got %v", got)
+	}
+}
+
+// requiredRedactDoc builds a file whose requires block lists features and
+// whose tools and defaults are given as YAML below backend.
+func requiredRedactDoc(features, body string) []byte {
+	requires := ""
+	if features != "" {
+		requires = "requires:\n  features: [" + features + "]\n"
+	}
+	return []byte("spec: \"https://dadl.ai/spec/dadl-spec-v0.2.md\"\n" + requires + `backend:
+  name: test-api
+  type: rest
+  base_url: https://api.example.com
+` + body)
+}
+
+// TestRequiredRedact pins that a file listing redact in requires.features
+// is refused when a key that ToolMesh would ignore may be its masking. The
+// first case is the one that let a secret through until v0.7.0.
+func TestRequiredRedact(t *testing.T) {
+	tests := []struct {
+		name    string
+		body    string
+		wantErr string // "" = loads when redact is listed
+		// wantWarnings is the number of warnings of the same file without
+		// the requires entry, which must load in every case.
+		wantWarnings int
+	}{
+		{
+			name: "misspelled redact",
+			body: `  tools:
+    list_hooks:
+      method: GET
+      path: /hooks
+      response:
+        redcat: ["$[*].secret"]
+`,
+			wantErr:      `the key "redcat" in response (line 13)`,
+			wantWarnings: 1,
+		},
+		{
+			name: "misspelled in one tool, right in another",
+			body: `  tools:
+    get_hook:
+      method: GET
+      path: /hooks/{id}
+      params:
+        id: { type: string, in: path, required: true }
+      response:
+        redact: ["$.secret"]
+    list_hooks:
+      method: GET
+      path: /hooks
+      response:
+        redacted: ["$[*].secret"]
+`,
+			wantErr:      `the key "redacted" in response`,
+			wantWarnings: 1,
+		},
+		{
+			name: "misspelled in defaults",
+			body: `  defaults:
+    response:
+      redcat: ["$.secret"]
+  tools:
+    t: { method: GET, path: /x }
+`,
+			wantErr:      `the key "redcat" in response`,
+			wantWarnings: 1,
+		},
+		{
+			name: "one level too high",
+			body: `  tools:
+    list_hooks:
+      method: GET
+      path: /hooks
+      redact: ["$[*].secret"]
+`,
+			wantErr:      `the key "redact" in tool definition (line 12) is not read there`,
+			wantWarnings: 1,
+		},
+		{
+			name: "below a misnamed response",
+			body: `  tools:
+    get_hook:
+      method: GET
+      path: /hook
+      response:
+        redact: ["$.secret"]
+    list_hooks:
+      method: GET
+      path: /hooks
+      resp:
+        redact: ["$[*].secret"]
+`,
+			wantErr:      `the key "resp" in tool definition (line 17)`,
+			wantWarnings: 1,
+		},
+		{
+			name: "below a misnamed response that is an alias",
+			body: `  defaults:
+    response: &masked
+      redact: ["$.secret"]
+  tools:
+    list_hooks:
+      method: GET
+      path: /hooks
+      resp: *masked
+`,
+			wantErr:      `the key "resp" in tool definition`,
+			wantWarnings: 1,
+		},
+		{
+			name: "misspelled in an anchor that is merged in",
+			body: `  defaults:
+    response:
+      redact: ["$.secret"]
+  tools:
+    get_hook:
+      method: GET
+      path: /hook
+      response: &masked
+        redcat: ["$.token"]
+    list_hooks:
+      method: GET
+      path: /hooks
+      response:
+        <<: *masked
+        max_items: 5
+`,
+			wantErr:      `the key "redcat" in response (line 16)`,
+			wantWarnings: 1,
+		},
+		{
+			name: "no redact path at all",
+			body: `  tools:
+    t: { method: GET, path: /x }
+`,
+			wantErr: "no response block declares a redact path",
+		},
+		{
+			name: "redact without a value",
+			body: `  tools:
+    t:
+      method: GET
+      path: /x
+      response:
+        redact:
+`,
+			wantErr: "no response block declares a redact path",
+		},
+		{
+			name: "redact in a tool",
+			body: `  tools:
+    t:
+      method: GET
+      path: /x
+      response:
+        redact: ["$.secret"]
+`,
+		},
+		{
+			name: "redact in defaults",
+			body: `  defaults:
+    response:
+      redact: ["$.secret"]
+  tools:
+    t: { method: GET, path: /x }
+`,
+		},
+		{
+			// An unknown key elsewhere cannot be the masking, so the
+			// tolerance of spec §15.3 stays.
+			name: "unknown key outside the response",
+			body: `  shiny_new_key: { a: 1 }
+  tools:
+    t:
+      method: GET
+      path: /x
+      response:
+        redact: ["$.secret"]
+`,
+			wantWarnings: 1,
+		},
+		{
+			// The decoder skips the value of an unknown key, so nothing
+			// before the check has met the loop.
+			name: "unknown key whose value refers to itself",
+			body: `  shiny_new_key: &loop
+    a: *loop
+  tools:
+    t:
+      method: GET
+      path: /x
+      response:
+        redact: ["$.secret"]
+`,
+			wantWarnings: 1,
+		},
+		{
+			name: "a parameter named redact",
+			body: `  tools:
+    t:
+      method: GET
+      path: /x
+      params:
+        redact: { type: boolean, in: query }
+      response:
+        redact: ["$.secret"]
+`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ParseBytes(requiredRedactDoc(FeatureRedact, tt.body))
+			switch {
+			case tt.wantErr == "" && err != nil:
+				t.Errorf("with requires: unexpected error: %v", err)
+			case tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)):
+				t.Errorf("with requires: error = %v, want containing %q", err, tt.wantErr)
+			}
+
+			spec, err := ParseBytes(requiredRedactDoc("", tt.body))
+			if err != nil {
+				t.Fatalf("without requires: a runtime warns and ignores (spec 15.3), got error: %v", err)
+			}
+			if len(spec.Warnings) != tt.wantWarnings {
+				t.Errorf("without requires: warnings = %v, want %d", spec.Warnings, tt.wantWarnings)
+			}
+		})
+	}
+}
+
+func TestUndeclaredFeatures(t *testing.T) {
+	const (
+		redactTool = `  tools:
+    t:
+      method: GET
+      path: /x
+      response:
+        redact: ["$.secret"]
+`
+		redactDefaults = `  defaults:
+    response:
+      redact: ["$.secret"]
+  tools:
+    t: { method: GET, path: /x }
+`
+		idempotentTool = `  tools:
+    t:
+      method: POST
+      path: /x
+      idempotency: { header: Idempotency-Key }
+`
+		plain = `  tools:
+    t: { method: GET, path: /x }
+`
+	)
+	tests := []struct {
+		name, features, body string
+		want                 []string
+	}{
+		{"redact in a tool", "", redactTool, []string{FeatureRedact}},
+		{"redact in defaults", "", redactDefaults, []string{FeatureRedact}},
+		{"redact listed", FeatureRedact, redactTool, nil},
+		{"redact used, another feature listed", "composites", redactTool, []string{FeatureRedact}},
+		{"idempotency", "", idempotentTool, []string{FeatureIdempotency}},
+		{"idempotency listed", FeatureIdempotency, idempotentTool, nil},
+		{"nothing to declare", "", plain, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			spec, err := ParseBytes(requiredRedactDoc(tt.features, tt.body))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := UndeclaredFeatures(spec); !slices.Equal(got, tt.want) {
+				t.Errorf("UndeclaredFeatures = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }

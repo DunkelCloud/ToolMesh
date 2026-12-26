@@ -103,6 +103,12 @@ func logSecurityPosture(cfg *config.Config, authConfigured, authzOpen bool, refu
 			remediation: "give these classes write or dangerous in TOOLMESH_ACCESS_ANNOTATIONS, or drop their entries, unless every one of their tools only adds",
 		})
 	}
+	if cfg.AuditPolicySnapshots {
+		relaxed = append(relaxed, relaxedControl{
+			summary:     "the audit trail records the responses that policies change before and after the change (AUDIT_POLICY_SNAPSHOTS) — data a policy masks for the caller stands there unmasked",
+			remediation: "unset AUDIT_POLICY_SNAPSHOTS when the comparison is done, and treat the audit trail like the data itself until its entries have expired",
+		})
+	}
 	if cfg.DebugTools {
 		relaxed = append(relaxed, relaxedControl{
 			summary:     "debug tools are exposed on the MCP surface (debug_echo, debug_generate)",

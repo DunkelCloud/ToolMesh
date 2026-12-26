@@ -83,6 +83,9 @@ func init() {
 	Register("test.large", func(_ *Worker, _ json.RawMessage) (any, error) {
 		return strings.Repeat("x", MaxValueBytes+1), nil
 	})
+	RegisterLimited("test.limited", 2<<20, func(w *Worker, spec json.RawMessage) (any, error) {
+		return w.Call("large", strings.Repeat("x", 1<<20+len(spec)))
+	})
 	Register("test.panic", func(_ *Worker, _ json.RawMessage) (any, error) {
 		panic("the job fails")
 	})
@@ -107,6 +110,24 @@ func TestRunEcho(t *testing.T) {
 	}
 	if string(got) != `{"a":1}` {
 		t.Errorf("result = %s, want {\"a\":1}", got)
+	}
+}
+
+// TestRun_MessageLimitOfAJob pins that a kind of job can have a smaller limit
+// for what its worker sends, and that a worker which passes it is ended
+// before the server has read the message.
+func TestRun_MessageLimitOfAJob(t *testing.T) {
+	called := 0
+	host := Host{Call: func(string, json.RawMessage) any { called++; return "done" }}
+	if got, err := Run(t.Context(), "test.limited", "", host); err != nil || string(got) != `"done"` {
+		t.Fatalf("below the limit: %s, %v", got, err)
+	}
+	_, err := Run(t.Context(), "test.limited", strings.Repeat("x", 1<<20), host)
+	if !errors.Is(err, ErrValueTooLarge) || !strings.Contains(err.Error(), "larger than 2 MB") {
+		t.Errorf("err = %v", err)
+	}
+	if called != 1 {
+		t.Errorf("%d calls, want none with the message that is too long", called)
 	}
 }
 

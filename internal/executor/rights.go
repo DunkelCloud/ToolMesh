@@ -476,7 +476,7 @@ func (e *Executor) AuditRightsQuery(ctx context.Context, params map[string]any, 
 		CallerClass: uc.CallerClass,
 		Tool:        RightsToolName,
 		Backend:     auditBackendBuiltin,
-		Params:      SanitizeParams(params),
+		Params:      audit.ShownParams(params, audit.DeniedParams), // any caller may ask
 		DurationMs:  time.Since(start).Milliseconds(),
 		Status:      statusSuccess,
 	}

@@ -16,10 +16,13 @@
 package auth
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -161,43 +164,101 @@ const (
 	ttlRefreshToken = 7 * 24 * time.Hour
 )
 
-// Lua script for atomic GET + DELETE (consume pattern).
-var consumeScript = redis.NewScript(`
+// removedPrefix starts what RedisTokenStore leaves in the place of a token or
+// code that was revoked or used, for as long as the entry would have lived.
+// Several instances share one Redis, and each has a file store with a copy
+// of what it wrote: a key that is missing says nothing, since Redis may have
+// lost it, and the instance goes on with its copy. This mark tells it that
+// the entry is gone. The rest of the mark names the instance that left it.
+const removedPrefix = "removed:"
+
+// errRemoved is returned for an entry that was revoked or used, here or by
+// another instance. It is an ErrNotFound.
+var errRemoved = fmt.Errorf("%w: revoked or used", ErrNotFound)
+
+// errRemovedHere is the errRemoved of an entry that this instance removed: by
+// another request or by HybridTokenStore.reconcile a moment before, or by
+// this very call, sent again because the answer to it was lost. What the
+// file store holds decides which request gets the entry then.
+var errRemovedHere = fmt.Errorf("%w by this instance", errRemoved)
+
+// ErrUnavailable is returned for a token or code this instance does not hold
+// while the store the instances share cannot be asked: whether it is valid
+// is not known.
+var ErrUnavailable = errors.New("the token store cannot be reached")
+
+// removeScript puts the mark ARGV[1] in the place of an entry for the time
+// the entry had left, and returns the entry; a mark that is there already is
+// returned as it is. A Redis that is out of memory takes no mark: the entry
+// goes all the same.
+var removeScript = redis.NewScript(`
 local val = redis.call("GET", KEYS[1])
-if val then
+if not val or string.sub(val, 1, 8) == "removed:" then
+	return val
+end
+local ttl = redis.call("PTTL", KEYS[1])
+local set = false
+if ttl > 0 then
+	set = redis.pcall("SET", KEYS[1], ARGV[1], "PX", ttl)
+end
+if not set or set.err then
 	redis.call("DEL", KEYS[1])
 end
 return val
 `)
 
+// saveScript stores the entry ARGV[1] for ARGV[2] milliseconds, unless it was
+// removed: an instance that starts copies its tokens back to Redis.
+var saveScript = redis.NewScript(`
+local val = redis.call("GET", KEYS[1])
+if val and string.sub(val, 1, 8) == "removed:" then
+	return 0
+end
+redis.call("SET", KEYS[1], ARGV[1], "PX", ARGV[2])
+return 1
+`)
+
 // RedisTokenStore implements TokenStore backed by Redis.
 type RedisTokenStore struct {
 	rdb *redis.Client
+	// mark is what this instance leaves in the place of an entry it removes.
+	mark string
 }
 
-// consume reads and deletes key in one step and returns its value. A key
-// that does not exist is ErrNotFound; a Redis that cannot be asked is an
-// error of its own. The two must stay apart: after "not found" the entry
-// is gone, after an error Redis may still hold it, and a caller that
-// consumes it elsewhere has to remember that (see HybridTokenStore).
-func (s *RedisTokenStore) consume(ctx context.Context, key string) (string, error) {
-	val, err := consumeScript.Run(ctx, s.rdb, []string{key}).Result()
-	if errors.Is(err, redis.Nil) {
+// remove takes the entry of key in one step, leaves a mark in its place and
+// returns it. A key that does not exist is ErrNotFound, an entry that was
+// removed before errRemoved, or errRemovedHere when this instance did it; a
+// Redis that cannot be asked is an error of its own. They must stay apart: after an error Redis may still hold the entry,
+// and a caller that takes it elsewhere has to remember that (see
+// HybridTokenStore).
+func (s *RedisTokenStore) remove(ctx context.Context, key string) (string, error) {
+	val, err := removeScript.Run(ctx, s.rdb, []string{key}, s.mark).Text()
+	switch {
+	case errors.Is(err, redis.Nil):
 		return "", ErrNotFound
-	}
-	if err != nil {
+	case err != nil:
 		return "", err
+	case val == s.mark:
+		return "", errRemovedHere
+	case strings.HasPrefix(val, removedPrefix):
+		return "", errRemoved
 	}
-	raw, ok := val.(string)
-	if !ok {
-		return "", ErrNotFound
+	return val, nil
+}
+
+// save stores value under key for ttl, or returns errRemoved when the entry
+// was removed before.
+func (s *RedisTokenStore) save(ctx context.Context, key string, value []byte, ttl time.Duration) error {
+	stored, err := saveScript.Run(ctx, s.rdb, []string{key}, value, max(ttl.Milliseconds(), 1)).Int()
+	if err == nil && stored == 0 {
+		return errRemoved
 	}
-	return raw, nil
+	return err
 }
 
 // NewRedisTokenStore creates a new Redis-backed token store.
 func NewRedisTokenStore(rdb *redis.Client) *RedisTokenStore {
-	return &RedisTokenStore{rdb: rdb}
+	return &RedisTokenStore{rdb: rdb, mark: removedPrefix + rand.Text()}
 }
 
 // SaveClient stores an OAuth client registration in Redis. The key expires
@@ -240,12 +301,12 @@ func (s *RedisTokenStore) SaveAuthCode(ctx context.Context, ac *AuthCode) error 
 	if err != nil {
 		return fmt.Errorf("marshal auth code: %w", err)
 	}
-	return s.rdb.Set(ctx, prefixCode+ac.Code, data, ttlAuthCode).Err()
+	return s.save(ctx, prefixCode+ac.Code, data, ttlAuthCode)
 }
 
 // ConsumeAuthCode atomically retrieves and deletes an authorization code.
 func (s *RedisTokenStore) ConsumeAuthCode(ctx context.Context, code string) (*AuthCode, error) {
-	raw, err := s.consume(ctx, prefixCode+code)
+	raw, err := s.remove(ctx, prefixCode+code)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return nil, err
@@ -265,7 +326,7 @@ func (s *RedisTokenStore) SaveToken(ctx context.Context, ti *TokenInfo) error {
 	if err != nil {
 		return fmt.Errorf("marshal token: %w", err)
 	}
-	return s.rdb.Set(ctx, prefixToken+ti.AccessToken, data, ttlAccessToken).Err()
+	return s.save(ctx, prefixToken+ti.AccessToken, data, ttlAccessToken)
 }
 
 // GetToken retrieves token information by access token.
@@ -277,6 +338,9 @@ func (s *RedisTokenStore) GetToken(ctx context.Context, accessToken string) (*To
 	if err != nil {
 		return nil, fmt.Errorf("get token: %w", err)
 	}
+	if bytes.HasPrefix(data, []byte(removedPrefix)) {
+		return nil, errRemoved
+	}
 	var ti TokenInfo
 	if err := json.Unmarshal(data, &ti); err != nil {
 		return nil, fmt.Errorf("unmarshal token: %w", err)
@@ -286,7 +350,11 @@ func (s *RedisTokenStore) GetToken(ctx context.Context, accessToken string) (*To
 
 // DeleteToken removes an access token from the store.
 func (s *RedisTokenStore) DeleteToken(ctx context.Context, accessToken string) error {
-	return s.rdb.Del(ctx, prefixToken+accessToken).Err()
+	_, err := s.remove(ctx, prefixToken+accessToken)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	return err
 }
 
 // SaveRefreshToken stores a refresh token. The key expires with the refresh
@@ -306,12 +374,12 @@ func (s *RedisTokenStore) SaveRefreshToken(ctx context.Context, ti *TokenInfo) e
 	if err != nil {
 		return fmt.Errorf("marshal refresh token: %w", err)
 	}
-	return s.rdb.Set(ctx, prefixRefresh+ti.RefreshToken, data, ttl).Err()
+	return s.save(ctx, prefixRefresh+ti.RefreshToken, data, ttl)
 }
 
 // ConsumeRefreshToken atomically retrieves and deletes a refresh token.
 func (s *RedisTokenStore) ConsumeRefreshToken(ctx context.Context, refreshToken string) (*TokenInfo, error) {
-	raw, err := s.consume(ctx, prefixRefresh+refreshToken)
+	raw, err := s.remove(ctx, prefixRefresh+refreshToken)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return nil, err

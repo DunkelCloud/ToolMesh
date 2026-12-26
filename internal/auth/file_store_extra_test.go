@@ -145,7 +145,7 @@ func TestFileTokenStore_LoadState_Persistence(t *testing.T) {
 	}
 }
 
-func TestFileTokenStore_WarmUp(t *testing.T) {
+func TestHybridStore_WarmUp(t *testing.T) {
 	src := newTestFileStore(t)
 	dst := newTestFileStore(t)
 	ctx := context.Background()
@@ -154,7 +154,7 @@ func TestFileTokenStore_WarmUp(t *testing.T) {
 	_ = src.SaveToken(ctx, &TokenInfo{AccessToken: "t-warm", ExpiresAt: time.Now().Add(time.Hour)})
 	_ = src.SaveRefreshToken(ctx, &TokenInfo{RefreshToken: "r-warm", RefreshExpiresAt: time.Now().Add(24 * time.Hour)})
 
-	src.WarmUp(ctx, dst)
+	NewHybridTokenStore(dst, src).WarmUp(ctx)
 
 	if _, err := dst.GetClient(ctx, "c-warm"); err != nil {
 		t.Errorf("client not warmed up: %v", err)
@@ -221,10 +221,10 @@ func TestTokenInfo_RefreshExpiry(t *testing.T) {
 	}
 }
 
-// TestFileTokenStore_WarmUpKeepsRefreshExpiry pins that the warm-up after a
+// TestHybridStore_WarmUpKeepsRefreshExpiry pins that the warm-up after a
 // restart neither brings back a refresh token that has expired but was not
 // cleaned up yet nor gives a valid one a fresh lifetime in Redis.
-func TestFileTokenStore_WarmUpKeepsRefreshExpiry(t *testing.T) {
+func TestHybridStore_WarmUpKeepsRefreshExpiry(t *testing.T) {
 	ctx := context.Background()
 	fs := newTestFileStore(t)
 	now := time.Now()
@@ -232,7 +232,7 @@ func TestFileTokenStore_WarmUpKeepsRefreshExpiry(t *testing.T) {
 	_ = fs.SaveRefreshToken(ctx, &TokenInfo{RefreshToken: "rt-valid", ExpiresAt: now.Add(-time.Hour), RefreshExpiresAt: now.Add(2 * time.Hour)})
 
 	redisStore, mr := newTestRedis(t)
-	fs.WarmUp(ctx, redisStore)
+	NewHybridTokenStore(redisStore, fs).WarmUp(ctx)
 
 	if key := prefixRefresh + "rt-expired"; mr.Exists(key) {
 		t.Errorf("expired refresh token copied to Redis with TTL %v", mr.TTL(key))

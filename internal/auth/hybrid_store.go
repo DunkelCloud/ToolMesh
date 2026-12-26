@@ -17,6 +17,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"sync"
@@ -37,11 +38,26 @@ const (
 	// the store's timeout again: a token refresh against a store that does
 	// not answer would take its client longer than the client waits.
 	primaryPause = 5 * time.Second
+
+	// awaitInterval is how often Run tries to reach a primary store that
+	// has not answered since the start.
+	awaitInterval = 5 * time.Second
+	// syncInterval is how often Run brings the primary store up to date
+	// after an outage. With nothing to tell it, a tick costs next to nothing.
+	syncInterval = 30 * time.Second
 )
 
 // errPrimaryPaused stands for a call that was not made because the primary
 // store is being left alone.
 var errPrimaryPaused = errors.New("primary store is paused after a call to it hung")
+
+// errPrimaryAwaited stands for a call that was not made because the primary
+// store has not been reached since the start.
+var errPrimaryAwaited = errors.New("primary store has not been reached since the start")
+
+// errNoPrimary stands for a call that was not made because there may be no
+// primary store at all: nobody named one, and none has answered.
+var errNoPrimary = errors.New("no primary store")
 
 // HybridTokenStore combines a primary store (typically Redis) with a
 // file-based store that always writes in parallel. On reads, the primary
@@ -62,11 +78,12 @@ var errPrimaryPaused = errors.New("primary store is paused after a call to it hu
 //     and puts the removal on record in one step, before the primary store
 //     is asked. If that store cannot be told, it keeps its copy, and the
 //     record is what stands against it: the copy is refused when the store
-//     hands it out, and removed there, at the latest by
-//     FileTokenStore.Cleanup within half a minute of the store answering
-//     again, or by FileTokenStore.WarmUp after a restart. Without the
-//     record a revoked token would work again, and a spent refresh token or
+//     hands it out, and removed there, at the latest by Run within half a
+//     minute of the store answering again, or by WarmUp after a restart.
+//     Without the record a revoked token would work again, and a spent refresh token or
 //     code could be used a second time.
+//   - What only the file store took is copied to the primary store by Run
+//     once that store answers again, for the other processes that use it.
 //   - A primary store that hangs is left alone for a moment after a call
 //     to it timed out, so a request does not wait for it call after call.
 //
@@ -78,10 +95,13 @@ var errPrimaryPaused = errors.New("primary store is paused after a call to it hu
 //
 // This covers the entries the file store holds itself, which is every entry
 // this process wrote. With several processes on one primary store, each
-// with a file store of its own, an entry is reliably removed only at the
-// process that wrote it: the others know it through the primary store
-// alone, and the writer falls back to its own copy when the primary store
-// no longer has the entry.
+// with a file store of its own, a removal by one of them reaches the writer
+// of the entry through the primary store, which keeps a mark in its place
+// (errRemoved). While that store does not answer, or when it lost its data,
+// the writer knows nothing of the removal and goes on with its copy. A
+// process that does not hold the entry says so then (ErrUnavailable), and
+// does not call it unknown: its client would throw a good token away, or
+// take a token that was not revoked for revoked.
 type HybridTokenStore struct {
 	primary TokenStore
 	file    *FileTokenStore
@@ -91,14 +111,22 @@ type HybridTokenStore struct {
 	pausedUntil atomic.Int64
 	now         func() time.Time
 
+	// absent is errPrimaryAwaited or errNoPrimary while the primary store
+	// has not been reached since the start (see AwaitPrimary), and nil from
+	// then on.
+	absent atomic.Pointer[error]
+
+	mu sync.Mutex
 	// missed holds the tokens and codes whose write certainly did not
 	// reach the primary store (see notWritten), with the time they expire.
 	// It has no copy of them, so their removal needs no record.
-	mu     sync.Mutex
 	missed map[string]time.Time
+	// behind reports that the primary store may lack an entry the file
+	// store holds.
+	behind bool
 }
 
-// missedPruneAt is the size from which noteWrite drops expired entries of
+// missedPruneAt is the size from which write drops expired entries of
 // missed before it adds one.
 const missedPruneAt = 1024
 
@@ -108,10 +136,94 @@ func NewHybridTokenStore(primary TokenStore, file *FileTokenStore) *HybridTokenS
 	return &HybridTokenStore{primary: primary, file: file, now: time.Now, missed: make(map[string]time.Time)}
 }
 
+// AwaitPrimary has the store work with the file store alone until Run has
+// reached the primary one, which did not answer at the start. named reports
+// that the configuration names that store. Otherwise there may be none, and
+// a token the file store does not hold is unknown, not in doubt.
+func (h *HybridTokenStore) AwaitPrimary(named bool) {
+	err := errNoPrimary
+	if named {
+		err = errPrimaryAwaited
+	}
+	h.absent.Store(&err)
+}
+
+// Run keeps the primary store in step with the file store until ctx ends. It
+// waits for a store that has not been reached yet, which ping tries, and
+// after an outage it copies what only the file store took and makes the
+// removals the primary store was not told about. Both matter where another
+// process uses the same store. Run it as a goroutine.
+func (h *HybridTokenStore) Run(ctx context.Context, ping func(context.Context) error) {
+	h.run(ctx, ping, awaitInterval, syncInterval)
+}
+
+func (h *HybridTokenStore) run(ctx context.Context, ping func(context.Context) error, await, interval time.Duration) {
+	for h.absent.Load() != nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(await):
+		}
+		if ping(ctx) == nil {
+			slog.Info("primary store reached, it is used from now on")
+			h.absent.Store(nil)
+			h.WarmUp(ctx)
+		}
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			h.reconcile(ctx)
+		}
+	}
+}
+
+// WarmUp copies what the file store holds to the primary store, which may
+// have been restarted and lost its data, and makes the removals there that
+// it was not told about while it was unreachable. So a token revoked or
+// spent during an outage does not come back with it. What the store does not
+// take is tried again by Run.
+func (h *HybridTokenStore) WarmUp(ctx context.Context) {
+	// From here on the removal of any entry goes on record: the primary
+	// store may be getting it at this moment.
+	h.mu.Lock()
+	clear(h.missed)
+	h.behind = false
+	h.mu.Unlock()
+	if err := h.file.copyTo(ctx, h.primary); err != nil {
+		slog.Warn("the primary store does not take what the file store holds, trying again", "error", err)
+		h.mu.Lock()
+		h.behind = true
+		h.mu.Unlock()
+		return
+	}
+	h.file.applyRemovals(ctx, h.primary)
+}
+
+// reconcile makes the primary store catch up after an outage.
+func (h *HybridTokenStore) reconcile(ctx context.Context) {
+	h.mu.Lock()
+	behind := h.behind
+	h.mu.Unlock()
+	switch {
+	case behind:
+		h.WarmUp(ctx)
+	case h.file.removed.hasPending():
+		h.file.applyRemovals(ctx, h.primary)
+	}
+}
+
 // viaPrimary makes a call to the primary store, unless the store is being
 // left alone, and returns its error. A call that fails after hanging
 // starts a pause; ErrNotFound is an answer, not a failure.
 func (h *HybridTokenStore) viaPrimary(op string, call func() error) error {
+	if absent := h.absent.Load(); absent != nil {
+		return *absent
+	}
 	start := h.now()
 	if start.UnixNano() < h.pausedUntil.Load() {
 		return errPrimaryPaused
@@ -136,7 +248,7 @@ func (h *HybridTokenStore) viaPrimary(op string, call func() error) error {
 // timeout or a connection that broke, the store may have carried the write
 // out without its answer arriving, and it has to count as holding a copy.
 func notWritten(err error) bool {
-	if errors.Is(err, errPrimaryPaused) {
+	if errors.Is(err, errPrimaryPaused) || errors.Is(err, errPrimaryAwaited) || errors.Is(err, errNoPrimary) {
 		return true
 	}
 	var dial *net.OpError
@@ -147,15 +259,11 @@ func notWritten(err error) bool {
 	return errors.As(err, &reply)
 }
 
-// noteWrite records what the write of key, an entry that expires at
-// expires, tells about the primary store holding a copy.
-func (h *HybridTokenStore) noteWrite(key string, expires time.Time, primaryErr error) {
+// write makes a write of the token or code key, which expires at expires, to
+// the primary store and records what it tells about that store holding a
+// copy.
+func (h *HybridTokenStore) write(op, key string, expires time.Time, call func() error) error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if primaryErr == nil || !notWritten(primaryErr) {
-		delete(h.missed, key)
-		return
-	}
 	if len(h.missed) >= missedPruneAt {
 		now := h.now()
 		for k, until := range h.missed {
@@ -164,7 +272,25 @@ func (h *HybridTokenStore) noteWrite(key string, expires time.Time, primaryErr e
 			}
 		}
 	}
+	// On record before the call: a WarmUp that starts meanwhile clears the
+	// record, since it copies the entry.
 	h.missed[key] = expires
+	h.mu.Unlock()
+
+	err := h.viaPrimary(op, call)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err == nil || !notWritten(err) {
+		delete(h.missed, key)
+	}
+	h.noteBehindLocked(err)
+	return err
+}
+
+// noteBehindLocked records that a write to the primary store failed. Callers
+// must hold h.mu.
+func (h *HybridTokenStore) noteBehindLocked(err error) {
+	h.behind = h.behind || (err != nil && !errors.Is(err, ErrNotFound))
 }
 
 // primaryMayHold reports whether the primary store can hold a copy of key,
@@ -193,6 +319,9 @@ func saved(op string, fileErr, primaryErr error) error {
 func (h *HybridTokenStore) SaveClient(ctx context.Context, c *OAuthClient) error {
 	ferr := h.file.SaveClient(ctx, c)
 	perr := h.viaPrimary("SaveClient", func() error { return h.primary.SaveClient(ctx, c) })
+	h.mu.Lock()
+	h.noteBehindLocked(perr)
+	h.mu.Unlock()
 	return saved("SaveClient", ferr, perr)
 }
 
@@ -212,8 +341,8 @@ func (h *HybridTokenStore) GetClient(ctx context.Context, clientID string) (*OAu
 // SaveAuthCode stores an auth code in both stores.
 func (h *HybridTokenStore) SaveAuthCode(ctx context.Context, ac *AuthCode) error {
 	ferr := h.file.SaveAuthCode(ctx, ac)
-	perr := h.viaPrimary("SaveAuthCode", func() error { return h.primary.SaveAuthCode(ctx, ac) })
-	h.noteWrite(string(removedCode)+ac.Code, ac.ExpiresAt, perr)
+	perr := h.write("SaveAuthCode", string(removedCode)+ac.Code, ac.ExpiresAt,
+		func() error { return h.primary.SaveAuthCode(ctx, ac) })
 	return saved("SaveAuthCode", ferr, perr)
 }
 
@@ -229,12 +358,31 @@ func (h *HybridTokenStore) ConsumeAuthCode(ctx context.Context, code string) (*A
 	if err == nil || errors.Is(err, ErrNotFound) {
 		h.file.removed.setApplied(removedCode, code, h.now())
 	}
+	return handOut(held, ac, err, h.file.isRemoved(removedCode, code))
+}
+
+// handOut decides which record a request that removed a code or refresh
+// token gets: the file store's copy held, or the one the primary store
+// answered with. err is the primary store's error, and removed reports that
+// the file store has the removal on record.
+//
+// Of several requests with the same entry one gets it: the one that took the
+// file store's copy, which is why a mark this instance left itself does not
+// count against it, or the first one at the primary store when the file
+// store had none.
+func handOut[T any](held, got *T, err error, removed bool) (*T, error) {
 	switch {
+	case errors.Is(err, errRemoved) && !errors.Is(err, errRemovedHere):
+		// Used or revoked at another instance: a copy held here does not
+		// count.
 	case held != nil:
 		return held, nil
-	case err == nil && !h.file.isRemoved(removedCode, code):
-		// A code only the primary store knew.
-		return ac, nil
+	case removed || errors.Is(err, ErrNotFound) || errors.Is(err, errNoPrimary):
+	case err != nil:
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	default:
+		// An entry only the primary store knew.
+		return got, nil
 	}
 	return nil, ErrNotFound
 }
@@ -242,8 +390,8 @@ func (h *HybridTokenStore) ConsumeAuthCode(ctx context.Context, code string) (*A
 // SaveToken stores an access token in both stores.
 func (h *HybridTokenStore) SaveToken(ctx context.Context, ti *TokenInfo) error {
 	ferr := h.file.SaveToken(ctx, ti)
-	perr := h.viaPrimary("SaveToken", func() error { return h.primary.SaveToken(ctx, ti) })
-	h.noteWrite(string(removedAccess)+ti.AccessToken, ti.ExpiresAt, perr)
+	perr := h.write("SaveToken", string(removedAccess)+ti.AccessToken, ti.ExpiresAt,
+		func() error { return h.primary.SaveToken(ctx, ti) })
 	return saved("SaveToken", ferr, perr)
 }
 
@@ -256,6 +404,11 @@ func (h *HybridTokenStore) GetToken(ctx context.Context, accessToken string) (*T
 		ti, err = h.primary.GetToken(ctx, accessToken)
 		return err
 	})
+	if errors.Is(err, errRemoved) {
+		// Deleted, maybe by another instance: a copy held here goes as well.
+		h.file.removeAccess(accessToken, false)
+		return nil, ErrNotFound
+	}
 	if err != nil {
 		return h.file.GetToken(ctx, accessToken)
 	}
@@ -291,25 +444,25 @@ func (h *HybridTokenStore) DeleteToken(ctx context.Context, accessToken string) 
 		h.file.removed.setApplied(removedAccess, accessToken, h.now())
 		return nil
 	}
-	if held == nil {
-		return err
+	if held != nil || errors.Is(err, errNoPrimary) || h.file.isRemoved(removedAccess, accessToken) {
+		return nil
 	}
-	return nil
+	return fmt.Errorf("%w: %w", ErrUnavailable, err)
 }
 
 // SaveRefreshToken stores a refresh token in both stores.
 func (h *HybridTokenStore) SaveRefreshToken(ctx context.Context, ti *TokenInfo) error {
 	ferr := h.file.SaveRefreshToken(ctx, ti)
-	perr := h.viaPrimary("SaveRefreshToken", func() error { return h.primary.SaveRefreshToken(ctx, ti) })
-	h.noteWrite(string(removedRefresh)+ti.RefreshToken, ti.RefreshExpiry(), perr)
+	perr := h.write("SaveRefreshToken", string(removedRefresh)+ti.RefreshToken, ti.RefreshExpiry(),
+		func() error { return h.primary.SaveRefreshToken(ctx, ti) })
 	return saved("SaveRefreshToken", ferr, perr)
 }
 
 // ConsumeRefreshToken hands a refresh token out once, whichever store holds
 // it and whether or not the primary store can be asked. The request that
-// takes the file store's copy is the one that gets the token; a copy the
-// primary store hands out for a token that is on record as consumed is
-// dropped, not honored.
+// takes the file store's copy is the one that gets the token, unless another
+// instance consumed it; a copy the primary store hands out for a token that
+// is on record as consumed is dropped, not honored.
 func (h *HybridTokenStore) ConsumeRefreshToken(ctx context.Context, refreshToken string) (*TokenInfo, error) {
 	held := h.file.removeRefresh(refreshToken, h.primaryMayHold(string(removedRefresh)+refreshToken))
 	var ti *TokenInfo
@@ -320,12 +473,5 @@ func (h *HybridTokenStore) ConsumeRefreshToken(ctx context.Context, refreshToken
 	if err == nil || errors.Is(err, ErrNotFound) {
 		h.file.removed.setApplied(removedRefresh, refreshToken, h.now())
 	}
-	switch {
-	case held != nil:
-		return held, nil
-	case err == nil && !h.file.isRemoved(removedRefresh, refreshToken):
-		// A token only the primary store knew.
-		return ti, nil
-	}
-	return nil, ErrNotFound
+	return handOut(held, ti, err, h.file.isRemoved(removedRefresh, refreshToken))
 }

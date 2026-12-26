@@ -37,37 +37,6 @@ func (h *recordingHandler) Handle(_ context.Context, r slog.Record) error {
 func (h *recordingHandler) WithAttrs(_ []slog.Attr) slog.Handler { return h }
 func (h *recordingHandler) WithGroup(_ string) slog.Handler      { return h }
 
-func TestSanitizeParams(t *testing.T) {
-	const redacted = "[REDACTED]"
-	got := SanitizeParams(map[string]any{
-		"name":          testUserAlice,
-		paramPassword:   "hunter2",
-		"API_KEY":       "abcd",
-		"access_token":  "xyz",
-		"refresh_token": "rrr",
-	})
-	if got["name"] != testUserAlice {
-		t.Errorf("name = %v", got["name"])
-	}
-	if got[paramPassword] != redacted {
-		t.Errorf("password = %v", got[paramPassword])
-	}
-	if got["API_KEY"] != redacted {
-		t.Errorf("API_KEY = %v", got["API_KEY"])
-	}
-	if got["access_token"] != redacted {
-		t.Errorf("access_token = %v", got["access_token"])
-	}
-	if got["refresh_token"] != redacted {
-		t.Errorf("refresh_token = %v", got["refresh_token"])
-	}
-
-	// Empty params returns input unchanged.
-	if got := SanitizeParams(nil); got != nil {
-		t.Errorf("nil params = %v, want nil", got)
-	}
-}
-
 // TestExecute_DebugLoggingRedactsSecrets verifies that sensitive parameter
 // values are redacted in debug log output, not only in audit records.
 func TestExecute_DebugLoggingRedactsSecrets(t *testing.T) {

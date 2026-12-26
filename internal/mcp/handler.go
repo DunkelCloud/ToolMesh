@@ -17,10 +17,10 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -35,6 +35,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/toolindex"
 	"github.com/DunkelCloud/ToolMesh/internal/tsdef"
 	"github.com/DunkelCloud/ToolMesh/internal/userctx"
+	"github.com/DunkelCloud/ToolMesh/internal/userlimit"
 )
 
 // Built-in MCP meta-tool names. These do not pass through the executor and
@@ -57,8 +58,13 @@ type Handler struct {
 	rawTS         string // raw TypeScript content for built-in tools
 	metrics       *metrics.Registry
 	logger        *slog.Logger
-	debugTools    bool          // when true, expose debug_echo and debug_generate
-	hints         *hintNotifier // first-use backend hint delivery; nil = disabled
+	// searches bounds the searches of discover_tools of each user, and
+	// matchTime how long the pattern of one is matched; 0 is
+	// maxDiscoverMatchTime.
+	searches   *userlimit.Limit
+	matchTime  time.Duration
+	debugTools bool          // when true, expose debug_echo and debug_generate
+	hints      *hintNotifier // first-use backend hint delivery; nil = disabled
 
 	// accessHints maps an access class to the config.AccessHints* value
 	// whose MCP hints the tools of that class under expose_tools get
@@ -116,6 +122,7 @@ func NewHandler(exec *executor.Executor, back backend.ToolBackend, coercer *tsde
 		metrics:    m,
 		logger:     logger,
 		debugTools: debugTools,
+		searches:   newSearchLimit(),
 	}
 	if r, ok := back.(backend.ToolAliasResolver); ok {
 		h.aliasResolver = r
@@ -387,9 +394,6 @@ func (h *Handler) handleDiscoverTools(ctx context.Context, params map[string]any
 	}
 
 	queryStr, _ := params[argNameQuery].(string)
-	if len(patternStr) > maxDiscoverPatternBytes {
-		return discoverErrorResult(fmt.Sprintf("The pattern has %d bytes, at most %d are allowed", len(patternStr), maxDiscoverPatternBytes)), nil
-	}
 	if len(queryStr) > maxDiscoverQueryBytes {
 		return discoverErrorResult(fmt.Sprintf("The query has %d bytes, at most %d are allowed: a few words that describe the tool are enough", len(queryStr), maxDiscoverQueryBytes)), nil
 	}
@@ -408,10 +412,16 @@ func (h *Handler) handleDiscoverTools(ctx context.Context, params map[string]any
 
 	limit := discoverLimitParam(params)
 
-	re, err := regexp.Compile("(?i)" + patternStr)
-	if err != nil {
-		return discoverErrorResult(fmt.Sprintf("Invalid regex pattern %q: %s", patternStr, err)), nil
+	re, refused := compilePattern(patternStr)
+	if refused != "" {
+		return discoverErrorResult(refused), nil
 	}
+
+	release, err := startSearch(ctx, h.searches)
+	if err != nil {
+		return discoverErrorResult(toolDiscoverTools + ": " + err.Error()), nil
+	}
+	defer release()
 
 	tools, err := h.backend.ListTools(ctx)
 	if err != nil {
@@ -422,18 +432,18 @@ func (h *Handler) handleDiscoverTools(ctx context.Context, params map[string]any
 	// reaches the other one.
 	tools = h.sandboxTools(tools)
 
-	// Filter tools by pattern, matched against the description and against
-	// both spellings of the name: the canonical one and the sanitized form
-	// every result tier actually prints (see sanitizeName — "tabula-wiki_read"
-	// renders as "tabula_wiki_read"). Matching only the canonical name made
-	// discovery contradict itself: copying a name straight out of a result
-	// into the next pattern returned nothing, for every backend whose name
-	// carries a character that is not a JavaScript identifier.
-	filtered := make([]backend.ToolDescriptor, 0, len(tools))
-	for _, t := range tools {
-		if re.MatchString(t.Name) || re.MatchString(sanitizeName(t.Name)) || re.MatchString(t.Description) {
-			filtered = append(filtered, t)
+	matchTime := h.matchTime
+	if matchTime <= 0 {
+		matchTime = maxDiscoverMatchTime
+	}
+	matchCtx, cancel := context.WithTimeout(ctx, matchTime)
+	defer cancel()
+	filtered, err := matchTools(matchCtx, re, tools)
+	if err != nil {
+		if ctx.Err() == nil {
+			err = errors.New("the pattern takes too long to match")
 		}
+		return discoverErrorResult(toolDiscoverTools + ": " + err.Error()), nil
 	}
 
 	// Filter through authorization: return the tools the caller can execute
@@ -705,7 +715,7 @@ func (h *Handler) handleExecuteCode(ctx context.Context, params map[string]any) 
 
 	result, err := h.codeRunner.ExecuteWithOptions(ctx, code, ExecuteOptions{IncludeResults: includeResults, Proofs: proofs, OnError: onError})
 	if err != nil {
-		h.logger.WarnContext(ctx, "execute_code failed", outcomeError, err)
+		h.logger.WarnContext(ctx, "execute_code failed", outcomeError, truncateForLog(err.Error()))
 		// If we got a partial result (e.g. some calls succeeded before error),
 		// keep it and append the real error so the caller doesn't only see the
 		// runner's "no tool calls found in code" placeholder.
@@ -911,13 +921,21 @@ func (h *Handler) BuildToolList(ctx context.Context) ([]ToolDefinition, error) {
 	return tools, nil
 }
 
+// listAuthzTimeout bounds the authorization checks for the file broker's
+// tools in tools/list.
+const listAuthzTimeout = 5 * time.Second
+
 // fileToolDefinitions returns the definitions of the file broker's tools
 // that the caller may call, as promotedToolDefinitions does for those of
 // backends.
 func (h *Handler) fileToolDefinitions(ctx context.Context) []ToolDefinition {
 	tools := h.fileTools()
 	if uc := userctx.FromContext(ctx); uc != nil && h.executor != nil && len(tools) > 0 {
-		tools = h.executor.FilterAuthorizedTools(ctx, uc, tools)
+		// An authorization server that does not answer must not hold up the
+		// list for long: it then lacks these tools.
+		checkCtx, cancel := context.WithTimeout(ctx, listAuthzTimeout)
+		defer cancel()
+		tools = h.executor.FilterAuthorizedTools(checkCtx, uc, tools)
 	}
 	out := make([]ToolDefinition, 0, len(tools))
 	for _, t := range tools {

@@ -27,8 +27,10 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/audit"
 	"github.com/DunkelCloud/ToolMesh/internal/auth"
 	"github.com/DunkelCloud/ToolMesh/internal/authz"
+	"github.com/DunkelCloud/ToolMesh/internal/backend"
 	"github.com/DunkelCloud/ToolMesh/internal/blob"
 	"github.com/DunkelCloud/ToolMesh/internal/config"
+	"github.com/DunkelCloud/ToolMesh/internal/gate"
 )
 
 // authzTestConfig returns a config for setupAuthz whose files all live in
@@ -383,5 +385,53 @@ func TestSetupAuthz_AfterFirstStartThatEndedEarly(t *testing.T) {
 	}
 	if allowed(t, s, authz.Request{UserID: "guest", Plan: "free", Tool: "stripe_create_refund", Backend: "stripe", Access: "dangerous"}) {
 		t.Error("a user on plan free may call a tool classified dangerous")
+	}
+}
+
+// TestSetupAuthz_FromExternalToEmbedded pins that an installation that ran
+// with its own OpenFGA server is not taken for one without authorization
+// when it changes to the embedded engine.
+func TestSetupAuthz_FromExternalToEmbedded(t *testing.T) {
+	external := authzTestConfig(t)
+	external.AuthzMode, external.OpenFGAAPIURL, external.OpenFGAStoreID = config.AuthzModeExternal, "http://127.0.0.1:1", "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+	mustSetup(t, external, true)
+	embedded := authzTestConfig(t)
+	embedded.DataDir = external.DataDir
+	for range 2 {
+		s := mustSetup(t, embedded, true)
+		if s.policy.Source != authz.SourceDefault || s.openToEveryone() {
+			t.Errorf("policy = %s/%s, want the default preset", s.policy.Preset, s.policy.Source)
+		}
+		_ = s.embedded.Close()
+	}
+
+	// An upgrade that is recorded stays one.
+	upgraded := authzTestConfig(t)
+	_ = mustSetup(t, upgraded, true).embedded.Close()
+	external.DataDir = upgraded.DataDir
+	mustSetup(t, external, true)
+	if err := os.Remove(filepath.Join(upgraded.DataDir, authz.DBFileName)); err != nil {
+		t.Fatal(err)
+	}
+	if s := mustSetup(t, upgraded, true); s.policy.Source != authz.SourceUpgrade {
+		t.Errorf("source = %s, want %s", s.policy.Source, authz.SourceUpgrade)
+	}
+}
+
+// TestWarnUnknownPolicyToolRefs pins that a policy may name the tools of the
+// file broker, and that a misspelled one is reported.
+func TestWarnUnknownPolicyToolRefs(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "p.js"), `if (ctx.tool === "upload_file" || ctx.tool === "create_upload_url" || ctx.tool === "upload_files") { throw "no"; }`)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	g, err := gate.New(dir, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs.Reset()
+	warnUnknownPolicyToolRefs(t.Context(), backend.NewCompositeBackend(nil), gate.NewPipeline([]gate.Evaluator{g}), logger)
+	if n := strings.Count(logs.String(), "level=WARN"); n != 1 || !strings.Contains(logs.String(), "upload_files") {
+		t.Errorf("%d warnings, want one for upload_files:\n%s", n, logs.String())
 	}
 }

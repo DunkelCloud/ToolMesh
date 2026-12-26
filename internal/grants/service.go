@@ -717,6 +717,9 @@ func (s *Service) HeldKits(ctx context.Context, userID, binding string) (whole [
 		return nil, nil
 	}
 	active, err := s.activeFor(ctx, userID, binding)
+	if errors.Is(err, ErrUnavailable) {
+		return nil, nil // logged at the start, and this runs at every check
+	}
 	if err != nil {
 		s.logger.WarnContext(ctx, "grant store failed, checking without granted kits", "user", userID, "error", err)
 		return nil, nil

@@ -15,6 +15,7 @@
 package blob
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
@@ -274,5 +275,37 @@ func TestGenerateID(t *testing.T) {
 	}
 	if len(a) != 32 {
 		t.Errorf("id length = %d, want 32", len(a))
+	}
+}
+
+// The ID of a blob is all it takes to download it, so no log line has it.
+func TestStore_LogsNoWholeID(t *testing.T) {
+	var logs bytes.Buffer
+	s, err := NewStore(t.TempDir(), "http://localhost", slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		id, _, err := s.Put(strings.NewReader("x"), "text/plain", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Stat(id); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Delete(id); err != nil {
+			t.Fatal(err)
+		}
+		if got := logs.String(); strings.Contains(got, id) || !strings.Contains(got, LogID(id)) {
+			t.Errorf("log of blob %s:\n%s", id, got)
+		}
+	}
+	id, _, err := s.Put(strings.NewReader("x"), "text/plain", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.removeExpired(time.Now().Add(time.Hour))
+	if strings.Contains(logs.String(), id) {
+		t.Errorf("log of the expired blob %s:\n%s", id, logs.String())
 	}
 }

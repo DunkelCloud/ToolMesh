@@ -143,3 +143,16 @@ func TestRateLimiter_Check_EmptyWindowCleanup(t *testing.T) {
 		t.Errorf("expected empty window users to be cleaned up, but %d remain", remaining)
 	}
 }
+
+// Without a policy that limits calls nothing ever asks Check, and the window
+// of a user is bounded all the same.
+func TestRateLimiter_Record_DropsStale(t *testing.T) {
+	rl := NewRateLimiter()
+	now := time.Now()
+	const user = "steady-user"
+	rl.windows[user] = []time.Time{now.Add(-3 * time.Hour), now.Add(-2 * time.Hour), now.Add(-time.Minute)}
+	rl.Record(user)
+	if got := rl.windows[user]; len(got) != 2 || !got[0].Equal(now.Add(-time.Minute)) {
+		t.Errorf("window = %v, want the call a minute ago and the new one", got)
+	}
+}

@@ -31,14 +31,20 @@ import (
 	"github.com/dop251/goja"
 )
 
-// loggedPath is the path of a request as it goes into the log. The token of
-// an upload URL is a credential, so it is replaced, also in a path that is
-// not clean yet (the mux redirects such a request to the clean path).
+// loggedPath is the path of a request as it goes into the log, cut off when
+// it is long: anyone who reaches the server chooses it. The token of an
+// upload URL is a credential, so it is replaced, also in a path that is not
+// clean yet (the mux redirects such a request to the clean path). The ID of
+// a blob is one too and is cut to what the other lines about the blob show.
 func loggedPath(p string) string {
-	if strings.HasPrefix(path.Clean(p), blob.UploadURLPathPrefix) {
+	clean := path.Clean(p)
+	if strings.HasPrefix(clean, blob.UploadURLPathPrefix) {
 		return blob.UploadURLPathPrefix + redactedMark
 	}
-	return redactUploadURLs(p)
+	if id, ok := strings.CutPrefix(clean, blob.PathPrefix); ok {
+		return blob.PathPrefix + blob.LogID(id)
+	}
+	return truncateForLog(redactUploadURLs(p))
 }
 
 // redactedMark stands for a value kept out of the log.

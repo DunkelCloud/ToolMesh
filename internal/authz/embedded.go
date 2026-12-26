@@ -306,7 +306,7 @@ func (e *Embedded) bootstrap(ctx context.Context, upgrade bool, markerPath strin
 			// decision of its first start instead of taking the existing
 			// data directory for an upgrade.
 			e.upgradePreset = m.UpgradePreset
-			e.logger.WarnContext(ctx, "authz database was created again; keeping the upgrade decision of the first start",
+			e.logger.WarnContext(ctx, "authz database is new, the data directory is not; keeping the decision of its first start",
 				"marker", markerPath, "upgrade_preset", m.UpgradePreset)
 		case upgrade:
 			// First start of the engine on this data directory: decide once
@@ -323,6 +323,21 @@ func (e *Embedded) bootstrap(ctx context.Context, upgrade bool, markerPath strin
 		return writeMarker(markerPath, marker{UpgradePreset: e.upgradePreset, BootstrappedAt: time.Now().UTC().Format(time.RFC3339)})
 	}
 	return nil
+}
+
+// MarkBootstrapped records in dataDir that ToolMesh ran on it with an
+// authorization server of its own: when the embedded engine starts there
+// later, that is no upgrade of an installation without authorization. A
+// marker that is there stays.
+func MarkBootstrapped(dataDir string) error {
+	if err := os.MkdirAll(dataDir, 0o750); err != nil {
+		return fmt.Errorf("create data directory: %w", err)
+	}
+	path := filepath.Join(dataDir, MarkerFileName)
+	if _, found, err := readMarker(path); found || err != nil {
+		return err
+	}
+	return writeMarker(path, marker{BootstrappedAt: time.Now().UTC().Format(time.RFC3339)})
 }
 
 // marker is the content of MarkerFileName.

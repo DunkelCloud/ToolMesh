@@ -47,6 +47,28 @@ func (m *MultiStore) Record(ctx context.Context, entry AuditEntry) error {
 	return errors.Join(errs...)
 }
 
+// CountFailures returns store with failed called for every entry it could not
+// record. A call is answered all the same when its entry cannot be written,
+// so the count is what an operator can alert on.
+func CountFailures(store AuditStore, failed func()) AuditStore {
+	return &countingStore{AuditStore: store, failed: failed}
+}
+
+// countingStore is the store of CountFailures.
+type countingStore struct {
+	AuditStore
+	failed func()
+}
+
+// Record implements AuditStore.
+func (c *countingStore) Record(ctx context.Context, entry AuditEntry) error {
+	err := c.AuditStore.Record(ctx, entry)
+	if err != nil {
+		c.failed()
+	}
+	return err
+}
+
 // Query answers from the first store that supports queries.
 func (m *MultiStore) Query(ctx context.Context, filter AuditFilter) ([]AuditEntry, error) {
 	for _, s := range m.stores {

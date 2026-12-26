@@ -418,6 +418,7 @@ func main() {
 		logger.Error("failed to create audit store", "type", cfg.AuditStore, "error", err)
 		os.Exit(1)
 	}
+	auditStore = audit.CountFailures(auditStore, metricsReg.RecordAuditFailure)
 	logger.Info("audit store initialized", "type", cfg.AuditStore)
 	if authzEngine.authorizer == nil {
 		recordAuthzDisabled(ctx, auditStore, cfg, logger)
@@ -426,6 +427,9 @@ func main() {
 	// Initialize executor
 	execTimeout := time.Duration(cfg.ExecTimeout) * time.Second
 	exec := executor.New(authzEngine.authorizer, credStore, compositeBackend, gatePipeline, auditStore, execTimeout, logger, tc, metricsReg)
+	if cfg.AuditPolicySnapshots {
+		exec.RecordPolicySnapshots()
+	}
 
 	exec.SetCallWatcher(calls)
 
@@ -448,7 +452,11 @@ func main() {
 
 	var tokenStore auth.TokenStore = fileStore
 	var rateLimiter *auth.DCRRateLimiter
-	var redisClient *redis.Client // nil unless Redis is connected
+	// The client of the Redis to share limits through: one that answers, or
+	// one that REDIS_URL names. While it does not answer, each limiter
+	// counts in process memory.
+	var redisClient *redis.Client
+	redisReached := false
 
 	if cfg.RedisURL != "" && cfg.RedisURL != "none" {
 		redisOpts, err := redis.ParseURL(cfg.RedisURL)
@@ -458,19 +466,20 @@ func main() {
 			rdb := redis.NewClient(redisOpts)
 			defer func() { _ = rdb.Close() }()
 
+			hybrid := auth.NewHybridTokenStore(auth.NewRedisTokenStore(rdb), fileStore)
+			tokenStore = hybrid
 			if err := rdb.Ping(ctx).Err(); err != nil {
-				logger.Warn("Redis not reachable, using file-only token store", "error", err)
-				// Redis may hold a copy of the tokens issued before this
-				// start. The file store keeps a record of the ones revoked
-				// or spent from now on, for the start that reaches Redis.
-				fileStore.RememberRemovals()
+				logger.Warn("Redis not reachable, using the file-based token store until it is", "error", err)
+				hybrid.AwaitPrimary(cfg.RedisNamed())
 			} else {
 				logger.Info("Redis connected, using hybrid token store")
-				redisStore := auth.NewRedisTokenStore(rdb)
-				tokenStore = auth.NewHybridTokenStore(redisStore, fileStore)
-				rateLimiter = auth.NewDCRRateLimiter(rdb)
+				redisReached = true
+				hybrid.WarmUp(ctx)
+			}
+			go hybrid.Run(ctx, func(ctx context.Context) error { return rdb.Ping(ctx).Err() })
+			if redisReached || cfg.RedisNamed() {
 				redisClient = rdb
-				fileStore.WarmUp(ctx, redisStore)
+				rateLimiter = auth.NewDCRRateLimiter(rdb)
 			}
 		}
 	}
@@ -552,18 +561,15 @@ func main() {
 	go authReload.run(ctx, authReloadInterval)
 
 	// Kit grants (embedded authorization only, where kits exist): requests
-	// and grants live in Redis when it is connected, so that they survive a
+	// and grants live in Redis when there is one, so that they survive a
 	// restart and are shared between instances, otherwise in process memory.
 	var grantService *grants.Service
 	if authzEngine.embedded != nil {
-		var grantStore grants.Store = grants.NewMemoryStore()
-		grantStoreName := "process-local"
+		grantStore, grantStoreName := newGrantStore(ctx, cfg, redisClient, redisReached, logger)
 		// Refused signatures on the approval page are counted like failed
 		// logins, in a namespace of their own and shared through Redis.
 		var approvalThrottle *auth.LoginThrottle
 		if redisClient != nil {
-			grantStore = grants.NewRedisStore(redisClient)
-			grantStoreName = "redis"
 			approvalThrottle = auth.NewLoginThrottle(grants.ApprovalThrottleConfig, redisClient, logger)
 		}
 		// Links to the approval page need the address approvers reach this
@@ -665,7 +671,12 @@ func main() {
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 60 * time.Second,
 		IdleTimeout:  120 * time.Second,
+		// No client of ToolMesh comes near it: a bearer token, a cookie and
+		// the headers proxies add take a few KiB.
+		MaxHeaderBytes: 64 << 10,
 	}
+	cancelCalls := cancelRequests(srv)
+	defer cancelCalls()
 
 	// TLS on the main listener is optional. Without a certificate it speaks
 	// plain http, as behind a reverse proxy that ends TLS. With one, from
@@ -707,8 +718,11 @@ func main() {
 	go tc.Run(ctx)
 	go calls.Run(ctx)
 
-	// Graceful shutdown
+	// Graceful shutdown. drained is closed when the calls in flight are done
+	// or their time is up.
+	drained := make(chan struct{})
 	go func() {
+		defer close(drained)
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 		<-sigCh
@@ -716,12 +730,10 @@ func main() {
 		logger.Info("shutting down")
 		cancel()
 
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer shutdownCancel()
+		shutdownServer(srv, cancelCalls, shutdownGrace, shutdownCancelGrace, logger)
 
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			logger.Error("http server shutdown error", "error", err)
-		}
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer shutdownCancel()
 		if metricsSrv != nil {
 			if err := metricsSrv.Shutdown(shutdownCtx); err != nil {
 				logger.Error("metrics server shutdown error", "error", err)
@@ -766,6 +778,8 @@ func main() {
 		logger.Error("credentials page listener shutdown error", "error", err)
 	}
 	pageCancel()
+	// Calls in flight get their time as well, see shutdownServer.
+	<-drained
 	calls.Save()
 
 	logger.Info("ToolMesh stopped")
@@ -1214,7 +1228,7 @@ func loadRESTBackendsInto(named map[string]backend.ToolBackend, cfg *backend.Bac
 		logger.Info("REST proxy backend loaded",
 			"name", spec.Backend.Name,
 			"tools", len(spec.Backend.Tools),
-			"baseURL", spec.Backend.BaseURL,
+			"baseURL", backend.LoggableEndpoint(spec.Backend.BaseURL),
 			"content_hash", spec.ContentHash,
 			"health_check", adapter.HasHealthCheck() && healthSettings.Enabled && len(adapter.UserCredentials()) == 0,
 			"user_credentials", len(adapter.UserCredentials()),
@@ -1309,4 +1323,18 @@ func loadUnits(ctx context.Context, unitsDir, dadlDir string, creds credentials.
 		logger.Info("unit loaded", "name", name, "dir", d)
 	}
 	return units, adapters
+}
+
+// newGrantStore returns the store for kit requests and grants, and its name
+// for the log. A Redis the operator named is used or waited for, never
+// replaced by process memory: a grant it holds could not be revoked then.
+func newGrantStore(ctx context.Context, cfg *config.Config, rdb *redis.Client, reached bool, logger *slog.Logger) (store grants.Store, name string) {
+	switch {
+	case reached:
+		return grants.NewRedisStore(rdb), "redis"
+	case cfg.RedisNamed():
+		logger.Warn("kits cannot be requested, granted or revoked until Redis answers; REDIS_URL=none keeps them in process memory instead")
+		return grants.AwaitRedis(ctx, rdb, logger), "redis, not reached yet"
+	}
+	return grants.NewMemoryStore(), "process-local"
 }

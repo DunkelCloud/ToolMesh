@@ -22,12 +22,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
-	"os"
-	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -235,7 +236,7 @@ func NewRESTAdapter(spec *dadl.Spec, creds credentials.CredentialStore, logger *
 	// Skipped when the admin explicitly allows private URLs (default for local config).
 	if !opts.AllowPrivateURL {
 		if err := ValidateBaseURL(spec.Backend.BaseURL); err != nil {
-			return nil, fmt.Errorf("SSRF: base_url validation failed for backend %q (%s): %w", spec.Backend.Name, spec.Backend.BaseURL, err)
+			return nil, fmt.Errorf("SSRF: base_url validation failed for backend %q: %w", spec.Backend.Name, err)
 		}
 	}
 
@@ -837,12 +838,19 @@ func (a *RESTAdapter) Execute(ctx context.Context, toolName string, params map[s
 	ctx, sent := dadl.WithSentCredentials(ctx)
 	result, err := a.executeForAccount(ctx, toolName, params)
 	redactSentCredentials(result, sent)
-	if err != nil {
-		if text := err.Error(); sent.RedactString(text) != text {
-			err = &redactedError{text: sent.RedactString(text), err: err}
-		}
+	return result, redactSentError(err, sent)
+}
+
+// redactSentError returns err without the credentials in its text.
+func redactSentError(err error, sent *dadl.SentCredentials) error {
+	if err == nil {
+		return nil
 	}
-	return result, err
+	text := err.Error()
+	if redacted := sent.RedactString(text); redacted != text {
+		return &redactedError{text: redacted, err: err}
+	}
+	return err
 }
 
 // redactedError is an error whose text was redacted. It still unwraps to the
@@ -872,19 +880,28 @@ func redactSentCredentials(result *ToolResult, sent *dadl.SentCredentials) {
 	}
 }
 
-// redactSentIn replaces credentials in the strings of a JSON-like value, in
-// place where v is a map or a slice.
+// redactSentIn replaces credentials in the strings of a JSON-like value, the
+// names of its members included, in place where v is a map or a slice.
 func redactSentIn(v any, sent *dadl.SentCredentials) any {
 	switch val := v.(type) {
 	case string:
 		return sent.RedactString(val)
 	case map[string]any:
-		for key, child := range val {
-			val[key] = redactSentIn(child, sent)
+		for _, key := range slices.Collect(maps.Keys(val)) {
+			child := redactSentIn(val[key], sent)
+			if shown := sent.RedactString(key); shown != key {
+				delete(val, key)
+				key = shown
+			}
+			val[key] = child
 		}
 	case []any:
 		for i, child := range val {
 			val[i] = redactSentIn(child, sent)
+		}
+	case []string:
+		for i, text := range val {
+			val[i] = sent.RedactString(text)
 		}
 	}
 	return v
@@ -981,14 +998,17 @@ func (a *RESTAdapter) execute(ctx context.Context, toolName string, params map[s
 	// pre-execution gate (ValidateToolParams). file_url parameters keep
 	// their bare handles: the file_url pipeline streams those directly from
 	// the store.
-	params, err := a.substituteBlobHandles(ctx, &tool, params)
+	params, done, err := a.substituteBlobHandles(ctx, &tool, params)
+	defer done()
 	if err != nil {
-		return &ToolResult{
-			Content:      []any{textContent(fmt.Sprintf("Error: %s", err))},
-			IsError:      true,
-			FailureClass: toolerr.ClassSchema,
-		}, nil
+		class := toolerr.ClassSchema
+		if errors.Is(err, context.DeadlineExceeded) {
+			class = toolerr.ClassTimeout // no room for the files in time
+		}
+		return errorToolResult(toolerr.WithClass(class, err)), nil
 	}
+	ctx, release := withFilesRoom(ctx)
+	defer release()
 
 	// Validate the call against the declared parameters (DADL spec §6.1)
 	// before anything else touches them. Request building only ever reads
@@ -2121,20 +2141,25 @@ func (a *RESTAdapter) hasFileParams(tool *dadl.ToolDef) bool {
 //
 // maxBody bounds each file part as it is read and the assembled body as a
 // whole — several parts each under the limit can still exceed it together,
-// and the whole body is what actually goes on the wire.
+// and the whole body is what actually goes on the wire. The body is in memory
+// until the call has ended: the files are opened first, and read once there
+// is room for them (see filesInFlight).
 func (a *RESTAdapter) buildMultipartBody(ctx context.Context, tool *dadl.ToolDef, params map[string]any, maxBody int64) (io.Reader, string, error) {
-	var buf bytes.Buffer
-	writer := multipart.NewWriter(&buf)
-
-	for name, def := range tool.Params {
+	fields := map[string]string{}
+	files := map[string]*fetchedFile{}
+	defer func() {
+		for _, file := range files {
+			_ = file.Body.Close()
+		}
+	}()
+	var size int64
+	for _, name := range slices.Sorted(maps.Keys(tool.Params)) {
+		def := tool.Params[name]
 		if def.In != paramInBody {
 			continue
 		}
 		val, ok := params[name]
 		if !ok {
-			if def.Default == nil {
-				continue
-			}
 			val = def.Default
 		}
 		if val == nil {
@@ -2142,68 +2167,97 @@ func (a *RESTAdapter) buildMultipartBody(ctx context.Context, tool *dadl.ToolDef
 			// "omit the field" here, unlike the JSON body path.
 			continue
 		}
-
-		switch def.Type {
-		case dadl.ParamTypeFileURL:
-			rawURL, ok := val.(string)
-			if !ok {
-				return nil, "", fmt.Errorf("file parameter %q: expected URL string, got %T", name, val)
-			}
-			if err := a.writeFileURLPart(ctx, writer, name, rawURL, maxBody); err != nil {
-				return nil, "", err
-			}
-		case paramTypeFile:
-			filePath, ok := val.(string)
-			if !ok {
-				return nil, "", fmt.Errorf("file param %q: expected string path, got %T", name, val)
-			}
-			cleanPath, err := a.validateUploadPath(name, filePath)
-			if err != nil {
-				return nil, "", err
-			}
-			f, err := os.Open(cleanPath) //nolint:gosec // validated against allowedUploadDir above
-			if err != nil {
-				return nil, "", fmt.Errorf("open file %q for param %q: %w", filePath, name, err)
-			}
-			// Stat before copying: this path buffers the whole file into the
-			// multipart writer, and unlike the file_url branch it had no size
-			// check at all — an oversized local file was read into memory in
-			// full before anything noticed.
-			fi, err := f.Stat()
-			if err != nil {
-				_ = f.Close()
-				return nil, "", fmt.Errorf("stat file %q for param %q: %w", filePath, name, err)
-			}
-			if fi.Size() > maxBody {
-				_ = f.Close()
-				return nil, "", fmt.Errorf("file param %q: file is %s, exceeding the %s limit for this tool",
-					name, dadl.FormatByteSize(fi.Size()), dadl.FormatByteSize(maxBody))
-			}
-			part, err := writer.CreateFormFile(name, filepath.Base(filePath))
-			if err != nil {
-				_ = f.Close()
-				return nil, "", fmt.Errorf("create form file %q: %w", name, err)
-			}
-			if _, err := io.Copy(part, f); err != nil {
-				_ = f.Close()
-				return nil, "", fmt.Errorf("copy file %q: %w", name, err)
-			}
-			_ = f.Close()
-		default:
-			if err := writer.WriteField(name, formatScalarParam(val)); err != nil {
-				return nil, "", fmt.Errorf("write field %q: %w", name, err)
-			}
+		if def.Type != dadl.ParamTypeFileURL && def.Type != paramTypeFile {
+			fields[name] = formatScalarParam(val)
+			size += int64(len(fields[name]))
+			continue
+		}
+		file, err := a.openFilePart(ctx, name, def.Type, val, maxBody)
+		if err != nil {
+			return nil, "", err
+		}
+		files[name] = file
+		if file.Size < 0 {
+			size += maxBody // not known before it is read
+		} else {
+			size += file.Size
 		}
 	}
+	began := time.Now()
+	if err := takeFilesRoom(ctx, min(size, maxBody)); err != nil {
+		return nil, "", err
+	}
+	waited := time.Since(began)
 
+	buf := &boundedBuffer{max: maxBody}
+	writer := multipart.NewWriter(buf)
+	for _, name := range slices.Sorted(maps.Keys(fields)) {
+		if err := writer.WriteField(name, fields[name]); err != nil {
+			return nil, "", fmt.Errorf("write field %q: %w", name, err)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		file := files[name]
+		h := make(textproto.MIMEHeader)
+		h.Set("Content-Disposition", multipart.FileContentDisposition(name, file.Filename))
+		h.Set("Content-Type", file.ContentType)
+		part, err := writer.CreatePart(h)
+		if err != nil {
+			return nil, "", fmt.Errorf("create multipart part for %q: %w", name, err)
+		}
+		if file.Size > 0 && file.Size <= maxBody {
+			buf.Grow(int(file.Size) + multipartOverhead)
+		}
+		if _, err := io.Copy(part, file.Body); err != nil {
+			if waited > time.Second {
+				// The host of the file may have closed the connection meanwhile.
+				err = fmt.Errorf("%w (the call had waited %s before for other calls that send files)", err, waited.Round(time.Second))
+			}
+			return nil, "", fmt.Errorf("copy file for parameter %q: %w", name, err)
+		}
+	}
 	if err := writer.Close(); err != nil {
 		return nil, "", fmt.Errorf("close multipart writer: %w", err)
 	}
-	if err := checkBodySize(int64(buf.Len()), maxBody); err != nil {
-		return nil, "", err
-	}
+	return &buf.Buffer, writer.FormDataContentType(), nil
+}
 
-	return &buf, writer.FormDataContentType(), nil
+// multipartOverhead is room for the lines around the last part, so that the
+// buffer does not double its size for them.
+const multipartOverhead = 4096
+
+// openFilePart opens the file of a multipart parameter without reading it.
+func (a *RESTAdapter) openFilePart(ctx context.Context, name, paramType string, val any, maxBody int64) (*fetchedFile, error) {
+	source, ok := val.(string)
+	if !ok {
+		return nil, fmt.Errorf("file parameter %q: expected a string, got %T", name, val)
+	}
+	if paramType == dadl.ParamTypeFileURL {
+		return a.fetchFileURL(ctx, name, source, maxBody)
+	}
+	cleanPath, err := a.validateUploadPath(name, source)
+	if err != nil {
+		return nil, err
+	}
+	file, err := openLocalFile(name, cleanPath, maxBody)
+	if err != nil {
+		return nil, err
+	}
+	file.ContentType = contentTypeOctetStream
+	return file, nil
+}
+
+// boundedBuffer is a buffer for a request body that takes at most max bytes.
+type boundedBuffer struct {
+	bytes.Buffer
+	max int64
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	if err := checkBodySize(int64(b.Len()+len(p)), b.max); err != nil {
+		return 0, err
+	}
+	return b.Buffer.Write(p)
 }
 
 func (a *RESTAdapter) effectiveErrorConfig(tool *dadl.ToolDef) *dadl.ErrorConfig {
@@ -2561,8 +2615,7 @@ func (a *RESTAdapter) handleBinaryResponse(ctx context.Context, toolName string,
 
 		blobURL := a.blobStore.URL(blobID)
 		a.logger.InfoContext(ctx, "binary response stored as blob",
-			"blob_id", blobID,
-			"url", blobURL,
+			"blob_id", blob.LogID(blobID),
 			"size_bytes", sizeBytes,
 		)
 
@@ -3148,7 +3201,7 @@ func (a *RESTAdapter) executeComposite(ctx context.Context, name string, comp *d
 		return value, nil
 	}
 
-	result, err := composite.Execute(ctx, comp, name, toolNames, executor, params)
+	result, err := composite.Execute(WithScriptBlobs(ctx, params), comp, name, toolNames, executor, params)
 	if err != nil {
 		a.logger.WarnContext(ctx, "composite execution failed",
 			"backend", a.spec.Backend.Name,
@@ -3159,10 +3212,10 @@ func (a *RESTAdapter) executeComposite(ctx context.Context, name string, comp *d
 			Content: []any{textContent(fmt.Sprintf("Error: %s", err))},
 			IsError: true,
 			Metadata: map[string]any{
-				"backend":       a.spec.Backend.Name,
-				"transport":     "composite",
-				"consoleOutput": result.ConsoleOutput,
-				"auditEvents":   result.AuditEvents,
+				"backend":          a.spec.Backend.Name,
+				"transport":        "composite",
+				metadataKeyConsole: result.ConsoleOutput,
+				metadataKeyEvents:  result.AuditEvents,
 			},
 		}, err)
 		if failed.FailureClass == "" && lastMessage != "" && strings.Contains(err.Error(), lastMessage) {
@@ -3180,10 +3233,10 @@ func (a *RESTAdapter) executeComposite(ctx context.Context, name string, comp *d
 	return &ToolResult{
 		Content: []any{textContent(string(resultJSON))},
 		Metadata: map[string]any{
-			"backend":       a.spec.Backend.Name,
-			"transport":     "composite",
-			"consoleOutput": result.ConsoleOutput,
-			"auditEvents":   result.AuditEvents,
+			"backend":          a.spec.Backend.Name,
+			"transport":        "composite",
+			metadataKeyConsole: result.ConsoleOutput,
+			metadataKeyEvents:  result.AuditEvents,
 		},
 	}, nil
 }

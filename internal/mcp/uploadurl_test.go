@@ -224,7 +224,9 @@ func TestUploadURL_TokenNotLogged(t *testing.T) {
 		"/files//upload/" + madeUp:                blob.UploadURLPathPrefix + redactedMark,
 		"//files/upload/" + madeUp:                blob.UploadURLPathPrefix + redactedMark,
 		"/files/./upload/" + madeUp:               blob.UploadURLPathPrefix + redactedMark,
-		"/blobs/0123456789abcdef0123456789ab":     "/blobs/0123456789abcdef0123456789ab",
+		"/blobs/0123456789abcdef0123456789ab":     "/blobs/01234567…",
+		"//blobs/./0123456789abcdef0123456789ab":  "/blobs/01234567…",
+		"/" + strings.Repeat("x", 5000):           "/" + strings.Repeat("x", maxLoggedValueLen-1) + "…",
 		blob.UploadURLPathPrefix + madeUp + "/..": blob.UploadURLPathPrefix + redactedMark + "/..",
 	} {
 		if got := loggedPath(p); got != want {

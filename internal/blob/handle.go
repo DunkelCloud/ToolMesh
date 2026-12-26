@@ -17,6 +17,7 @@ package blob
 import (
 	"encoding/hex"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -77,16 +78,19 @@ func ParseHandle(s string) (id, fragment string, ok bool, err error) {
 type HandleRef struct {
 	ID       string
 	Fragment string
-	// Size and SHA256 describe the content the handle was looked up for.
-	// They are set only on a described handle (see [HandleRef.String]).
+	// Size and SHA256 describe the content the handle was looked up for, and
+	// Type is the media type a data URL gives it. They are set only on a
+	// described handle (see [HandleRef.String]), Type only for #dataurl.
 	Size   int64
 	SHA256 string
+	Type   string
 }
 
 // Keys of the description that follows the format fragment.
 const (
 	handleSizeKey   = ";size="
 	handleDigestKey = ";sha256="
+	handleTypeKey   = ";type="
 )
 
 // String writes the reference as a handle. With a digest it is a described
@@ -100,6 +104,9 @@ func (r HandleRef) String() string {
 	}
 	if r.SHA256 != "" {
 		s += handleSizeKey + strconv.FormatInt(r.Size, 10) + handleDigestKey + r.SHA256
+		if r.Type != "" {
+			s += handleTypeKey + r.Type
+		}
 	}
 	return s
 }
@@ -120,10 +127,28 @@ func ParseHandleRef(s string) (HandleRef, error) {
 		return ref, nil
 	}
 	size, digest, _ := strings.Cut(description, handleDigestKey)
+	digest, mediaType, typed := strings.Cut(digest, handleTypeKey)
 	n, err := strconv.ParseInt(size, 10, 64)
-	if raw, hexErr := hex.DecodeString(digest); err != nil || n < 0 || hexErr != nil || len(raw) != 32 || fragment == FragmentNone {
+	if raw, hexErr := hex.DecodeString(digest); err != nil || n < 0 || hexErr != nil || len(raw) != 32 || fragment == FragmentNone ||
+		typed != (fragment == FragmentDataURL) || typed && MediaType(mediaType) != mediaType {
 		return HandleRef{}, fmt.Errorf("malformed blob handle %q: invalid description after the format fragment", s)
 	}
-	ref.Size, ref.SHA256 = n, strings.ToLower(digest)
+	ref.Size, ref.SHA256, ref.Type = n, strings.ToLower(digest), mediaType
 	return ref, nil
+}
+
+// plainMediaType is a type and subtype as they are registered.
+var plainMediaType = regexp.MustCompile(`^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$`)
+
+// MediaType is the type and subtype of a content type, without parameters,
+// or application/octet-stream when it has none of the usual form. Whoever
+// stores a file names its content type, so more of it is not written into a
+// request.
+func MediaType(contentType string) string {
+	plain, _, _ := strings.Cut(contentType, ";")
+	plain = strings.ToLower(strings.TrimSpace(plain))
+	if !plainMediaType.MatchString(plain) {
+		return defaultContentType
+	}
+	return plain
 }

@@ -891,7 +891,7 @@ func (a *RestAuth) injectBearer(ctx context.Context, req *http.Request, tenant c
 		prefix = "Bearer "
 	}
 	req.Header.Set(headerName, prefix+token)
-	sentCredentials(ctx).add(token)
+	sentCredentials(ctx).addHeader(prefix, token)
 	return nil
 }
 
@@ -929,12 +929,12 @@ func (a *RestAuth) injectAPIKey(ctx context.Context, req *http.Request, tenant c
 		}
 		return fmt.Errorf("get apikey credential %q: %w", a.config.Credential, err)
 	}
-	sentCredentials(ctx).add(key)
 
 	if a.config.InjectInto == authInjectQuery {
 		q := req.URL.Query()
 		q.Set(a.config.QueryParam, key)
 		req.URL.RawQuery = q.Encode()
+		sentCredentials(ctx).Add(key)
 	} else {
 		headerName := a.config.HeaderName
 		if headerName == "" {
@@ -942,6 +942,7 @@ func (a *RestAuth) injectAPIKey(ctx context.Context, req *http.Request, tenant c
 		}
 		prefix := a.config.Prefix
 		req.Header.Set(headerName, prefix+key)
+		sentCredentials(ctx).addHeader(prefix, key)
 	}
 	return nil
 }
@@ -959,7 +960,7 @@ func (a *RestAuth) injectOAuth2(ctx context.Context, req *http.Request, st *auth
 		return a.credentialNotSet(ctx, "oauth2 credentials not found, skipping auth header", "oauth2")
 	}
 	req.Header.Set(headerAuthorization, "Bearer "+token)
-	sentCredentials(ctx).add(token)
+	sentCredentials(ctx).Add(token)
 	return nil
 }
 
@@ -1024,7 +1025,7 @@ func (a *RestAuth) getOAuth2Token(ctx context.Context, st *authState, tenant cre
 	}
 
 	collected := sentCredentials(ctx)
-	collected.add(data.Get("client_secret"), data.Get("refresh_token"), data.Get("assertion"))
+	collected.Add(data.Get("client_secret"), data.Get("refresh_token"), data.Get("assertion"))
 	req, err := http.NewRequestWithContext(ctx, "POST", tokenURL, strings.NewReader(data.Encode()))
 	if err != nil {
 		return "", fmt.Errorf("create oauth2 token request: %w", err)
@@ -1040,7 +1041,7 @@ func (a *RestAuth) getOAuth2Token(ctx context.Context, st *authState, tenant cre
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readAuthAnswer(resp.Body)
 	if err != nil {
 		return "", fmt.Errorf("read oauth2 token response: %w", err)
 	}
@@ -1232,8 +1233,8 @@ func (a *RestAuth) injectSession(ctx context.Context, req *http.Request, st *aut
 	for _, rule := range a.config.Inject {
 		req.Header.Set(rule.Header, sessionHeaderValue(rule, st))
 		for name, token := range st.sessionTokens {
-			if strings.Contains(rule.Value, "{{"+name+"}}") && !namesIdentity(rule.Header) {
-				collected.addNamed(name, token)
+			if strings.Contains(rule.Value, "{{"+name+"}}") && !namesIdentity(rule.Header) && !namesIdentity(name) {
+				collected.Add(token)
 			}
 		}
 	}
@@ -1298,7 +1299,7 @@ func (a *RestAuth) doSessionLogin(ctx context.Context, st *authState, tenant cre
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := readAuthAnswer(resp.Body)
 	if err != nil {
 		return fmt.Errorf("read login response: %w", err)
 	}
@@ -1334,6 +1335,20 @@ func (a *RestAuth) doSessionLogin(ctx context.Context, st *authState, tenant cre
 	return nil
 }
 
+// maxAuthAnswer bounds the answer of a login or token request. It holds a
+// few tokens and names.
+const maxAuthAnswer = 1 << 20
+
+// readAuthAnswer reads the answer of a login or token request, which fails
+// when it is longer than maxAuthAnswer.
+func readAuthAnswer(r io.Reader) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, maxAuthAnswer+1))
+	if err == nil && len(body) > maxAuthAnswer {
+		err = fmt.Errorf("the answer is longer than %d bytes", maxAuthAnswer)
+	}
+	return body, err
+}
+
 // sessionLoginURL appends the login path to the base URL, as the DADL spec
 // describes, and verifies that the result still points at the base URL's
 // scheme and host. Plain concatenation would let a path such as
@@ -1360,8 +1375,9 @@ func sessionLoginURL(baseURL, loginPath string) (string, error) {
 // the form "credential:<name>" with the resolved secret, at any depth. This lets
 // a login body nest credentials inside an object (e.g. a JSON-RPC envelope's
 // params:{user,pass}) instead of only at the top level. Maps and slices are
-// rebuilt; all other values pass through unchanged.
-func (a *RestAuth) resolveLoginCredentials(ctx context.Context, v any, tenant credentials.TenantInfo) (any, error) {
+// rebuilt; all other values pass through unchanged. field is the name of the
+// field v stands in, empty in a list.
+func (a *RestAuth) resolveLoginCredentials(ctx context.Context, field string, v any, tenant credentials.TenantInfo) (any, error) {
 	switch val := v.(type) {
 	case string:
 		name, ok := strings.CutPrefix(val, "credential:")
@@ -1372,12 +1388,16 @@ func (a *RestAuth) resolveLoginCredentials(ctx context.Context, v any, tenant cr
 		if err != nil {
 			return nil, fmt.Errorf("resolve login credential %q: %w", name, err)
 		}
-		sentCredentials(ctx).addNamed(name, resolved)
-		return a.loginValue(name, resolved)
+		sentCredentials(ctx).addLogin(field, name, resolved)
+		value, err := a.loginValue(name, resolved)
+		if object, ok := value.(json.RawMessage); ok {
+			sentCredentials(ctx).addObject(object)
+		}
+		return value, err
 	case map[string]any:
 		out := make(map[string]any, len(val))
 		for k, child := range val {
-			resolved, err := a.resolveLoginCredentials(ctx, child, tenant)
+			resolved, err := a.resolveLoginCredentials(ctx, k, child, tenant)
 			if err != nil {
 				return nil, err
 			}
@@ -1387,7 +1407,7 @@ func (a *RestAuth) resolveLoginCredentials(ctx context.Context, v any, tenant cr
 	case []any:
 		out := make([]any, len(val))
 		for i, child := range val {
-			resolved, err := a.resolveLoginCredentials(ctx, child, tenant)
+			resolved, err := a.resolveLoginCredentials(ctx, "", child, tenant)
 			if err != nil {
 				return nil, err
 			}

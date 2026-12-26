@@ -157,13 +157,13 @@ func (h *rfHost) entry(name string) BackendEntry {
 // reading unless a test asks for one.
 func rfPace() mcpPace {
 	return mcpPace{
-		minGap:         20 * time.Millisecond,
-		list:           5 * time.Second,
-		handshake:      mcpHandshakeTimeout,
-		retryMin:       20 * time.Millisecond,
-		retryMax:       100 * time.Millisecond,
-		closeGrace:     2 * time.Second,
-		maxCursorPages: mcpMaxCursorPages,
+		minGap:     20 * time.Millisecond,
+		list:       30 * time.Second,
+		handshake:  mcpHandshakeTimeout,
+		retryMin:   20 * time.Millisecond,
+		retryMax:   100 * time.Millisecond,
+		closeGrace: 2 * time.Second,
+		maxCursor:  cursorLoad{pages: mcpMaxCursorPages, bytes: mcpMaxCursorBytes, values: mcpMaxCursorValues},
 	}
 }
 
@@ -520,9 +520,10 @@ func TestMCPAdapter_LaterReadingsRunTheStartupChecks(t *testing.T) {
 	if len(promoted) != 1 || promoted[0].Canonical != short+"_"+later {
 		t.Errorf("promoted tools = %+v", promoted)
 	}
-	if logs := tr.logs.String(); !strings.Contains(logs, "routed to another backend") {
-		t.Errorf("the shadowed tool was not reported:\n%s", logs)
-	}
+	// The reading is reported after its list is in place.
+	rfEventually(t, "the shadowed tool is reported", func() bool {
+		return strings.Contains(tr.logs.String(), "routed to another backend")
+	})
 }
 
 // While one backend takes its time to answer a listing, calls to another

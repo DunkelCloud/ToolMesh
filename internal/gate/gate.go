@@ -19,18 +19,27 @@ package gate
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strconv"
 	"time"
 
 	"github.com/DunkelCloud/ToolMesh/internal/audit"
 	"github.com/DunkelCloud/ToolMesh/internal/composite"
+	"github.com/DunkelCloud/ToolMesh/internal/jsonsize"
+	"github.com/DunkelCloud/ToolMesh/internal/userctx"
+	"github.com/DunkelCloud/ToolMesh/internal/userlimit"
 	"github.com/dop251/goja"
 	jsast "github.com/dop251/goja/ast"
 	"github.com/dop251/goja/file"
@@ -55,6 +64,7 @@ func init() {
 type Gate struct {
 	policies    []policy
 	rateLimiter *RateLimiter
+	room        *userlimit.Limit // memory of the policy runs, see roomFor
 	logger      *slog.Logger
 }
 
@@ -87,6 +97,7 @@ const (
 func New(policiesDir string, logger *slog.Logger) (*Gate, error) {
 	g := &Gate{
 		rateLimiter: NewRateLimiter(),
+		room:        userlimit.New(maxCtxBytes, 2*maxCtxBytes, 0),
 		logger:      logger,
 	}
 
@@ -141,6 +152,9 @@ func New(policiesDir string, logger *slog.Logger) (*Gate, error) {
 func (g *Gate) Name() string {
 	return "goja"
 }
+
+// HasPolicies reports whether a policy is loaded.
+func (g *Gate) HasPolicies() bool { return len(g.policies) > 0 }
 
 // Evaluate runs all policies against the given context.
 // Policies can modify the response or throw an error to reject the request.
@@ -314,21 +328,16 @@ func (g *Gate) evalPolicy(p policy, gctx GateContext) ([]audit.PolicyModificatio
 	// Defense-in-depth: lock down the runtime even though policies are from trusted files
 	composite.LockdownRuntime(vm)
 
-	// Set up timeout to prevent infinite loops in policies
-	ctx, cancel := context.WithTimeout(context.Background(), gatePolicyTimeout)
-	defer cancel()
-	go func() {
-		<-ctx.Done()
-		if ctx.Err() == context.DeadlineExceeded {
-			vm.Interrupt(fmt.Errorf("gate policy %s: execution timeout exceeded", p.name))
-		}
-	}()
-
 	// Marshal the context to a JS-friendly object
 	ctxJSON, err := json.Marshal(gctx)
 	if err != nil {
 		return nil, fmt.Errorf("marshal gate context: %w", err)
 	}
+	release, err := g.roomFor(ctxJSON, gctx.User)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 
 	var ctxObj map[string]any
 	if err := json.Unmarshal(ctxJSON, &ctxObj); err != nil {
@@ -365,9 +374,19 @@ func (g *Gate) evalPolicy(p policy, gctx GateContext) ([]audit.PolicyModificatio
 		return vm.ToValue(g.rateLimiter.Check(userID, limit))
 	}
 
-	if err := vm.Set("ctx", ctxObj); err != nil {
+	if err := vm.Set("ctx", nativeValue(vm, ctxObj)); err != nil {
 		return nil, fmt.Errorf("set ctx: %w", err)
 	}
+
+	// Set up timeout to prevent infinite loops in policies
+	ctx, cancel := context.WithTimeout(context.Background(), gatePolicyTimeout)
+	defer cancel()
+	go func() {
+		<-ctx.Done()
+		if ctx.Err() == context.DeadlineExceeded {
+			vm.Interrupt(fmt.Errorf("gate policy %s: execution timeout exceeded", p.name))
+		}
+	}()
 
 	// A policy without a program is compiled here: one that does not
 	// compile refuses the call with its SyntaxError, as it always did, and
@@ -388,7 +407,14 @@ func (g *Gate) evalPolicy(p policy, gctx GateContext) ([]audit.PolicyModificatio
 	// Read back the post-run state. Policies can mutate ctx.response.content
 	// (mask PII, filter fields) or, by extension, ctx.params. Both targets
 	// are checked for changes against the pre-run snapshots.
-	exported := exportCtx(vm)
+	exported, err := exportCtx(vm)
+	if err != nil {
+		return nil, err
+	}
+	if ctx.Err() != nil {
+		// The runtime is not interrupted in code of its own.
+		return nil, fmt.Errorf("gate policy %s: execution timeout exceeded", p.name)
+	}
 	afterParams, err := marshalForDiff(exported["params"])
 	if err != nil {
 		return nil, fmt.Errorf("snapshot params after %s: %w", p.name, err)
@@ -400,13 +426,29 @@ func (g *Gate) evalPolicy(p policy, gctx GateContext) ([]audit.PolicyModificatio
 
 	// Propagate response-content mutations back to the live GateContext so
 	// downstream evaluators and the executor observe the masked/filtered
-	// content. Done unconditionally for post-phase so a policy that
-	// rewrites content blocks (even if the JSON happens to be byte-equal)
-	// is still reflected in the live struct.
-	if resp, ok := exported["response"].(map[string]any); ok && gctx.Response != nil {
-		if content, ok := resp["content"].([]any); ok {
-			gctx.Response.Content = content
+	// content.
+	if gctx.Response != nil {
+		content, err := contentAfter(exported)
+		if err != nil {
+			return nil, err
 		}
+		if bytes.Equal(beforeResponseContent, afterResponseContent) {
+			content, err = contentAfter(ctxObj)
+		} else {
+			err = decodeChanged(afterResponseContent, &content)
+			// A block that was deleted leaves a hole, which is null in JSON.
+			if err == nil && slices.Contains(content, nil) {
+				content = slices.DeleteFunc(content, func(block any) bool { return block == nil })
+				afterResponseContent, err = marshalForDiff(content)
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read response.content after %s: %w", p.name, err)
+		}
+		if content == nil {
+			content = []any{}
+		}
+		gctx.Response.Content = content
 	}
 
 	// Propagate params mutations back to the live params map in pre-phase
@@ -418,13 +460,19 @@ func (g *Gate) evalPolicy(p policy, gctx GateContext) ([]audit.PolicyModificatio
 	// the caller. Post-phase mutations of params are intentionally ignored:
 	// the backend has already run, so changes would only mislead the audit.
 	if gctx.Phase == PhasePre && gctx.Params != nil {
-		if newParams, ok := exported["params"].(map[string]any); ok {
-			for k := range gctx.Params {
-				delete(gctx.Params, k)
-			}
-			for k, v := range newParams {
-				gctx.Params[k] = v
-			}
+		newParams, ok := exported["params"].(map[string]any)
+		if !ok {
+			return nil, errors.New("ctx.params is no object")
+		}
+		clear(newParams)
+		if err := decodeChanged(afterParams, &newParams); err != nil {
+			return nil, fmt.Errorf("read params after %s: %w", p.name, err)
+		}
+		for k := range gctx.Params {
+			delete(gctx.Params, k)
+		}
+		for k, v := range newParams {
+			gctx.Params[k] = v
 		}
 	}
 
@@ -456,19 +504,200 @@ func (g *Gate) evalPolicy(p policy, gctx GateContext) ([]audit.PolicyModificatio
 	return mods, nil
 }
 
+// A policy gets ctx as objects of its runtime, which take many times the
+// memory of their JSON. These are estimates of what a run takes at its peak:
+// for a list or an object, and for each comma and colon in it.
+const (
+	ctxContainerBytes = 1000
+	ctxMemberBytes    = 250
+)
+
+const (
+	// maxCtxBytes is what the ctx of one policy run may take by that
+	// estimate, and all runs of one user at a time. All runs together may
+	// take twice as much; a further one waits.
+	maxCtxBytes = 128 << 20
+	// freeCtxBytes is the estimate up to which a run does not count.
+	freeCtxBytes = 1 << 20
+)
+
+// roomFor waits for the memory that a policy run with ctxJSON takes, and
+// returns the function that gives it back. It refuses the call when that is
+// more than a run may take: skipping the policy is no choice.
+func (g *Gate) roomFor(ctxJSON []byte, user userctx.UserContext) (release func(), err error) {
+	containers, members := jsonsize.Count(ctxJSON)
+	size := int64(containers)*ctxContainerBytes + int64(members)*ctxMemberBytes
+	if size <= freeCtxBytes {
+		return func() {}, nil
+	}
+	if size > maxCtxBytes {
+		return nil, fmt.Errorf("the call has too many values for a policy to look at: %d lists and objects with %d members, about %d MB of memory, and at most %d MB are allowed", containers, members, size>>20, maxCtxBytes>>20)
+	}
+	ctx, cancel := context.WithTimeout(userctx.WithUserContext(context.Background(), &user), gatePolicyTimeout)
+	defer cancel()
+	release, err = g.room.Acquire(ctx, size)
+	if err != nil {
+		return nil, fmt.Errorf("other large calls left no room to look at this one: %w", err)
+	}
+	return release, nil
+}
+
+// decodeChanged decodes what a policy left, as JSON. A number becomes a
+// float64, as in the arguments of every call. One that cannot, such as a
+// BigInt beyond 2^53, is an error: the call would go out with another number.
+func decodeChanged(data []byte, into any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(into); err != nil {
+		return err
+	}
+	switch into := into.(type) {
+	case *map[string]any:
+		_, err := floatNumbers(*into)
+		return err
+	case *[]any:
+		_, err := floatNumbers(*into)
+		return err
+	default:
+		return fmt.Errorf("cannot decode into %T", into)
+	}
+}
+
+// floatNumbers replaces each json.Number in v by its float64, in place.
+func floatNumbers(v any) (any, error) {
+	var err error
+	switch v := v.(type) {
+	case map[string]any:
+		for key, elem := range v {
+			if v[key], err = floatNumbers(elem); err != nil {
+				return nil, err
+			}
+		}
+	case []any:
+		for i, elem := range v {
+			if v[i], err = floatNumbers(elem); err != nil {
+				return nil, err
+			}
+		}
+	case json.Number:
+		f, err := v.Float64()
+		if err != nil {
+			return nil, err
+		}
+		if !isExactly(f, v.String()) {
+			return nil, fmt.Errorf("the number %s is not exact; use a string", v)
+		}
+		return f, nil
+	}
+	return v, nil
+}
+
+// isExactly reports whether f is the number that text, a JSON number of the
+// runtime, stands for: the shortest text of a float, or a BigInt with all of
+// its digits.
+func isExactly(f float64, text string) bool {
+	if again, err := json.Marshal(f); err == nil && string(again) == text {
+		return true
+	}
+	whole, ok := new(big.Int).SetString(text, 10)
+	if !ok {
+		return false
+	}
+	exact, _ := big.NewFloat(f).Int(nil)
+	return exact.Cmp(whole) == 0
+}
+
 // exportCtx returns the post-run ctx object as a map, or an empty map when
 // the policy somehow removed or replaced ctx with a non-object value (which
 // our lockdown should prevent, but we still degrade gracefully).
-func exportCtx(vm *goja.Runtime) map[string]any {
-	val := vm.Get("ctx")
-	if val == nil {
-		return map[string]any{}
+func exportCtx(vm *goja.Runtime) (exported map[string]any, err error) {
+	// Reading an object can run code of the policy, such as a getter. Try
+	// returns what it throws and lets through what ends the runtime.
+	defer func() {
+		if x := recover(); x != nil {
+			exported, err = nil, fmt.Errorf("read ctx: %v", x)
+		}
+	}()
+	if thrown := vm.Try(func() {
+		if val := vm.Get("ctx"); val != nil {
+			exported, _ = val.Export().(map[string]any)
+		}
+	}); thrown != nil {
+		return nil, fmt.Errorf("read ctx: %w", thrown)
 	}
-	exported, ok := val.Export().(map[string]any)
-	if !ok {
-		return map[string]any{}
+	if exported == nil {
+		exported = map[string]any{}
 	}
-	return exported
+	return exported, nil
+}
+
+// nativeValue returns decoded JSON as objects and arrays of the runtime.
+// goja would wrap Go maps and slices as they are, and a wrapped slice that a
+// policy makes longer, as push does, moves to a new array: what the policy
+// does with it from then on would not show in the object it is part of.
+func nativeValue(vm *goja.Runtime, v any) goja.Value {
+	switch v := v.(type) {
+	case map[string]any:
+		obj := vm.NewObject()
+		for _, key := range slices.SortedFunc(maps.Keys(v), byProperty) {
+			// Defined, not set: "__proto__" is a key like any other here.
+			_ = obj.DefineDataProperty(key, nativeValue(vm, v[key]), goja.FLAG_TRUE, goja.FLAG_TRUE, goja.FLAG_TRUE)
+		}
+		return obj
+	case []any:
+		items := make([]any, len(v))
+		for i, item := range v {
+			items[i] = nativeValue(vm, item)
+		}
+		return vm.NewArray(items...)
+	default:
+		return vm.ToValue(v)
+	}
+}
+
+// byProperty is the order JavaScript has for the properties of an object:
+// first those that are indexes, as numbers, then the others, here as text.
+// The runtime brings them into it when it lists them, which takes time
+// quadratic to the number of indexes that are out of place.
+func byProperty(a, b string) int {
+	i, aIndex := propertyIndex(a)
+	j, bIndex := propertyIndex(b)
+	switch {
+	case aIndex && bIndex:
+		return cmp.Compare(i, j)
+	case aIndex:
+		return -1
+	case bIndex:
+		return 1
+	default:
+		return cmp.Compare(a, b)
+	}
+}
+
+// propertyIndex returns the index a property name is, such as "0" or "17",
+// but not "01".
+func propertyIndex(name string) (index uint64, ok bool) {
+	if name == "" || name[0] < '0' || name[0] > '9' {
+		return 0, false
+	}
+	index, err := strconv.ParseUint(name, 10, 32)
+	return index, err == nil && index < math.MaxUint32 && (len(name) == 1 || name[0] != '0')
+}
+
+// contentAfter returns ctx.response.content as a policy left it. One that sets
+// it, or ctx.response, to null or deletes it withholds the result. Any other
+// value that is no list of content blocks is an error, which refuses the
+// call: the policy meant the caller to see something else than the result.
+func contentAfter(exported map[string]any) ([]any, error) {
+	resp, ok := exported["response"].(map[string]any)
+	if !ok && exported["response"] != nil {
+		return nil, errors.New("ctx.response is no object")
+	}
+	content, ok := resp["content"].([]any)
+	if !ok && resp["content"] != nil {
+		return nil, errors.New("ctx.response.content is no array")
+	}
+	return content, nil
 }
 
 // snapshotResponseContent returns the JSON encoding of ctx.response.content

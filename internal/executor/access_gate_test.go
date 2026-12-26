@@ -202,6 +202,16 @@ func TestExecuteTool_AuditCapturesPolicyModification(t *testing.T) {
 		Authenticated: true,
 	})
 
+	// Without snapshots, the entry says that the policy changed the
+	// response, not what it masked.
+	if _, err := exec.ExecuteTool(ctx, ExecuteToolRequest{ToolName: testGitHubListRepos}); err != nil {
+		t.Fatalf("ExecuteTool: %v", err)
+	}
+	if mods := rec.last.Modifications; len(mods) != 1 || mods[0].Before != nil || mods[0].After != nil || mods[0].BeforeBytes == 0 || mods[0].AfterSHA256 == "" {
+		t.Errorf("modifications = %+v, want one with sizes and a digest only", mods)
+	}
+
+	exec.RecordPolicySnapshots()
 	result, err := exec.ExecuteTool(ctx, ExecuteToolRequest{ToolName: testGitHubListRepos})
 	if err != nil {
 		t.Fatalf("ExecuteTool: %v", err)

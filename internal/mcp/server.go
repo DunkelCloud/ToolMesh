@@ -44,10 +44,12 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
 	"github.com/DunkelCloud/ToolMesh/internal/blob"
 	"github.com/DunkelCloud/ToolMesh/internal/config"
+	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 	"github.com/DunkelCloud/ToolMesh/internal/health"
 	"github.com/DunkelCloud/ToolMesh/internal/metrics"
 	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 	"github.com/DunkelCloud/ToolMesh/internal/userctx"
+	"github.com/DunkelCloud/ToolMesh/internal/userlimit"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -79,9 +81,12 @@ type Server struct {
 	bearerThrottle *auth.LoginThrottle
 	callerClasses  *config.CallerClasses
 	metrics        *metrics.Registry
-	blobStore      *blob.Store
-	uploadLimits   blob.UploadLimits
-	health         HealthReporter
+	// unsent bounds the answers that wait for clients to read them (see
+	// roomForAnswer).
+	unsent       *userlimit.Limit
+	blobStore    *blob.Store
+	uploadLimits blob.UploadLimits
+	health       HealthReporter
 
 	// unlistedProxyWarned is when warnLimitBehindUnlistedProxy last logged,
 	// in Unix nanoseconds; 0 means never.
@@ -132,6 +137,7 @@ func NewServer(handler *Handler, cfg *config.Config, logger *slog.Logger, tokenS
 		bearerThrottle: auth.NewLoginThrottle(bearerThrottleConfig(cfg), nil, logger),
 		callerClasses:  callerClasses,
 		metrics:        m,
+		unsent:         userlimit.New(maxUnsentBytes, 0, maxUnsentBytes),
 	}
 	s.users.Store(userStore)
 	s.apiKeys.Store(apiKeys)
@@ -233,7 +239,7 @@ func (s *Server) SetupRoutes(mux *http.ServeMux) {
 	if s.blobStore != nil {
 		mux.HandleFunc("/files/upload", s.cors(s.handleFileUpload))
 		mux.HandleFunc(blob.UploadURLPathPrefix, s.handleUploadURL)
-		mux.HandleFunc("/blobs/", s.handleBlobs)
+		mux.HandleFunc(blob.PathPrefix, s.handleBlobs)
 	}
 	// Registered last: "/" is the catch-all, so every pattern above still wins.
 	mux.HandleFunc("/", s.cors(s.handleRoot))
@@ -448,6 +454,10 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		s.writeJSONRPCError(w, nil, -32700, "Parse error")
 		return
 	}
+	if !validRequestID(req.ID) {
+		s.writeJSONRPCError(w, nil, codeInvalidRequest, fmt.Sprintf("the id of a request has to be a number or a string of at most %d bytes", maxRequestIDBytes))
+		return
+	}
 
 	s.logger.DebugContext(ctx, "mcp request payload", "method", req.Method, "id", req.ID, "params", redactedForLog{req.Params})
 
@@ -462,7 +472,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.recordRequest(r, &req, eraHandshake, false)
-		s.logger.InfoContext(ctx, "mcp notification", "method", req.Method)
+		s.logger.InfoContext(ctx, "mcp notification", "method", truncateForLog(req.Method))
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
@@ -480,7 +490,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	req.era = era
 	s.recordRequest(r, &req, era, false)
-	s.logger.InfoContext(ctx, "mcp request", "method", req.Method, "id", req.ID, "protocol", metricsProtocol(r, era, false))
+	s.logger.InfoContext(ctx, "mcp request", "method", truncateForLog(req.Method), "id", loggedID(req.ID), "protocol", metricsProtocol(r, era, false))
 
 	switch {
 	case req.Method == methodToolsList:
@@ -500,12 +510,30 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// maxRequestIDBytes is how long the id of a request may be. The answer repeats
+// it, also one that says nothing else, where it would get around the bound on
+// unread answers (see roomForAnswer).
+const maxRequestIDBytes = 1024
+
+// validRequestID reports whether id is one that JSON-RPC and MCP allow, or
+// nil, which is that of a notification.
+func validRequestID(id any) bool {
+	switch v := id.(type) {
+	case nil, float64:
+		return true
+	case string:
+		return len(v) <= maxRequestIDBytes
+	default:
+		return false
+	}
+}
+
 // rejectRequest answers a request that is turned away over its protocol
 // revision or its routing headers, before anything of it was executed.
 func (s *Server) rejectRequest(w http.ResponseWriter, r *http.Request, req *jsonRPCRequest, perr *rpcError) {
 	s.recordRequest(r, req, eraHandshake, true)
 	s.logger.InfoContext(r.Context(), "mcp request rejected: protocol",
-		"method", truncateForLog(req.Method), "id", req.ID, oauthCode, perr.code, logKeyReason, perr.message, logKeyRemote, auth.ClientIP(r))
+		"method", truncateForLog(req.Method), "id", loggedID(req.ID), oauthCode, perr.code, logKeyReason, perr.message, logKeyRemote, auth.ClientIP(r))
 	envelope := jsonRPCErrorEnvelope(req.ID, perr.code, perr.message)
 	if perr.data != nil {
 		envelope[outcomeError].(map[string]any)["data"] = perr.data
@@ -534,9 +562,10 @@ func (s *Server) serveToolsCall(w http.ResponseWriter, r *http.Request, ctx cont
 		s.writeError(w, req, codeInvalidParams, "Invalid params")
 		return
 	}
-	if !validToolName(name) && !s.handler.listsTool(name) {
+	if !validToolName(name) && !s.handler.listsTool(s.handler.resolveAlias(name)) {
 		// No tool has the name, and it would go into the audit trail and
 		// the log as it is.
+		s.logger.InfoContext(ctx, "mcp request rejected: tool name", logKeyTool, truncateForLog(name), logKeyRemote, auth.ClientIP(r))
 		s.writeError(w, req, codeInvalidParams, fmt.Sprintf("Invalid tool name: it has up to %d characters of A-Z, a-z, 0-9, _, - and .", maxToolNameBytes))
 		return
 	}
@@ -551,6 +580,8 @@ func (s *Server) serveToolsCall(w http.ResponseWriter, r *http.Request, ctx cont
 	if derr := http.NewResponseController(w).SetWriteDeadline(time.Time{}); derr != nil && !errors.Is(derr, http.ErrNotSupported) {
 		s.logger.DebugContext(ctx, "could not clear write deadline for tool call", outcomeError, derr)
 	}
+	ctx, answer := withPendingAnswer(ctx)
+	defer answer.done()
 	// When the client advertises SSE (every MCP Streamable HTTP client
 	// does), stream the response and emit keepalives so the client's idle
 	// timer cannot fire mid-call. Otherwise fall back to buffered JSON.
@@ -574,20 +605,24 @@ func validToolName(name string) bool {
 }
 
 // toolCallParams reads the tool name and the arguments from the params of a
-// tools/call. It reports false when the params do not have that form.
+// tools/call. It reports false when the params do not have that form. The
+// keys count only as they are written: decoding into a struct would take
+// "Name" for "name", and the check of the Mcp-Name header, or a proxy that
+// reads the body, would have seen a call without a name.
 func toolCallParams(req *jsonRPCRequest) (name string, arguments map[string]any, ok bool) {
-	var params struct {
-		Name      string         `json:"name"`
-		Arguments map[string]any `json:"arguments"`
-	}
-	paramsJSON, err := json.Marshal(req.Params)
-	if err != nil {
+	params, isObject := req.Params.(map[string]any)
+	if req.Params != nil && !isObject {
 		return "", nil, false
 	}
-	if err := json.Unmarshal(paramsJSON, &params); err != nil {
+	name, isString := params[jsonKeyName].(string)
+	if params[jsonKeyName] != nil && !isString {
 		return "", nil, false
 	}
-	return params.Name, params.Arguments, true
+	arguments, isObject = params[jsonKeyArguments].(map[string]any)
+	if params[jsonKeyArguments] != nil && !isObject {
+		return "", nil, false
+	}
+	return name, arguments, true
 }
 
 // credentialConfigured reports whether any credential is configured: a
@@ -634,7 +669,15 @@ func (s *Server) handleToolsList(w http.ResponseWriter, ctx context.Context, req
 		// The list is the caller's own: it holds only what they may use.
 		cacheable(result)
 	}
-	s.writeResult(w, req, result)
+	body := s.marshalResult(ctx, req, result)
+	release, err := s.roomForAnswer(ctx, len(body))
+	if err != nil {
+		s.logger.WarnContext(ctx, "tool list not sent: the client does not read its answers", "bytes", len(body), outcomeError, err)
+		s.writeError(w, req, -32603, "the answers to your other requests that have not been read yet leave no room for this one")
+		return
+	}
+	defer release()
+	writeJSONBody(w, http.StatusOK, body)
 }
 
 func (s *Server) handleToolsCall(w http.ResponseWriter, ctx context.Context, req *jsonRPCRequest, name string, arguments map[string]any) {
@@ -646,7 +689,9 @@ func (s *Server) handleToolsCall(w http.ResponseWriter, ctx context.Context, req
 		return
 	}
 
-	s.writeResult(w, req, toolResultToMCP(result))
+	body, release := s.toolAnswer(ctx, req, name, result)
+	defer release()
+	writeJSONBody(w, http.StatusOK, body)
 }
 
 // sseKeepaliveInterval is how often a comment ping is written to a streaming
@@ -714,6 +759,7 @@ func (s *Server) handleToolsCallStreaming(w http.ResponseWriter, ctx context.Con
 			s.logger.DebugContext(ctx, "sse tool call canceled before completion", logKeyTool, name)
 			return
 		case <-ticker.C:
+			boundWrite(w, 0)
 			// SSE comment line: invisible to the JSON-RPC layer but the bytes
 			// reset the client's read-idle timer (the standard SSE keepalive).
 			if _, werr := io.WriteString(w, ": keepalive\n\n"); werr != nil {
@@ -722,15 +768,18 @@ func (s *Server) handleToolsCallStreaming(w http.ResponseWriter, ctx context.Con
 			}
 			flusher.Flush()
 		case cr := <-resCh:
-			var envelope map[string]any
+			var data []byte
+			release := func() {}
 			if cr.err != nil {
 				// M-17: log full error server-side, return a safe message.
 				s.logger.ErrorContext(ctx, "tool call failed", logKeyTool, name, outcomeError, cr.err)
-				envelope = jsonRPCErrorEnvelope(req.ID, -32603, toolCallErrorMessage(cr.err))
+				data, _ = json.Marshal(jsonRPCErrorEnvelope(req.ID, -32603, toolCallErrorMessage(cr.err)))
 			} else {
-				envelope = jsonRPCResultEnvelope(req.ID, finishResult(req, toolResultToMCP(cr.result)))
+				data, release = s.toolAnswer(ctx, req, name, cr.result)
 			}
-			if werr := writeSSEMessage(w, flusher, envelope); werr != nil {
+			werr := writeSSEMessage(w, flusher, data)
+			release()
+			if werr != nil {
 				s.logger.DebugContext(ctx, "sse final message write failed; client gone", logKeyTool, name, outcomeError, werr)
 			}
 			return
@@ -763,18 +812,80 @@ func unwrapFlusher(w http.ResponseWriter) (http.Flusher, bool) {
 	}
 }
 
-// writeSSEMessage writes a JSON-RPC payload as a single SSE "message" event and
-// flushes it. The payload is marshaled compactly so it occupies one data line.
-func writeSSEMessage(w http.ResponseWriter, flusher http.Flusher, payload map[string]any) error {
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintf(w, "event: message\ndata: %s\n\n", data); err != nil {
-		return err
+// writeSSEMessage writes a JSON-RPC message, as json.Marshal returns it, as a
+// single SSE "message" event with one data line and flushes it.
+func writeSSEMessage(w http.ResponseWriter, flusher http.Flusher, data []byte) error {
+	boundWrite(w, len(data))
+	// Three writes: formatting the event would copy a large answer.
+	for _, part := range [][]byte{[]byte("event: message\ndata: "), data, []byte("\n\n")} {
+		if _, err := w.Write(part); err != nil {
+			return err
+		}
 	}
 	flusher.Flush()
 	return nil
+}
+
+const (
+	// maxUnsentBytes is what the answers to one user may take while they wait
+	// for the client to read them. As much again may wait for that room.
+	maxUnsentBytes = 64 << 20
+	// freeUnsentBytes is the size up to which an answer does not count.
+	freeUnsentBytes = 64 << 10
+	// unsentWait is how long an answer waits for the room.
+	unsentWait = 10 * time.Second
+)
+
+// toolAnswer returns the answer to a tool call that returned result, and the
+// function to call once it has been sent. A client that does not read its
+// answers makes the server keep them: when those of a user take
+// maxUnsentBytes, the answer says instead that the result was left out.
+func (s *Server) toolAnswer(ctx context.Context, req *jsonRPCRequest, name string, result *backend.ToolResult) (body []byte, release func()) {
+	body = s.marshalResult(ctx, req, toolResultToMCP(result))
+	size := len(body)
+	release, err := s.roomForAnswer(ctx, size)
+	if err != nil {
+		s.logger.WarnContext(ctx, "tool result left out: the client does not read its answers", logKeyTool, name, "bytes", size, outcomeError, err)
+		return s.marshalResult(ctx, req, toolResultToMCP(&backend.ToolResult{IsError: true, Content: []any{map[string]any{
+			contentKeyType: contentKeyText,
+			contentKeyText: fmt.Sprintf("The call ran, but its result of %s is left out: the answers to your other calls that have not been read yet take %s. Read them first, or make fewer calls at a time.", dadl.FormatByteSize(int64(size)), dadl.FormatByteSize(maxUnsentBytes)),
+		}}})), func() {}
+	}
+	return body, release
+}
+
+// marshalResult returns the answer to a request with a result, in the form
+// the protocol revision of the request asks for.
+func (s *Server) marshalResult(ctx context.Context, req *jsonRPCRequest, result map[string]any) []byte {
+	result = finishResult(req, result)
+	s.logger.DebugContext(ctx, "mcp response", "id", req.ID, "result", redactedForLog{result})
+	body, err := json.Marshal(jsonRPCResultEnvelope(req.ID, result))
+	if err != nil {
+		s.logger.ErrorContext(ctx, "result has no JSON form", "method", truncateForLog(req.Method), outcomeError, err)
+		body, _ = json.Marshal(jsonRPCErrorEnvelope(req.ID, -32603, msgInternalError))
+	}
+	return body
+}
+
+// roomForAnswer waits for room for an answer of size bytes, which release gives
+// back once the answer has been sent. The answers that do not ask for it are
+// small.
+func (s *Server) roomForAnswer(ctx context.Context, size int) (release func(), err error) {
+	if size <= freeUnsentBytes {
+		return func() {}, nil
+	}
+	wait, cancel := context.WithTimeout(ctx, unsentWait)
+	defer cancel()
+	return s.unsent.Acquire(wait, int64(size))
+}
+
+// boundWrite gives the client time to take the next size bytes of the answer:
+// a minute, and a second more for each 64 KiB. The answer of a tool call has
+// no write deadline while the call runs; without one here, a client that
+// reads nothing would keep the answer in memory for as long as it stays
+// connected. Best effort, since a test recorder cannot set deadlines.
+func boundWrite(w http.ResponseWriter, size int) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Minute + time.Duration(size>>16)*time.Second))
 }
 
 // msgInternalError is what a client is told about a failure whose details
@@ -1244,6 +1355,18 @@ func truncateForLog(v string) string {
 		return v
 	}
 	return strings.ToValidUTF8(v[:maxLoggedValueLen], "") + "…"
+}
+
+// loggedID bounds the ID of a request for the log: the client chooses it.
+func loggedID(id any) any {
+	switch v := id.(type) {
+	case nil, bool, float64:
+		return v
+	case string:
+		return truncateForLog(v)
+	default:
+		return truncateForLog(fmt.Sprint(v))
+	}
 }
 
 func extractBearer(r *http.Request) string {
@@ -1964,6 +2087,10 @@ func (s *Server) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Req
 	}
 
 	ac, err := s.tokenStore.ConsumeAuthCode(ctx, code)
+	if errors.Is(err, auth.ErrUnavailable) {
+		s.tokenStoreUnavailable(w, r, loginMethodOAuthCode, err)
+		return
+	}
 	if err != nil {
 		s.metrics.RecordLogin(loginMethodOAuthCode, "failure")
 		writeJSON(w, http.StatusBadRequest, map[string]string{outcomeError: invalidGrantError})
@@ -2084,6 +2211,20 @@ func (s *Server) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Req
 	})
 }
 
+// tokenStoreUnavailable answers a request with a code or token this instance
+// does not hold while the store the instances share cannot be asked. It may
+// be valid: a client told otherwise drops it, or takes it for revoked. method
+// names the grant for the metrics, and is empty for a revocation.
+func (s *Server) tokenStoreUnavailable(w http.ResponseWriter, r *http.Request, method string, err error) {
+	if method != "" {
+		s.metrics.RecordLogin(method, "failure")
+	}
+	s.logger.WarnContext(r.Context(), "token store unavailable, the client has to try again",
+		"path", r.URL.Path, outcomeError, err, logKeyRemote, auth.ClientIP(r))
+	w.Header().Set("Retry-After", authUnavailableRetryAfter)
+	writeJSON(w, http.StatusServiceUnavailable, map[string]string{outcomeError: oauthErrTemporarilyUnavailable})
+}
+
 func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	refreshToken := r.FormValue(oauthRefreshToken) //nolint:gosec // G120: body size limited in handleToken
@@ -2101,6 +2242,10 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 	}
 
 	oldTI, err := s.tokenStore.ConsumeRefreshToken(ctx, refreshToken)
+	if errors.Is(err, auth.ErrUnavailable) {
+		s.tokenStoreUnavailable(w, r, loginMethodOAuthRefresh, err)
+		return
+	}
 	if err != nil {
 		s.metrics.RecordLogin(loginMethodOAuthRefresh, "failure")
 		writeJSON(w, http.StatusBadRequest, map[string]string{outcomeError: invalidGrantError})
@@ -2300,7 +2445,8 @@ func (s *Server) currentIdentityIn(users *auth.UserStore, userID string) (id tok
 // access and refresh tokens issued here. Holding a token is enough to revoke
 // it: the clients are public (token_endpoint_auth_method none), and revoking
 // only takes access away. Revoking either token of a pair revokes both. The
-// answer is 200 whether or not the token was known (RFC 7009 section 2.2).
+// answer is 200 whether or not the token was known (RFC 7009 section 2.2),
+// and 503 when the store cannot tell.
 //
 // The endpoint takes no credential and every request makes the token store
 // look a token up, so the requests of one client address are limited (see
@@ -2326,7 +2472,12 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.tokenStore != nil {
-		s.revokeToken(r, token)
+		if err := s.revokeToken(r, token); err != nil {
+			// The token may live on: RFC 7009 section 2.2.1 has the client
+			// try again after a 503.
+			s.tokenStoreUnavailable(w, r, "", err)
+			return
+		}
 	}
 	w.WriteHeader(http.StatusOK)
 }
@@ -2368,23 +2519,36 @@ func (s *Server) revocationAllowed(w http.ResponseWriter, r *http.Request, token
 }
 
 // revokeToken removes token, as access or refresh token, together with the
-// other token of its pair.
-func (s *Server) revokeToken(r *http.Request, token string) {
+// other token of its pair. It returns an error when the store could not say
+// whether it knows the token, or could not remove one of the two. The refresh
+// token goes first: the access token still names it when the client tries
+// again.
+func (s *Server) revokeToken(r *http.Request, token string) error {
 	ctx := r.Context()
 	if ti, err := s.tokenStore.GetToken(ctx, token); err == nil {
-		_ = s.tokenStore.DeleteToken(ctx, ti.AccessToken)
 		if ti.RefreshToken != "" {
-			_, _ = s.tokenStore.ConsumeRefreshToken(ctx, ti.RefreshToken)
+			if _, err := s.tokenStore.ConsumeRefreshToken(ctx, ti.RefreshToken); errors.Is(err, auth.ErrUnavailable) {
+				return err
+			}
 		}
-		s.logger.InfoContext(ctx, "oauth token revoked", "kind", "access_token", "clientId", ti.ClientID, logKeyRemote, auth.ClientIP(r))
-		return
+		if err := s.tokenStore.DeleteToken(ctx, ti.AccessToken); err != nil {
+			return err
+		}
+		s.logTokenRevoked(r, "access_token", ti.ClientID)
+		return nil
 	}
-	if ti, err := s.tokenStore.ConsumeRefreshToken(ctx, token); err == nil {
+	ti, err := s.tokenStore.ConsumeRefreshToken(ctx, token)
+	switch {
+	case errors.Is(err, auth.ErrUnavailable):
+		return err
+	case err == nil:
 		if ti.AccessToken != "" {
-			_ = s.tokenStore.DeleteToken(ctx, ti.AccessToken)
+			if err := s.tokenStore.DeleteToken(ctx, ti.AccessToken); err != nil {
+				return err
+			}
 		}
-		s.logger.InfoContext(ctx, "oauth token revoked", "kind", "refresh_token", "clientId", ti.ClientID, logKeyRemote, auth.ClientIP(r))
-		return
+		s.logTokenRevoked(r, "refresh_token", ti.ClientID)
+		return nil
 	}
 	// An access token that expired may be gone from the store while its
 	// refresh token still lives; find the pair through the refresh token.
@@ -2392,10 +2556,16 @@ func (s *Server) revokeToken(r *http.Request, token string) {
 		if rt, err := pl.RefreshTokenOf(ctx, token); err == nil {
 			if ti, err := s.tokenStore.ConsumeRefreshToken(ctx, rt); err == nil {
 				_ = s.tokenStore.DeleteToken(ctx, token)
-				s.logger.InfoContext(ctx, "oauth token revoked", "kind", "expired_access_token", "clientId", ti.ClientID, logKeyRemote, auth.ClientIP(r))
+				s.logTokenRevoked(r, "expired_access_token", ti.ClientID)
 			}
 		}
 	}
+	return nil
+}
+
+// logTokenRevoked logs a revocation by the kind of token that was sent.
+func (s *Server) logTokenRevoked(r *http.Request, kind, clientID string) {
+	s.logger.InfoContext(r.Context(), "oauth token revoked", "kind", kind, "clientId", clientID, logKeyRemote, auth.ClientIP(r))
 }
 
 // handleHealth reports liveness plus the aggregate backend health. The
@@ -2569,9 +2739,21 @@ type jsonRPCRequest struct {
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {
-	w.Header().Set("Content-Type", "application/json")
+	body, err := json.Marshal(data)
+	if err != nil {
+		w.Header().Set("Content-Type", mimeJSON)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	writeJSONBody(w, status, append(body, '\n'))
+}
+
+// writeJSONBody answers with body, which is JSON.
+func writeJSONBody(w http.ResponseWriter, status int, body []byte) {
+	w.Header().Set("Content-Type", mimeJSON)
+	boundWrite(w, len(body))
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(data) // error is client-disconnect; nothing to do
+	_, _ = w.Write(body) // error is client-disconnect; nothing to do
 }
 
 func generateID() string {

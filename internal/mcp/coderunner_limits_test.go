@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DunkelCloud/ToolMesh/internal/audit"
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
 	"github.com/DunkelCloud/ToolMesh/internal/executor"
 	"github.com/DunkelCloud/ToolMesh/internal/scriptproc"
@@ -184,8 +185,8 @@ func TestCodeRunner_ArgumentsAreBounded(t *testing.T) {
 	runner := NewCodeRunner(tools, nil, exec, nil, logger)
 
 	result, err := runner.ExecuteWithOptions(testCtx(), `
-		const text = "x".repeat(40000000);
-		for (let i = 0; i < 3; i++) {
+		const text = "x".repeat(10000000);
+		for (let i = 0; i < 8; i++) {
 			try { await toolmesh.test_foo({text}); } catch (e) { if (!e.code) throw e; }
 		}
 		return "done";`, ExecuteOptions{OnError: OnErrorThrow})
@@ -193,7 +194,7 @@ func TestCodeRunner_ArgumentsAreBounded(t *testing.T) {
 		t.Fatalf("err = %v, want the bound of the arguments", err)
 	}
 	text := extractText(t, result)
-	if !strings.Contains(text, "… (40000000 bytes)") {
+	if !strings.Contains(text, "… (10000000 bytes, sha256 ") {
 		t.Errorf("the listing does not cut the long argument short: %.300s", text)
 	}
 	if len(text) > 1<<20 {
@@ -209,15 +210,15 @@ func TestListedParams_Bounded(t *testing.T) {
 	for i := range many {
 		many[i] = []any{}
 	}
-	listed := listedParams(map[string]any{"z": many, "b": strings.Repeat("y", 10000), "password": "not-a-real-password"})
+	listed := audit.ShownParams(map[string]any{"z": many, "b": strings.Repeat("y", 10000), "password": "not-a-real-password"}, listedParams)
 	if listed["password"] != "[REDACTED]" {
 		t.Errorf("password = %v", listed["password"])
 	}
-	if b, _ := listed["b"].(string); !strings.HasSuffix(b, "… (10000 bytes)") {
+	if b, _ := listed["b"].(string); !strings.Contains(b, "… (10000 bytes, sha256 ") {
 		t.Errorf("b is not cut short: %.40s", b)
 	}
 	a, _ := listed["z"].([]any)
-	if len(a) > maxListedValues+1 {
+	if len(a) > listedParams.Values+1 {
 		t.Fatalf("the listing keeps %d values of z", len(a))
 	}
 	if note, _ := a[len(a)-1].(string); !strings.Contains(note, "more not listed") {

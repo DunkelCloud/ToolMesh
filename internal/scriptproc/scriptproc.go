@@ -90,7 +90,8 @@ const (
 
 // Limits of one message.
 const (
-	// MaxValueBytes bounds a message from a worker: a value a script hands
+	// MaxValueBytes bounds a message from a worker, unless its kind of job
+	// has a limit of its own (see RegisterLimited): a value a script hands
 	// to the server, such as the arguments of a call or a return value. The
 	// server holds such a message in full; a larger one ends the worker.
 	MaxValueBytes = 64 << 20
@@ -217,26 +218,50 @@ func MemoryLimit() int64 { return memoryLimit.Load() }
 // the script ended belongs in the result.
 type Handler func(w *Worker, spec json.RawMessage) (any, error)
 
+// job is what is registered for a kind of job.
+type job struct {
+	handler Handler
+	// maxMessage bounds a message from its worker, in bytes.
+	maxMessage int
+}
+
 var (
-	handlersMu sync.RWMutex
-	handlers   = map[string]Handler{}
+	jobsMu sync.RWMutex
+	jobs   = map[string]job{}
 )
 
 // Register makes h run the jobs of kind in a worker. Packages register their
 // handlers in init, so that a worker, which is the server's own binary, has
 // them before it reads its job.
 func Register(kind string, h Handler) {
-	handlersMu.Lock()
-	defer handlersMu.Unlock()
-	handlers[kind] = h
+	RegisterLimited(kind, MaxValueBytes, h)
+}
+
+// RegisterLimited is Register for a job whose worker sends no message of more
+// than maxMessage bytes: the server ends a worker that sends a longer one
+// before it reads it.
+func RegisterLimited(kind string, maxMessage int, h Handler) {
+	jobsMu.Lock()
+	defer jobsMu.Unlock()
+	jobs[kind] = job{h, maxMessage}
 }
 
 // handlerFor returns the handler of kind.
 func handlerFor(kind string) (Handler, bool) {
-	handlersMu.RLock()
-	defer handlersMu.RUnlock()
-	h, ok := handlers[kind]
-	return h, ok
+	jobsMu.RLock()
+	defer jobsMu.RUnlock()
+	j, ok := jobs[kind]
+	return j.handler, ok
+}
+
+// maxMessageOf returns the limit of a message from a worker of kind.
+func maxMessageOf(kind string) int {
+	jobsMu.RLock()
+	defer jobsMu.RUnlock()
+	if j, ok := jobs[kind]; ok {
+		return j.maxMessage
+	}
+	return MaxValueBytes
 }
 
 // Reasons a worker ended before its job did, the causes of an ExitError.
@@ -246,7 +271,8 @@ var (
 	// ErrNesting: the worker's stack ran out, in a built-in function that
 	// recursed into a nested value or call.
 	ErrNesting = errors.New("nested too deeply")
-	// ErrValueTooLarge: the worker sent a value larger than MaxValueBytes.
+	// ErrValueTooLarge: the worker sent a value larger than its kind of job
+	// may send.
 	ErrValueTooLarge = errors.New("value too large")
 	// ErrStopped: the worker did not stop at the end of its time and was
 	// ended.
@@ -266,7 +292,8 @@ type ExitError struct {
 	// Reason is one of ErrMemoryLimit, ErrNesting, ErrValueTooLarge,
 	// ErrStopped, ErrKilled and ErrCrashed.
 	Reason error
-	// Limit is the memory limit for ErrMemoryLimit, in bytes.
+	// Limit is the memory limit for ErrMemoryLimit and the limit of a value
+	// for ErrValueTooLarge, in bytes.
 	Limit int64
 	// Status is the exit status of the worker, -1 when it was ended.
 	Status int
@@ -281,7 +308,7 @@ func (e *ExitError) Error() string {
 	case errors.Is(e.Reason, ErrNesting):
 		return "the script nested too deeply inside a built-in function, such as one that converts a deeply nested value to text, and was stopped"
 	case errors.Is(e.Reason, ErrValueTooLarge):
-		return fmt.Sprintf("the script handed over a value larger than %d MB, and was stopped", MaxValueBytes>>20)
+		return fmt.Sprintf("the script handed over a value larger than %d MB, and was stopped", e.Limit>>20)
 	case errors.Is(e.Reason, ErrStopped):
 		return "the script did not stop at the end of its time and was ended"
 	case errors.Is(e.Reason, ErrKilled):

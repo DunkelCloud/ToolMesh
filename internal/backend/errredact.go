@@ -27,11 +27,11 @@ func redactTransportError(err error) error {
 	return urlredact.TransportError(err)
 }
 
-// loggableEndpoint returns the configured URL of a backend for a log line:
+// LoggableEndpoint returns the configured URL of a backend for a log line:
 // without its query string and fragment and without a password, each of
 // which can hold a credential ("https://mcp.example.com/sse?api_key=...").
 // A URL that does not parse is reduced to scheme and host.
-func loggableEndpoint(raw string) string {
+func LoggableEndpoint(raw string) string {
 	if raw == "" {
 		return ""
 	}
@@ -64,6 +64,12 @@ func loggableError(err error) string {
 		text = strings.ToValidUTF8(text[:maxLoggedErrorLen], "") + "..."
 	}
 	return text
+}
+
+// loggable is loggableError for what an MCP backend answered, which may quote
+// the key ToolMesh sent it.
+func (a *MCPAdapter) loggable(err error) string {
+	return loggableError(redactSentError(err, &a.sent))
 }
 
 // RedactURLErrors returns an error equivalent to err whose message shows the

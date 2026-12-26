@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -48,6 +49,13 @@ import (
 const (
 	mcpMethodHeader = "Mcp-Method"
 	mcpMethodListen = "subscriptions/listen"
+)
+
+// mcpMethodPing is the method that asks whether the other side answers, and
+// mcpMethodCancelled that of the notice that a request was given up.
+const (
+	mcpMethodPing      = "ping"
+	mcpMethodCancelled = "notifications/cancelled" //nolint:misspell // the name MCP gives the notice
 )
 
 // sessionScope is the context of one connection to a backend.
@@ -124,6 +132,9 @@ func (a *MCPAdapter) connectOnce(ctx context.Context, client *mcp.Client, entry 
 // The SDK reports the status of an answer as text only.
 func refusalClass(transport mcp.Transport) toolerr.Class {
 	var client *http.Client
+	if bounded, ok := transport.(*boundedTransport); ok {
+		transport = bounded.Transport
+	}
 	switch t := transport.(type) {
 	case *mcp.StreamableClientTransport:
 		client = t.HTTPClient
@@ -160,13 +171,25 @@ type sessionTransport struct {
 	base    http.RoundTripper
 	scope   context.Context
 	timeout time.Duration
+	// eventsOnly says that the connection is one of the HTTP+SSE transport:
+	// every answer comes over the one stream it keeps open.
+	eventsOnly bool
 	// status is the HTTP status of the latest answer to a POST, 0 when it
 	// got none. Until the first POST any request counts: the HTTP+SSE
 	// transport begins with a GET. Later ones do not, because the SDK still
 	// asks for the stream and ends the session when a POST was refused.
 	status atomic.Int32
 	posted atomic.Bool
+	// answering counts the requests that are under way with an answer of
+	// ToolMesh to a request of the server.
+	answering atomic.Int32
 }
+
+// maxAnswersUnderWay is how many answers to requests of the server may be
+// under way at a time. ToolMesh answers a ping and refuses anything else, so
+// a server has no need for more, and one that takes none could otherwise
+// make ToolMesh hold any number of connections.
+const maxAnswersUnderWay = 16
 
 // note keeps the status req was answered with, 0 for no answer.
 func (t *sessionTransport) note(req *http.Request, status int) {
@@ -183,29 +206,85 @@ func (t *sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	var (
 		ctx    context.Context
 		cancel context.CancelFunc
+		first  = firstRequest(req)
 	)
-	if t.timeout > 0 && !isNotificationStream(req) {
+	id, method, answer := messageOf(first)
+	if answer && t.answering.Add(1) > maxAnswersUnderWay {
+		t.answering.Add(-1)
+		if req.Body != nil {
+			// A redirect can have made it a GET without one.
+			_ = req.Body.Close()
+		}
+		return accepted(req), nil
+	}
+	if t.timeout > 0 && (isResume(first) || !isNotificationStream(first)) {
 		ctx, cancel = context.WithTimeout(req.Context(), t.timeout)
 	} else {
 		ctx, cancel = context.WithCancel(req.Context())
 	}
 	stop := context.AfterFunc(t.scope, cancel)
-	release := func() {
+	release := sync.OnceFunc(func() {
 		stop()
 		cancel()
-	}
+		if answer {
+			t.answering.Add(-1)
+		}
+	})
 
+	trace := traceOf(ctx)
+	if trace != nil {
+		trace.sent.Store(true)
+	}
+	// The SDK ends the session when it has asked for the rest of an answer
+	// in vain too often. The call fails before that.
+	last := false
+	if isResume(first) {
+		if first == req {
+			trace.countResume(req.Header.Get(lastEventHeader))
+		}
+		if trace.tries > maxResumes {
+			release()
+			return noRest(req, trace), nil
+		}
+		last = trace.tries == maxResumes
+	}
 	resp, err := t.base.RoundTrip(req.WithContext(ctx))
 	if err != nil {
 		t.note(req, 0)
+		if last && req.Context().Err() == nil && t.scope.Err() == nil {
+			release()
+			return noRest(req, trace), nil
+		}
 		release()
+		if t.eventsOnly && (trace != nil || isUnawaited(trace, id, method, answer)) {
+			// The other transport marks these errors itself.
+			err = fmt.Errorf("%w: %w", errCallCutOff, err)
+		}
 		return nil, err
 	}
 	t.note(req, resp.StatusCode)
+	if last && isRedirect(resp) {
+		_ = resp.Body.Close()
+		release()
+		return noRest(req, trace), nil
+	}
+	if err := t.takeAnswer(req, resp); err != nil {
+		release()
+		return nil, err
+	}
 	// The request lasts until its answer has been read: reading the body is
 	// part of it, and of what the timeout bounds.
 	resp.Body = &releasingBody{ReadCloser: resp.Body, release: release}
 	return resp, nil
+}
+
+// accepted is the answer to a message nobody waits for the answer to.
+func accepted(req *http.Request) *http.Response {
+	return &http.Response{
+		Status: "202 Accepted", StatusCode: http.StatusAccepted,
+		Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
+		Header: http.Header{}, Body: http.NoBody, Request: req,
+	}
 }
 
 // isNotificationStream reports whether a request opens a stream a server
@@ -228,3 +307,33 @@ func (b *releasingBody) Close() error {
 	b.release()
 	return err
 }
+
+// opLock is a mutex whose holder may take long: whoever waits for it can
+// give up. The zero value is ready to use.
+type opLock struct {
+	once sync.Once
+	slot chan struct{}
+}
+
+func (l *opLock) init() {
+	l.once.Do(func() { l.slot = make(chan struct{}, 1) })
+}
+
+// lock waits until the lock is free or ctx ends, and returns the error of
+// ctx when it did.
+func (l *opLock) lock(ctx context.Context) error {
+	l.init()
+	select {
+	case l.slot <- struct{}{}:
+		return nil
+	default:
+	}
+	select {
+	case l.slot <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l *opLock) unlock() { <-l.slot }

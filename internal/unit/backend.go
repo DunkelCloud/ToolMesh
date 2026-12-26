@@ -173,7 +173,7 @@ func (b *Backend) Execute(ctx context.Context, toolName string, params map[strin
 	if _, ok := b.LookupTool(toolName); !ok {
 		return nil, fmt.Errorf("unit %s: unknown tool %q", b.name, toolName)
 	}
-	value, err := callExportedFunction(ctx, b.name, b.source, b.sourcePath, toolName, params, b.subBackends, b.maxCallDepth, b.maxAPICalls)
+	value, err := callExportedFunction(backend.WithScriptBlobs(ctx, params), b.name, b.source, b.sourcePath, toolName, params, b.subBackends, b.maxCallDepth, b.maxAPICalls)
 	if err != nil {
 		return nil, err
 	}

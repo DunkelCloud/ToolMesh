@@ -412,7 +412,7 @@ func (r *authReloader) record(ctx context.Context, w *watchedAuthFile, status, e
 		Metadata:    metadata,
 	})
 	if err != nil {
-		r.logger.Error("failed to record the audit entry of an auth config reload", "file", w.path, "error", err)
+		r.logger.Error("failed to record audit entry", "tool", "toolmesh_auth_config", "file", w.path, "error", err)
 	}
 }
 

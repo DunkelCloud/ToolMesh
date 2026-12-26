@@ -106,11 +106,18 @@ func (rl *RateLimiter) Record(userID string) {
 	defer rl.mu.Unlock()
 
 	now := time.Now()
-	rl.windows[userID] = append(rl.windows[userID], now)
+	cutoff := now.Add(-time.Hour)
+	// Drop what no check counts anymore: Check does so too, but only a
+	// policy that limits calls ever asks it.
+	window := rl.windows[userID]
+	stale := 0
+	for stale < len(window) && !window[stale].After(cutoff) {
+		stale++
+	}
+	rl.windows[userID] = append(window[stale:], now)
 
 	// Remove stale users to prevent unbounded memory growth
 	if len(rl.windows) > 1000 {
-		cutoff := now.Add(-time.Hour)
 		for uid, w := range rl.windows {
 			if len(w) == 0 || w[len(w)-1].Before(cutoff) {
 				delete(rl.windows, uid)

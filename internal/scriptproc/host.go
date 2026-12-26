@@ -62,6 +62,8 @@ type Process struct {
 	stderr *stderrBuffer
 	frames chan frameOrError
 	quit   chan struct{} // closed by Close
+	// maxMessage bounds a message from the worker, in bytes.
+	maxMessage int
 
 	mu          sync.Mutex
 	endedInTime bool // the worker was ended because it outlived its time
@@ -156,6 +158,8 @@ func start(ctx context.Context, kind string, spec any) (*Process, error) {
 		stderr: stderr,
 		frames: make(chan frameOrError),
 		quit:   make(chan struct{}),
+
+		maxMessage: maxMessageOf(kind),
 	}
 	go p.readLoop(bufio.NewReaderSize(stdout, 64<<10))
 
@@ -197,7 +201,7 @@ type frameOrError struct {
 // breaks the protocol, or the process is closed.
 func (p *Process) readLoop(r *bufio.Reader) {
 	for {
-		f, err := readFrame(r, MaxValueBytes)
+		f, err := readFrame(r, p.maxMessage)
 		select {
 		case p.frames <- frameOrError{f, err}:
 		case <-p.quit:
@@ -293,7 +297,7 @@ func (p *Process) failure(err error) error {
 	if errors.Is(err, errFrameTooLarge) {
 		p.kill()
 		_ = p.wait()
-		return &ExitError{Reason: ErrValueTooLarge, Status: -1}
+		return &ExitError{Reason: ErrValueTooLarge, Limit: int64(p.maxMessage), Status: -1}
 	}
 	if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		// The worker broke the protocol: it is not to be trusted further.

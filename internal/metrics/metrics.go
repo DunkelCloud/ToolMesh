@@ -114,6 +114,7 @@ type Registry struct {
 	healthDegraded   *prometheus.GaugeVec
 	authExpiry       *prometheus.GaugeVec
 	mcpRequests      *prometheus.CounterVec
+	auditFailures    prometheus.Counter
 	labelTool        bool
 }
 
@@ -185,7 +186,13 @@ func New(opts Options) *Registry {
 		Help:      "Authenticated requests of the MCP endpoint by method and by the protocol revision they were served in. protocol is a revision such as 2026-07-28, unspecified (no revision named, as on initialize) or refused (turned away over the revision or the routing headers).",
 	}, []string{"method", "protocol"})
 
-	reg.MustRegister(logins, toolCalls, toolCallDuration, codeScripts, swallowedErrors, healthUp, healthDegraded, authExpiry, mcpRequests)
+	auditFailures := prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: metricsNamespace,
+		Name:      "audit_write_failures_total",
+		Help:      "Audit entries a store could not record. The calls were answered all the same; the log names each entry.",
+	})
+
+	reg.MustRegister(auditFailures, logins, toolCalls, toolCallDuration, codeScripts, swallowedErrors, healthUp, healthDegraded, authExpiry, mcpRequests)
 
 	// Pre-initialize all login label combinations to zero so a fresh scrape
 	// returns informative output (HELP/TYPE plus zero counters) before the
@@ -211,6 +218,7 @@ func New(opts Options) *Registry {
 		healthDegraded:   healthDegraded,
 		authExpiry:       authExpiry,
 		mcpRequests:      mcpRequests,
+		auditFailures:    auditFailures,
 		labelTool:        opts.LabelTool,
 	}
 }
@@ -257,6 +265,16 @@ func (r *Registry) RecordMCPRequest(method, protocol string) {
 		return
 	}
 	r.mcpRequests.WithLabelValues(method, protocol).Inc()
+}
+
+// RecordAuditFailure counts an audit entry that could not be recorded.
+//
+// Safe to call on a nil receiver.
+func (r *Registry) RecordAuditFailure() {
+	if r == nil {
+		return
+	}
+	r.auditFailures.Inc()
 }
 
 // RecordCodeScript counts one execute_code script by how it ended: one of

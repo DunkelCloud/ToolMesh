@@ -13,35 +13,161 @@ for the full narrative and details.
 
 ### Security
 
+- The log no longer holds the whole ID of a stored file, which is all it
+  takes to download the file, nor a password in the `url` of a REST backend.
+  Long request paths are cut off in it.
+- A `tools/call` names its tool and its arguments with the keys `name` and
+  `arguments`, spelled like that. `Name` was taken for `name`, but not by the
+  check of the `Mcp-Name` header.
+- Request headers may have 64 KiB in total, 1 MiB before.
+- With several instances on one Redis, a token revoked, or a refresh token or
+  authorization code used, at one instance is refused at all of them, also at
+  the one that issued it, once every instance runs this version. An instance
+  that cannot reach Redis does not learn what was revoked at another;
+  `SECURITY.md` and the documentation say so.
+- An instance that cannot reach Redis and does not hold the token it is asked
+  about answers `503` with `Retry-After` at `/revoke` and `/token`. Before,
+  `/revoke` answered `200` although nothing was revoked, and `/token` refused
+  a refresh token that was valid.
+- A ToolMesh that starts while Redis does not answer uses Redis as soon as it
+  does. Before, it kept its tokens in its own file until the next start, and
+  did not learn what was revoked at other instances. After an outage of Redis,
+  the tokens, codes and clients of that time are copied there, also without a
+  restart.
+- When `REDIS_URL` names a Redis that does not answer at the start, kits
+  cannot be requested, granted or revoked until it does, and the approver API
+  answers `503`. Before, they were kept in process memory meanwhile: a
+  revocation found nothing, and the grant in Redis was in force again after
+  the next start. `REDIS_URL=none` keeps them in process memory.
+- An error an MCP backend sends no longer replaces the session all callers
+  share, and no longer has the call sent a second time, whatever words or
+  code it has. Nor does a call that an HTTP backend refuses with a status
+  alone, such as `413` for a large argument, or answers with something that
+  is no MCP message, nor one whose answer breaks off and is not continued:
+  only that call fails. ToolMesh then asks the backend itself, and connects
+  it again when the server refuses that too, but not when it refuses pings
+  alone. A call whose HTTP connection breaks is not sent again either, since
+  the backend may have run it. Of the answers to requests an HTTP backend
+  sends to ToolMesh, 16 are under way at a time.
+- Answers of MCP backends over HTTP are bounded at 16 MiB after unpacking, as
+  JSON and as one event of a stream, like those over `stdio` were before, and
+  a tool list at 5000 tools and 16 MiB, with at most 256 KiB for one tool. An
+  answer and a tool list may have about a million JSON values, over every
+  transport. A notification with more is ignored, or fails the call on whose
+  stream it comes.
+- An `execute_code` run answers at most 10 MB: a larger return value fails
+  the run, and of the calls it lists, those that no longer fit appear with
+  the size of their result. The arguments of one call in a script have at
+  most 10 MB as JSON. A client that does not read the answer of a tool call is
+  disconnected after a minute, and a second more for each 64 KiB; an
+  `execute_code` run keeps its slot until its answer has been sent. The
+  answers of one user that wait to be read may take 64 MB, tool lists
+  included: beyond that a call ends with an error which says that it ran and
+  that its result is left out.
+- **Behavior change:** with a policy loaded, a call or a result that would take
+  more than about 128 MB as objects of the policy is refused, which is some
+  100,000 lists and objects or 500,000 numbers. Long texts are not concerned.
+  Large ones of one user wait for each other. The 5 seconds a policy may run
+  begin when it starts, no longer while its `ctx` is built.
+- The `id` of a request to the MCP endpoint is a number or a string of at most
+  1024 bytes, as the answer repeats it. Any other is refused with `-32600`.
+- **Behavior change:** a policy that sets `ctx.response.content` or
+  `ctx.response` to `null`, or deletes it, withholds the result, and one that
+  leaves something there that is no array refuses the call. A policy that
+  leaves no object in `ctx.params` refuses the call too. Such a change had no
+  effect, nor had one that made a list in `ctx` longer in place, as `push`
+  does: it now counts like any other. A number a policy sets that is not exact
+  as a float, such as a `BigInt` above 2^53, refuses the call.
+- The approval page (`/approve/<id>`) answers for an id without a pending
+  request with `404` and nothing else: no audit entry, and no hint whether
+  an approver exists.
+- Output policies now cover everything a caller or a script gets from a call.
+  A call that ends with an error instead of a result went past them, such as
+  one an MCP server answers with a JSON-RPC error; they now get its text as
+  they get that of an error result, and what they leave of it goes to the
+  caller and into the audit trail. The error that `execute_code` throws
+  repeated the API's message (`api_message`, `provider_code`) as it was
+  before a policy masked it, and the listing of a composite's call held its
+  console output. Both fields now say what the policies left in the error
+  text. With a policy loaded, the console output of a composite and the list
+  of its API calls are no longer handed out.
 - Policies and the audit log see the value a `tm-blob://` handle with
   `#base64` or `#dataurl` stands for, not the handle: ToolMesh puts it into
   the arguments before the argument check and the pre-execution gate. For a
-  value longer than 4 KiB they see the handle with the size and SHA-256 of
-  the file, and the request carries exactly that file. In path, query and
-  header parameters these two formats are refused now, and the handles of
-  one call together may expand to 50 MB or the tool's `max_body_size`. See
+  value longer than 4 KiB, and for `#url`, they see the handle with the size
+  and SHA-256 of the file, and the request carries exactly that file. In
+  path, query and header parameters `#base64` and `#dataurl` are refused
+  now, a data URL carries the media type of the file without parameters, and
+  the handles of one call together may expand to 50 MB or the tool's
+  `max_body_size`, those of all calls at a time to 100 MB and those of one
+  user to 50 MB: a further call waits. The requests that carry files as
+  `multipart/form-data` may take 100 MB for one user and 200 MB for all in the
+  same way. The script of a composite or unit tool
+  may send the files its arguments name with a handle of their own, not those
+  whose handle it takes out of a longer text. See
   [File handles in tool arguments](docs/configuration.md#file-handles-in-tool-arguments).
 - **Behavior change:** `upload_file` and `create_upload_url` go through
   authorization, the gate policies and the audit trail like the tools of a
   backend. Both count as `access: write` and belong to no backend: callers
   with `all_tools`, `access: [write]` or a grant that names the tools may
   call them, others may not any more, such as plan `free` of the preset
-  `team` or a caller whose grants only list backends. The audit entry of
-  `upload_file` names the host of the URL and leaves its query out. See
+  `team` or a caller whose grants only list backends. With an own OpenFGA
+  server the store needs `can_execute` on `tool:upload_file` and
+  `tool:create_upload_url`. The policies decide about every redirect of
+  `upload_file` too. Its audit entry names the hosts of the URL and of the
+  redirects and leaves the query out. Scripts reach both tools as
+  `toolmesh.upload_file()` and `toolmesh.create_upload_url()`. See
   [Rights of the file tools](docs/configuration.md#rights-of-the-file-tools).
 - A credential that an API quotes in its answer no longer reaches the
   caller: ToolMesh replaces what it sent with the call by `[REDACTED]` in
   results, error texts and metadata, for every `auth.type` and every status,
-  not only a `sigv4` session token in an error answer. Downloaded files stay
-  as sent. See
+  not only a `sigv4` session token in an error answer. The key sent to an
+  MCP server (`api_key_env`) is replaced in the server's answers too.
+  Downloaded files stay as sent. A credential that is an ordinary word is
+  replaced wherever that word stands: use generated ones. See
   [Requests to REST backends](docs/configuration.md#requests-to-rest-backends).
+- The answer to a login or token request may have 1 MiB at most, and a
+  health check that fails inside ToolMesh counts as failed instead of ending
+  the process.
+- The audit trail records more of what happened and less of what it must not
+  hold:
+  - A call is recorded also when the caller closed the connection before it
+    ended, or when the `execute_code` run it belongs to was over. Calls that
+    end at the same time no longer push each other's entries out of the
+    `sqlite` store. A shutdown gives the calls in flight their 10 seconds,
+    then cancels what still runs and records it as failed. The Compose file
+    sets `stop_grace_period: 20s` for that; take it over into your own.
+  - The lines of the `log` store are written at every `LOG_LEVEL`. Until now
+    `LOG_LEVEL=warn` and `error` switched the audit log off.
+  - An entry about a response that a policy changed has the sizes before and
+    after the change and a digest of the result instead of both texts. A
+    masking policy no longer puts what it masks into the audit trail.
+    `AUDIT_POLICY_SNAPSHOTS=true` records both texts, for checking a new
+    policy.
+  - Secrets among the parameters are redacted by the last words of their name
+    (`client_secret`, `new_password`, `x-api-key`) and also inside objects,
+    lists and pairs such as `{"name": "DB_PASSWORD", "value": "..."}`. Long
+    parameters are cut to their start, size and digest, and those of a denied
+    call are kept in short form.
+  - The entry of a refused signature on the approval page says which request,
+    kit and caller it was for and from which address it came, and has the
+    name of the approver as `approver_claimed`.
+  - Entries that could not be written are counted in the new metric
+    `toolmesh_audit_write_failures_total`.
+- When patterns of two classes in `caller-classes.yaml` match a caller, the
+  most exact one decides: an exact match before a wildcard, and the longest
+  wildcard before a shorter one. Until now the class could differ from request
+  to request. A pattern listed under two classes stops the start.
 - What a caller can make ToolMesh keep and search is bounded: a tool name in
-  `tools/call` has the form the MCP specification gives it (at most 128
-  characters of `A-Z a-z 0-9 _ - .`) or is refused, a name no backend lists
-  is counted in the metrics under `tool="unlisted"`, and a discovery query
-  has at most 500 bytes. An `execute_code` script may call
+  `tools/call` that no backend lists has the form the MCP specification gives
+  it (at most 128 characters of `A-Z a-z 0-9 _ - .`) or is refused, and is
+  counted in the metrics under `tool="unlisted"`. A discovery query and the
+  `pattern` of `discover_tools` have at most 500 bytes each, and a pattern
+  with large repeat counts is refused. An `execute_code` script may call
   `toolmesh.discover()` and `toolmesh.describe()` 100 times together, and a
-  search ends with the run.
+  search ends with the run. A user runs two searches of `discover_tools` at a
+  time; a further one waits. The log shows long request IDs, method names,
+  script errors and names of unknown arguments cut.
 - An installation counts as upgraded from a version without authorization,
   and gets the preset `open`, only when the data directory holds
   `oauth-state.json` or `audit.db` of an earlier run (or
@@ -188,6 +314,10 @@ for the full narrative and details.
 
 ### Fixed
 
+- The first call to an MCP server that keeps sessions failed after the
+  server had been restarted, because it no longer knew the session. When the
+  server says so with status `404`, as MCP has it, the call is now sent over a
+  new one.
 - `LICENSE` has the wording of the official Apache License 2.0 again. Three
   places differed by one word each ("the Licensor", "any notices"), so
   pkg.go.dev showed the license as UNKNOWN and hid the package

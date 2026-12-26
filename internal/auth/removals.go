@@ -156,6 +156,18 @@ func (r *removals) setApplied(kind removedKind, token string, now time.Time) {
 	}
 }
 
+// again has the other store told once more about a removal, which it may have
+// overlooked, and remembers it until the entry expires.
+func (r *removals) again(kind removedKind, token string, until, now time.Time) {
+	r.mu.Lock()
+	if rm, ok := r.byKind[kind][token]; ok && rm.applied {
+		rm.applied = false
+		r.pending.Add(1)
+	}
+	r.mu.Unlock()
+	r.mark(kind, token, until, now)
+}
+
 // hasPending reports whether the other store has not been told about some
 // removal.
 func (r *removals) hasPending() bool {

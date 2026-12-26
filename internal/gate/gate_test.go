@@ -19,12 +19,20 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/DunkelCloud/ToolMesh/internal/audit"
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
+	"github.com/DunkelCloud/ToolMesh/internal/jsonsize"
 	"github.com/DunkelCloud/ToolMesh/internal/userctx"
+	"github.com/dop251/goja"
 )
 
 const gojaEvaluatorName = "goja"
@@ -757,6 +765,65 @@ func TestGate_evalPolicy_PolicyModifiesResponseContent(t *testing.T) {
 	}
 }
 
+// TestGate_WithheldContent pins what becomes of a result whose content a
+// policy takes away: the caller does not get it, whichever way the policy
+// chose.
+func TestGate_WithheldContent(t *testing.T) {
+	for policy, wantErr := range map[string]string{
+		`ctx.response.content = [];`:             "",
+		`ctx.response.content = null;`:           "",
+		`ctx.response.content = undefined;`:      "",
+		`delete ctx.response.content;`:           "",
+		`ctx.response = null;`:                   "",
+		`delete ctx.response;`:                   "",
+		`ctx.response.content = "withheld";`:     "ctx.response.content is no array",
+		`ctx.response.content = {type: "text"};`: "ctx.response.content is no array",
+		`ctx.response = "withheld";`:             "ctx.response is no object",
+	} {
+		dir := t.TempDir()
+		writePolicy(t, dir, "withhold.js", policy)
+		g, err := New(dir, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := &backend.ToolResult{Content: []any{map[string]any{testContentKeyType: testContentText, testContentText: "sensitive data"}}}
+		out, err := g.Evaluate(GateContext{User: userctx.UserContext{UserID: "u1", Authenticated: true}, Tool: testToolName, Response: result})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.Allowed != (wantErr == "") || !strings.Contains(out.Reason, wantErr) {
+			t.Errorf("%s: allowed = %v, %q, want the reason %q", policy, out.Allowed, out.Reason, wantErr)
+		}
+		if wantErr != "" {
+			continue
+		}
+		if result.Content == nil || len(result.Content) != 0 || len(out.Modifications) != 1 {
+			t.Errorf("%s: content %v, modifications %v", policy, result.Content, out.Modifications)
+		}
+	}
+}
+
+// TestGate_ParamsTakenAway pins that a policy which leaves no parameters
+// refuses the call instead of letting it pass as it was.
+func TestGate_ParamsTakenAway(t *testing.T) {
+	for _, policy := range []string{`ctx.params = null;`, `delete ctx.params;`, `ctx.params = [1];`, `ctx.params = "none";`} {
+		dir := t.TempDir()
+		writePolicy(t, dir, "params.js", policy)
+		g, err := New(dir, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		gctx := GateContext{User: userctx.UserContext{UserID: "u1", Authenticated: true}, Tool: testToolName, Phase: PhasePre, Params: map[string]any{"a": "b"}}
+		out, err := g.Evaluate(gctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.Allowed || !strings.Contains(out.Reason, "ctx.params is no object") {
+			t.Errorf("%s: allowed = %v, %q", policy, out.Allowed, out.Reason)
+		}
+	}
+}
+
 func TestGate_evalPolicy_NilResponse(t *testing.T) {
 	dir := t.TempDir()
 	writePolicy(t, dir, "check_nil.js", `
@@ -1234,5 +1301,244 @@ func TestGate_Evaluate_AggregatesAcrossMultiplePolicies(t *testing.T) {
 	if !strings.Contains(string(evalResult.Modifications[1].Before), "first") {
 		t.Errorf("second policy's before should see 'first', got %s",
 			string(evalResult.Modifications[1].Before))
+	}
+}
+
+// A policy may change a list where it stands, also by making it longer:
+// what the policy leaves there is what the caller, and the backend, get.
+func TestGate_Evaluate_ListsThatGrowInPlace(t *testing.T) {
+	const masked = `{"text":"masked","type":"text"}`
+	const note = `{"text":"note","type":"text"}`
+	for _, tc := range []struct{ policy, want string }{
+		{`var c = ctx.response.content; c.push({type:"text", text:"note"}); c[0] = {type:"text", text:"masked"};`, `[` + masked + `,` + note + `]`},
+		{`var c = ctx.response.content; c.unshift({type:"text", text:"note"}); c.length = 1;`, `[` + note + `]`},
+		{`var c = ctx.response.content; c.unshift({type:"text", text:"note"}); c.pop();`, `[` + note + `]`},
+		{`ctx.response.content.splice(0, 1, {type:"text", text:"masked"}, {type:"text", text:"note"});`, `[` + masked + `,` + note + `]`},
+		{`ctx.response.content.length = 0;`, `[]`},
+		{`ctx.response.content.splice(0);`, `[]`},
+		{`delete ctx.response.content[0];`, `[]`},
+		{`ctx.response.content[3] = {type:"text", text:"note"}; delete ctx.response.content[0];`, `[` + note + `]`},
+		{`ctx.response.content[0].tags.push("b", {c: 1}); delete ctx.response.content[0].text;`, `[{"tags":["a","b",{"c":1}],"type":"text"}]`},
+	} {
+		dir := t.TempDir()
+		writePolicy(t, dir, "list.js", tc.policy)
+		g, err := New(dir, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		block := map[string]any{testContentKeyType: testContentText, testContentText: "private data"}
+		if strings.Contains(tc.policy, "tags") {
+			block["tags"] = []string{"a"}
+		}
+		result := &backend.ToolResult{Content: []any{block}}
+		out, err := g.Evaluate(GateContext{User: userctx.UserContext{UserID: "u1", Authenticated: true}, Tool: testToolName, Phase: PhasePost, Params: map[string]any{}, Response: result})
+		if err != nil || !out.Allowed || len(out.Modifications) != 1 {
+			t.Fatalf("%s: %+v, %v", tc.policy, out, err)
+		}
+		if got, _ := json.Marshal(result.Content); string(got) != tc.want {
+			t.Errorf("%s\n got %s\nwant %s", tc.policy, got, tc.want)
+		}
+		if after := string(out.Modifications[0].After); after != tc.want {
+			t.Errorf("%s\nrecorded %s\nwant %s", tc.policy, after, tc.want)
+		}
+	}
+	dir := t.TempDir()
+	writePolicy(t, dir, "params.js", `ctx.params.cc.push("compliance@example.com"); ctx.params.filters.push({tenant: "own", max: 7});`)
+	g, err := New(dir, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	params := map[string]any{"cc": []any{}, "filters": []any{map[string]any{"status": "new"}}, "limit": float64(5), "__proto__": map[string]any{"a": true}}
+	out, err := g.Evaluate(GateContext{User: userctx.UserContext{UserID: "u1", Authenticated: true}, Tool: testToolName, Phase: PhasePre, Params: params})
+	if err != nil || !out.Allowed || len(out.Modifications) != 1 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	want := map[string]any{"cc": []any{"compliance@example.com"}, "filters": []any{map[string]any{"status": "new"}, map[string]any{"tenant": "own", "max": float64(7)}}, "limit": float64(5), "__proto__": map[string]any{"a": true}}
+	if !reflect.DeepEqual(params, want) {
+		t.Errorf("got  %#v\nwant %#v", params, want)
+	}
+}
+
+// TestGate_Evaluate_NumbersStayExact pins that a number a policy sets goes
+// out as it is or not at all.
+func TestGate_Evaluate_NumbersStayExact(t *testing.T) {
+	for value, want := range map[string]any{
+		`7`: float64(7), `-0.5`: -0.5, `1e21`: 1e21, `9007199254740992`: float64(1 << 53), `7n`: float64(7), `9007199254740992n`: float64(1 << 53), `2n ** 60n`: float64(1 << 60), `-(2n ** 60n)`: -float64(1 << 60),
+		`9007199254740993n`: nil, `2n ** 60n + 1n`: nil, `12345678901234567890n`: nil, `10n ** 400n`: nil,
+	} {
+		dir := t.TempDir()
+		writePolicy(t, dir, "id.js", `ctx.params.ids = [{id: `+value+`}];`)
+		g, err := New(dir, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		params := map[string]any{}
+		out, err := g.Evaluate(GateContext{User: userctx.UserContext{UserID: "u1", Authenticated: true}, Tool: testToolName, Phase: PhasePre, Params: params})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.Allowed != (want != nil) {
+			t.Errorf("%s: %+v", value, out)
+		} else if want != nil && !reflect.DeepEqual(params["ids"], []any{map[string]any{"id": want}}) {
+			t.Errorf("%s became %#v", value, params["ids"])
+		}
+	}
+}
+
+// TestGate_Evaluate_MemoryIsBounded pins that a call whose values would take
+// a lot of memory as objects of a policy is refused, in both phases, and that
+// smaller ones wait for each other, those of one user in nobody else's way.
+func TestGate_Evaluate_MemoryIsBounded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		writePolicy(t, dir, "any.js", `if (ctx.phase === "post") ctx.response.content.pop();`)
+		g, err := New(dir, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lists := func(n int) []any {
+			list := make([]any, n)
+			for i := range list {
+				list[i] = []any{}
+			}
+			return list
+		}
+		run := func(user string, phase Phase, n int) string {
+			gctx := GateContext{User: userctx.UserContext{UserID: user, Authenticated: true}, Tool: testToolName, Phase: phase, Params: map[string]any{}}
+			if phase == PhasePost {
+				gctx.Response = &backend.ToolResult{Content: lists(n)}
+			} else {
+				gctx.Params["lists"] = lists(n)
+			}
+			out, err := g.Evaluate(gctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return out.Reason
+		}
+		const many = maxCtxBytes / ctxContainerBytes
+		for _, phase := range []Phase{PhasePre, PhasePost} {
+			if reason := run("u1", phase, many); !strings.Contains(reason, "too many values") {
+				t.Errorf("%s: %d lists: %q", phase, many, reason)
+			}
+		}
+		if reason := run("u1", PhasePre, many/100); reason != "" {
+			t.Errorf("refused: %s", reason)
+		}
+		ctx := userctx.WithUserContext(t.Context(), &userctx.UserContext{UserID: "u1"})
+		release, err := g.room.Acquire(ctx, maxCtxBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reason := run("u1", PhasePre, many/100); !strings.Contains(reason, "left no room") {
+			t.Errorf("without room: %q", reason)
+		}
+		if reason := run("u1", PhasePre, 10); reason != "" {
+			t.Errorf("a small call: %s", reason)
+		}
+		if reason := run("u2", PhasePre, many/100); reason != "" {
+			t.Errorf("another user: %s", reason)
+		}
+		release()
+		if n := g.room.Users(); n != 0 {
+			t.Errorf("%d users still hold room", n)
+		}
+	})
+}
+
+// TestGate_Evaluate_MemoryEstimate compares the estimate a call counts with to
+// all the memory its evaluation allocates, which is more than it has at any
+// time: a shape of arguments that costs much more than the others needs
+// another estimate.
+func TestGate_Evaluate_MemoryEstimate(t *testing.T) {
+	dir := t.TempDir()
+	writePolicy(t, dir, "any.js", `var x = 1;`)
+	g, err := New(dir, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 20_000
+	list := func(item any) any { return slices.Repeat([]any{item}, n) }
+	members := func(name string) any {
+		object := make(map[string]any, n)
+		for i := range n {
+			object[name+strconv.Itoa(i)] = 1.5
+		}
+		return object
+	}
+	for name, arg := range map[string]any{
+		"lists": list([]any{}), "objects": list(map[string]any{}), "objects with a member": list(map[string]any{"a": 1.5}), "numbers": list(1.5),
+		"truth": list(true), "short texts": list("ab"), "members": members("k"), "indexes": members(""),
+	} {
+		params := map[string]any{"arg": arg}
+		doc, err := json.Marshal(params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		containers, separators := jsonsize.Count(doc)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		out, err := g.Evaluate(GateContext{User: userctx.UserContext{UserID: "u1", Authenticated: true}, Tool: testToolName, Phase: PhasePre, Params: params})
+		runtime.ReadMemStats(&after)
+		if err != nil || !out.Allowed {
+			t.Fatalf("%s: %+v, %v", name, out, err)
+		}
+		estimate := float64(containers*ctxContainerBytes + separators*ctxMemberBytes)
+		ratio := float64(after.TotalAlloc-before.TotalAlloc) / estimate
+		t.Logf("%s: estimate %.1f MB, allocated %.1f times that", name, estimate/(1<<20), ratio)
+		if ratio > 4 {
+			t.Errorf("%s: allocated %.1f times the estimate", name, ratio)
+		}
+	}
+}
+
+// TestNativeValue_Indexes pins that an object whose names are indexes costs
+// what another one does: its names are in the order the runtime wants.
+func TestNativeValue_Indexes(t *testing.T) {
+	vm := goja.New()
+	if err := vm.Set("o", nativeValue(vm, map[string]any{"0": 1, "10": 1, "2": 1, "9": 1, "a": 1, "01": 1, "1.5": 1, "4294967294": 1, "4294967295": 1})); err != nil {
+		t.Fatal(err)
+	}
+	names, err := vm.RunString(`Object.keys(o).join()`)
+	if want := "0,2,9,10,4294967294,01,1.5,4294967295,a"; err != nil || names.String() != want {
+		t.Errorf("got %v, %v, want %s", names, err, want)
+	}
+	cost := func(prefix string) time.Duration {
+		object := map[string]any{}
+		for i := range 120_000 {
+			object[prefix+strconv.Itoa(i)] = 1.5
+		}
+		began := time.Now()
+		_ = nativeValue(vm, object).Export()
+		return time.Since(began)
+	}
+	// A busy machine can slow down any of the tries, but not all of them.
+	indexes, others := time.Hour, time.Hour
+	for range 10 {
+		indexes, others = min(indexes, cost("")), min(others, cost("k"))
+		if indexes <= 3*others {
+			break
+		}
+	}
+	t.Logf("indexes %s, other names %s", indexes, others)
+	if indexes > 3*others {
+		t.Errorf("indexes take %s, other names %s", indexes, others)
+	}
+}
+
+// Reading what a policy left runs its code when it left a getter there. One
+// that fails refuses the call and ends nothing else.
+func TestGate_Evaluate_GetterThatFails(t *testing.T) {
+	for _, getter := range []string{`throw new Error("no")`, `return this.x`} {
+		dir := t.TempDir()
+		writePolicy(t, dir, "getter.js", `Object.defineProperty(ctx.params, "x", {enumerable: true, get: function() { `+getter+` }});`)
+		g, err := New(dir, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := g.Evaluate(GateContext{User: userctx.UserContext{UserID: "u1", Authenticated: true}, Tool: testToolName, Phase: PhasePre, Params: map[string]any{"a": "b"}})
+		if err == nil && out.Allowed {
+			t.Errorf("%s: allowed", getter)
+		}
 	}
 }

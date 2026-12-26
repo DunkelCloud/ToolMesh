@@ -16,9 +16,12 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -901,17 +904,68 @@ func TestToolsCall_NameForm(t *testing.T) {
 			t.Errorf("name %.20q (%d bytes): called = %v, want %v: %.200s", tc.name, len(tc.name), called, tc.ok, body)
 		}
 	}
-	if !validToolName(testCountedTool) || !(&Handler{backend: &listsAll{}}).listsTool("search/v2") {
-		t.Error("the name of a tool a backend lists is refused")
+}
+
+// listedOddName is a tool name that only a listing makes callable.
+const listedOddName = "notes_search/v2"
+
+// aliasBackend promotes the tool listedOddName as "search/v2".
+type aliasBackend struct{ promotingBackend }
+
+// LookupTool implements backend.ToolMetadataLookup.
+func (*aliasBackend) LookupTool(name string) (backend.ToolDescriptor, bool) {
+	return backend.ToolDescriptor{Name: name}, name == listedOddName
+}
+
+// TestToolsCall_ListedName pins the exception: a tool that a backend lists
+// under another name is called by it, and by the name it is promoted under.
+func TestToolsCall_ListedName(t *testing.T) {
+	ab := &aliasBackend{promotingBackend{promoted: []backend.Promotion{
+		{Descriptor: backend.ToolDescriptor{Name: "search/v2"}, Canonical: listedOddName},
+	}}}
+	logger := newQuietMCPLogger()
+	handler := NewHandler(executor.New(nil, nil, ab, nil, nil, 30*time.Second, logger, nil, nil), ab, nil, "", nil, logger, false)
+	mux := http.NewServeMux()
+	NewServer(handler, &config.Config{APIKey: testAPIKey}, logger, nil, nil, nil, nil, nil, nil).SetupRoutes(mux)
+	for _, name := range []string{"search/v2", listedOddName, "search/v3"} {
+		body := postToolCall(t, mux, name, `{}`).Body.String()
+		if refused := strings.Contains(body, "Invalid tool name"); refused != (name == "search/v3") {
+			t.Errorf("%s: refused = %v: %.200s", name, refused, body)
+		}
+	}
+	if len(ab.called) != 2 {
+		t.Errorf("the backend was called with %q, want both names", ab.called)
 	}
 }
 
-// listsAll is a backend that lists every name.
-type listsAll struct{ countingBackend }
-
-// LookupTool implements backend.ToolMetadataLookup.
-func (*listsAll) LookupTool(name string) (backend.ToolDescriptor, bool) {
-	return backend.ToolDescriptor{Name: name}, true
+// TestMCPLog_Bounded pins that a caller does not fill the log with values of
+// its choice: request ID, method, tool name, the backend of a preflight and
+// the error of a script are cut.
+func TestMCPLog_Bounded(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	cb := &countingBackend{}
+	handler := NewHandler(executor.New(nil, nil, cb, nil, nil, 30*time.Second, logger, nil, nil), cb, nil, "", nil, logger, false)
+	mux := http.NewServeMux()
+	NewServer(handler, &config.Config{APIKey: testAPIKey}, logger, nil, nil, nil, nil, nil, nil).SetupRoutes(mux)
+	long := strings.Repeat("x", 100_000)
+	for name, body := range map[string]string{
+		"id":           `{"jsonrpc":"2.0","id":"` + long[:maxRequestIDBytes] + `","method":"ping"}`,
+		"method":       `{"jsonrpc":"2.0","id":1,"method":"` + long + `"}`,
+		"notification": `{"jsonrpc":"2.0","method":"` + long + `"}`,
+		"a tool name":  `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + long + `"}}`,
+		"a preflight":  `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tell_me_my_rights","arguments":{"backend":"` + long + `"}}}`,
+		"script":       `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"execute_code","arguments":{"code":"throw new Error('` + long[:50_000] + `')"}}}`,
+	} {
+		logs.Reset()
+		answer := mcpPost(t, mux, body, nil).Body.String()
+		if logs.Len() == 0 || logs.Len() > 4096 || strings.Contains(logs.String(), long[:maxRequestIDBytes]) {
+			t.Errorf("%s: %d bytes of log", name, logs.Len())
+		}
+		if len(answer) > 50_000 {
+			t.Errorf("%s: an answer of %d bytes", name, len(answer))
+		}
+	}
 }
 
 // TestDiscoverTools_LongArguments pins the bounds of discover_tools.
@@ -925,5 +979,63 @@ func TestDiscoverTools_LongArguments(t *testing.T) {
 				t.Errorf("%s of %d bytes: failed = %v: %.200s", arg, n, failed, text)
 			}
 		}
+	}
+}
+
+// longTexts is a backend with many tools of long descriptions.
+type longTexts struct{ countingBackend }
+
+func (*longTexts) ListTools(context.Context) ([]backend.ToolDescriptor, error) {
+	tools := make([]backend.ToolDescriptor, 2000)
+	for i := range tools {
+		tools[i] = backend.ToolDescriptor{Name: fmt.Sprintf("notes_tool%d", i), Description: strings.Repeat("a", 2000)}
+	}
+	return tools, nil
+}
+
+// TestDiscoverTools_ExpensivePattern pins that a pattern is refused by the
+// work it takes, and that a search ends with the request.
+func TestDiscoverTools_ExpensivePattern(t *testing.T) {
+	h := NewHandler(nil, &longTexts{}, nil, "", nil, newQuietMCPLogger(), false)
+	const tooMuch = "takes too much work"
+	for pattern, refusal := range map[string]string{
+		"notes_.*tool1.{0,20}":                      "",
+		"^(create|update|delete)_(dns|record|zone)": "",
+		"(a{0,1000}b){1}":                           tooMuch,
+		strings.Repeat("(a?){999}", 40) + "b":       tooMuch,
+		"(":                                         "Invalid regex pattern",
+	} {
+		if failed, text := callTool(t, h, t.Context(), toolDiscoverTools, map[string]any{argNamePattern: pattern, argNameDetail: detailNames}); failed != (refusal != "") || !strings.Contains(text, refusal) {
+			t.Errorf("%.40s: failed = %v, want %q: %.200s", pattern, failed, refusal, text)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if failed, text := callTool(t, h, ctx, toolDiscoverTools, map[string]any{argNamePattern: "x"}); !failed || !strings.Contains(text, "canceled") {
+		t.Errorf("a search for a caller that is gone: failed = %v: %.200s", failed, text)
+	}
+}
+
+// The tool of a call is the one the key "name" gives, spelled like that. A
+// call that names it another way names none, for the check of the headers and
+// for the call alike.
+func TestToolsCall_KeysAsSpelled(t *testing.T) {
+	for _, params := range []string{
+		`{"Name":"` + testCountedTool + `","arguments":{}}`,
+		`{"NAME":"` + testCountedTool + `"}`,
+		`{"name":7}`,
+		`{"name":"` + testCountedTool + `","arguments":[]}`,
+		`["` + testCountedTool + `"]`,
+	} {
+		mux, cb, _ := newProtocolTestServer(t, &config.Config{APIKey: testAPIKey})
+		w := mcpPost(t, mux, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":`+params+`}`, nil)
+		if _, rpcErr := decodeRPC(t, w); rpcErr["code"] != float64(codeInvalidParams) || cb.calls.Load() != 0 {
+			t.Errorf("params %s: %d calls, answer %s", params, cb.calls.Load(), w.Body)
+		}
+	}
+	// "Arguments" are no arguments either.
+	name, args, ok := toolCallParams(&jsonRPCRequest{Params: map[string]any{jsonKeyName: testCountedTool, "Arguments": map[string]any{"a": 1}}})
+	if !ok || name != testCountedTool || args != nil {
+		t.Errorf("toolCallParams = %q, %v, %v", name, args, ok)
 	}
 }

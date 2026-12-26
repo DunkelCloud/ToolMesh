@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/DunkelCloud/ToolMesh/internal/composite"
 	"github.com/DunkelCloud/ToolMesh/internal/scriptproc"
@@ -29,7 +30,20 @@ import (
 // process of its own (see scriptproc).
 const jobCode = "execute_code"
 
-func init() { scriptproc.Register(jobCode, runCodeJob) }
+func init() { scriptproc.RegisterLimited(jobCode, maxCodeMessageBytes, runCodeJob) }
+
+const (
+	// maxCallArgBytes bounds the arguments of one call of a script, in
+	// bytes of their JSON: as much as the body of a tools/call may have.
+	maxCallArgBytes = 10 << 20
+	// maxCodeMessageBytes bounds what the process of a script sends to the
+	// server at once: the arguments of a call or the return value, and what
+	// goes around them. The server holds such a message in full.
+	maxCodeMessageBytes = maxCallArgBytes + 1<<20
+	// maxShownViolations is how many forbidden patterns of a script the
+	// caller is told about.
+	maxShownViolations = 20
+)
 
 // codeJob is what the process of an execute_code script gets from the
 // server: the script and the members of the toolmesh object.
@@ -75,13 +89,41 @@ type codeToolCall struct {
 // codeDiscover is a toolmesh.discover(query, limit) call; Limit is 0 when the
 // script gave none.
 type codeDiscover struct {
-	Query string `json:"query"`
-	Limit int64  `json:"limit,omitempty"`
+	Query lookupText `json:"query"`
+	Limit int64      `json:"limit,omitempty"`
 }
 
 // codeDescribe is a toolmesh.describe(name) call.
 type codeDescribe struct {
-	Name string `json:"name"`
+	Name lookupText `json:"name"`
+}
+
+// lookupText is the text a script passed to discover or describe. Only the
+// beginning of one that is too long goes to the server, with its length.
+type lookupText struct {
+	Text  string `json:"text"`
+	Bytes int    `json:"bytes"`
+}
+
+// newLookupText is text for the server.
+func newLookupText(text string) lookupText {
+	return lookupText{Text: cutText(text, maxDiscoverQueryBytes), Bytes: len(text)}
+}
+
+// tooLong says why the server does not look for t, "" when it does.
+func (t lookupText) tooLong(what string) string {
+	if t.Bytes <= maxDiscoverQueryBytes && len(t.Text) <= maxDiscoverQueryBytes {
+		return ""
+	}
+	return fmt.Sprintf("the %s has %d bytes, at most %d are allowed", what, t.Bytes, maxDiscoverQueryBytes)
+}
+
+// cutText is text cut to n bytes, with a mark that it was.
+func cutText(text string, n int) string {
+	if len(text) <= n {
+		return text
+	}
+	return strings.ToValidUTF8(text[:n], "") + "…"
 }
 
 // codeReply is the server's answer to a call of an execute_code script's
@@ -148,7 +190,13 @@ func runCodeJob(w *scriptproc.Worker, spec json.RawMessage) (any, error) {
 		}
 		scan.ParseError = cause.Error()
 	}
+	if more := len(violations) - maxShownViolations; more > 0 {
+		violations = violations[:maxShownViolations]
+		last := &violations[maxShownViolations-1]
+		last.Message += fmt.Sprintf(" (and %d more)", more)
+	}
 	scan.Violations = violations
+	scan.ParseError = cutText(scan.ParseError, maxScriptErrorBytes)
 	if reply, err := callServer(w, codeCallScan, scan); err != nil {
 		return nil, err
 	} else if reply.Kind != replyRun {
@@ -160,6 +208,7 @@ func runCodeJob(w *scriptproc.Worker, spec json.RawMessage) (any, error) {
 
 // runCodeScript runs the script of job.
 func runCodeScript(w *scriptproc.Worker, job *codeJob) (end codeEnd, err error) {
+	defer func() { end.Error = cutText(end.Error, maxScriptErrorBytes) }()
 	ctx := w.Context()
 	rt := goja.New()
 	// Cap JS call-stack depth so unbounded recursion throws a catchable
@@ -272,6 +321,9 @@ func runCodeScript(w *scriptproc.Worker, job *codeJob) (end codeEnd, err error) 
 				req.Refused = argumentRefused(sn, err).Error()
 			} else if req.Args, err = json.Marshal(args); err != nil {
 				req.Refused = argumentRefused(sn, err).Error()
+			} else if n := len(req.Args); n > maxCallArgBytes {
+				req.Args = nil
+				req.Refused = fmt.Sprintf("toolmesh.%s: the arguments have %d bytes as JSON, at most %d MB are allowed; the call was not made", sn, n, maxCallArgBytes>>20)
 			}
 			// A getter of the arguments may have been the refused call.
 			if stopped {
@@ -285,7 +337,7 @@ func runCodeScript(w *scriptproc.Worker, job *codeJob) (end codeEnd, err error) 
 	// tool set; they do not count toward the calls of a run.
 	if job.Discover {
 		_ = tmObj.Set(sandboxDiscoverFn, func(call goja.FunctionCall) goja.Value {
-			req := codeDiscover{Query: call.Argument(0).String()}
+			req := codeDiscover{Query: newLookupText(call.Argument(0).String())}
 			if len(call.Arguments) > 1 {
 				req.Limit = call.Argument(1).ToInteger()
 			}
@@ -294,7 +346,7 @@ func runCodeScript(w *scriptproc.Worker, job *codeJob) (end codeEnd, err error) 
 	}
 	if job.Describe {
 		_ = tmObj.Set(sandboxDescribeFn, func(call goja.FunctionCall) goja.Value {
-			return ask(codeCallDescribe, codeDescribe{Name: call.Argument(0).String()})
+			return ask(codeCallDescribe, codeDescribe{Name: newLookupText(call.Argument(0).String())})
 		})
 	}
 
@@ -357,6 +409,9 @@ func runCodeScript(w *scriptproc.Worker, job *codeJob) (end codeEnd, err error) 
 	if retVal != nil {
 		if end.Return, err = json.Marshal(retVal); err != nil {
 			return codeEnd{Error: fmt.Sprintf("execute_code: return value: %v", err)}, nil
+		}
+		if len(end.Return) > maxRunResultBytes {
+			return codeEnd{Error: fmt.Sprintf("execute_code: the return value has %d bytes as JSON, at most %d MB are allowed: return only what you need", len(end.Return), maxRunResultBytes>>20)}, nil
 		}
 	}
 

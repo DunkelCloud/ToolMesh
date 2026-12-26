@@ -5,6 +5,9 @@ services:
     # and uncomment the next line:
     # build: .
     restart: unless-stopped
+    # Calls in flight have 10 seconds to end before ToolMesh cancels them and
+    # records them as failed. Compose's own 10 seconds would cut that off.
+    stop_grace_period: 20s
     # Bound total memory so the container cannot OOM-kill the host.
     # GOMEMLIMIT below is a soft limit (~75% of mem_limit) so the GC of the
     # server reclaims and throttles first. Scripts (execute_code, composite

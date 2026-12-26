@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,7 +36,9 @@ import (
 	"time"
 
 	"github.com/DunkelCloud/ToolMesh/internal/credentials"
+	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"gopkg.in/yaml.v3"
 )
@@ -235,6 +238,10 @@ type MCPAdapter struct {
 	creds    credentials.CredentialStore
 	logger   *slog.Logger
 
+	// sent holds the keys that go out with the requests to HTTP backends,
+	// which a server may quote in an answer.
+	sent dadl.SentCredentials
+
 	// flagged holds what has been reported about a backend already, so that
 	// a deprecated feature is logged once and not on every reconnect.
 	flagMu  sync.Mutex
@@ -280,6 +287,10 @@ type backendConn struct {
 	// failure is the class of the failure of the last attempt to connect,
 	// "" when it succeeded or there was none. Guarded by the adapter lock.
 	failure toolerr.Class
+	// unreplaced is the session a call last tried to replace in vain, nil
+	// once the backend is connected again. The calls that waited meanwhile
+	// to replace the same one do not try again.
+	unreplaced *mcp.ClientSession
 	// calls keeps track of the calls on the session in place; it is
 	// replaced with the session (see sessionCalls). closing says that a
 	// session that said nothing is being closed, and no session is opened
@@ -297,7 +308,7 @@ type backendConn struct {
 	// connecting, connecting again and reading the tool list. It is held
 	// while the backend is asked, which the adapter lock never is, and is
 	// taken before the adapter lock where both are needed.
-	op sync.Mutex
+	op opLock
 	// handshakeOnly remembers that the backend could only be connected with
 	// the initialize handshake on a connection of its own (see openSession).
 	// Guarded by op.
@@ -305,9 +316,12 @@ type backendConn struct {
 	// listed says that a tool list of the backend has been read. Guarded by
 	// op.
 	listed bool
-	// cursorPages counts the pages of tool lists that were asked for with a
+	// cursor counts the pages of tool lists that were asked for with a
 	// cursor over the session in place; see renewSession. Guarded by op.
-	cursorPages int
+	cursor cursorLoad
+	// oversized names, as the log does, the tools the latest reading left
+	// out for their size. Guarded by op.
+	oversized []string
 	// wake tells the watcher of the backend to look at it now instead of at
 	// the next interval; see MCPAdapter.wakeWatcher. want tells it that a
 	// call found the backend without a session.
@@ -473,7 +487,7 @@ func (a *MCPAdapter) Connect(ctx context.Context) error {
 			continue
 		}
 		if err := a.connectBackend(ctx, name, conn); err != nil {
-			a.logger.Error("failed to connect backend", "name", name, "error", loggableError(err))
+			a.logger.Error("failed to connect backend", "name", name, "error", a.loggable(err))
 			continue
 		}
 	}
@@ -485,8 +499,10 @@ func (a *MCPAdapter) Connect(ctx context.Context) error {
 // backend connected when its turn comes, by a call or by the watcher, leaves
 // that session in place.
 func (a *MCPAdapter) connectBackend(ctx context.Context, name string, conn *backendConn) error {
-	conn.op.Lock()
-	defer conn.op.Unlock()
+	if err := conn.op.lock(ctx); err != nil {
+		return err
+	}
+	defer conn.op.unlock()
 	if a.currentSession(conn) != nil {
 		return nil
 	}
@@ -520,7 +536,7 @@ func (a *MCPAdapter) connectLocked(ctx context.Context, name string, conn *backe
 	a.logger.Debug("connecting to backend",
 		"name", name,
 		"transport", conn.entry.Transport,
-		"url", loggableEndpoint(conn.entry.URL),
+		"url", LoggableEndpoint(conn.entry.URL),
 		"command", conn.entry.Command,
 	)
 
@@ -545,7 +561,7 @@ func (a *MCPAdapter) connectLocked(ctx context.Context, name string, conn *backe
 	}
 	previous := conn.session
 	conn.session, conn.ended, conn.calls = session, false, &sessionCalls{}
-	conn.failure = ""
+	conn.failure, conn.unreplaced = "", nil
 	// A session that ends without being closed here, because the backend
 	// went away or no longer knows it, is marked as ended, and the watcher
 	// then connects the backend again without a call having to fail first.
@@ -560,14 +576,14 @@ func (a *MCPAdapter) connectLocked(ctx context.Context, name string, conn *backe
 		a.retireLocked(previous)
 	}
 	a.mu.Unlock()
-	conn.cursorPages = 0
+	conn.cursor = cursorLoad{}
 
 	a.logger.Info("connected to backend", "name", name, "transport", conn.entry.Transport, "protocol", sessionRevision(session))
 	a.flagDeprecated(name, conn.entry)
 
 	// Discover tools
 	if err := a.listLocked(ctx, name, conn, session); err != nil {
-		a.logger.Warn("failed to discover tools", "name", name, "error", loggableError(err))
+		a.logger.Warn("failed to discover tools", "name", name, "error", a.loggable(err))
 	}
 
 	return nil
@@ -609,9 +625,25 @@ func (a *MCPAdapter) createHTTPTransport(ctx context.Context, entry BackendEntry
 	// The client has no Timeout of its own: that would bound the streams a
 	// server sends its notifications on like any call and cut them off.
 	// sessionTransport bounds the requests that are calls.
+	events := usesSSETransport(entry)
 	httpClient := &http.Client{
-		CheckRedirect: mcpRedirectPolicy,
-		Transport:     &originLockTransport{base: http.DefaultTransport, origin: origin},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			err := mcpRedirectPolicy(req, via)
+			if err == nil {
+				return nil
+			}
+			trace := traceOf(req.Context())
+			if trace != nil {
+				trace.unusable.Store(true)
+			}
+			id, method, answer := messageOf(firstRequest(req))
+			if events && (trace != nil || isUnawaited(trace, id, method, answer)) {
+				// The other transport marks these errors itself.
+				err = fmt.Errorf("%w: %w", errCallCutOff, err)
+			}
+			return err
+		},
+		Transport: &originLockTransport{base: http.DefaultTransport, origin: origin},
 	}
 
 	// Inject API key as Bearer token if configured
@@ -620,6 +652,7 @@ func (a *MCPAdapter) createHTTPTransport(ctx context.Context, entry BackendEntry
 		if err != nil {
 			return nil, toolerr.WithClass(toolerr.ClassAuth, fmt.Errorf("credential lookup for %s: %w", entry.APIKeyEnv, err))
 		}
+		a.sent.Add(apiKey)
 		httpClient.Transport = &bearerTransport{
 			base:   httpClient.Transport,
 			token:  apiKey,
@@ -627,24 +660,31 @@ func (a *MCPAdapter) createHTTPTransport(ctx context.Context, entry BackendEntry
 		}
 	}
 
-	httpClient.Transport = &sessionTransport{
-		base:    httpClient.Transport,
-		scope:   ctx,
-		timeout: mcpRequestTimeout(),
+	transport := &sessionTransport{
+		base:       httpClient.Transport,
+		scope:      ctx,
+		timeout:    mcpRequestTimeout(),
+		eventsOnly: events,
 	}
+	httpClient.Transport = transport
 
 	// Try SSE transport first (for legacy servers like mcp/everything),
 	// fall back to Streamable HTTP if the URL doesn't end with /sse.
-	if strings.HasSuffix(entry.URL, "/sse") {
-		return &mcp.SSEClientTransport{
-			Endpoint:   entry.URL,
-			HTTPClient: httpClient,
-		}, nil
+	//
+	// The bound for one event is set for both: without a word, the one for
+	// Streamable HTTP reads events of any size.
+	if transport.eventsOnly {
+		return &boundedTransport{Transport: &mcp.SSEClientTransport{
+			Endpoint:     entry.URL,
+			HTTPClient:   httpClient,
+			MaxEventSize: maxMCPAnswerBytes,
+		}}, nil
 	}
 
 	return &mcp.StreamableClientTransport{
-		Endpoint:   entry.URL,
-		HTTPClient: httpClient,
+		Endpoint:     entry.URL,
+		HTTPClient:   httpClient,
+		MaxEventSize: maxMCPAnswerBytes,
 	}, nil
 }
 
@@ -663,7 +703,7 @@ func (a *MCPAdapter) createSTDIOTransport(entry BackendEntry) (mcp.Transport, er
 		}
 		cmd.Env = append(os.Environ(), extra...)
 	}
-	return &mcp.CommandTransport{Command: cmd}, nil
+	return &tracedTransport{Transport: &boundedTransport{Transport: &mcp.CommandTransport{Command: cmd}}}, nil
 }
 
 // credentialEnv resolves the credential_env of a stdio backend into
@@ -697,37 +737,109 @@ func (a *MCPAdapter) credentialEnv(entry BackendEntry) ([]string, error) {
 // taken to return one with every answer, and discovery would never end.
 const maxToolListPages = 100
 
+// The limits of a tool list. ToolMesh keeps the list for as long as the
+// backend is connected, reads it again every minute and shows it to models.
+const (
+	// maxListedTools, maxToolListBytes and maxToolListValues bound the list
+	// as a whole. Every page counts with its size as JSON and the values in
+	// it, whatever is kept of it.
+	maxListedTools    = 5000
+	maxToolListBytes  = 16 << 20
+	maxToolListValues = maxMCPAnswerValues
+	// maxListedToolBytes and maxListedToolName bound one tool.
+	maxListedToolBytes = 256 << 10
+	maxListedToolName  = 256
+)
+
+// toolPages is the tool list of a backend as it was sent, all pages of it.
+type toolPages struct {
+	tools []*mcp.Tool
+	// oversized names the tools left out for their size, by no more of a
+	// name than a tool may have.
+	oversized []string
+	// pages counts the pages read, size is their size as JSON and values
+	// the number of JSON values in them.
+	pages, size, values int
+	// cursor is the part of them that was asked for with a cursor.
+	cursor cursorLoad
+}
+
+// add takes over the tools of a page up to the limits of a tool list, and
+// reports whether the list is within them.
+func (l *toolPages) add(page *mcp.ListToolsResult) bool {
+	size, values := l.size, l.values
+	count := func(part any) (int, error) {
+		raw, err := json.Marshal(part)
+		l.size += len(raw)
+		l.values += jsonValues(raw)
+		return len(raw), err
+	}
+	over := func() bool { return l.size > maxToolListBytes || l.values > maxToolListValues }
+	rest := *page
+	rest.Tools = nil
+	_, _ = count(&rest)
+	full := false
+	for _, t := range page.Tools {
+		n, err := count(t)
+		switch {
+		case full || over():
+			full = true
+		case err != nil || n > maxListedToolBytes || len(t.Name) > maxListedToolName:
+			l.oversized = append(l.oversized, strings.Clone(t.Name[:min(len(t.Name), maxListedToolName)]))
+		case len(l.tools) == maxListedTools:
+			full = true
+		default:
+			l.tools = append(l.tools, t)
+		}
+	}
+	l.pages++
+	if l.pages > 1 {
+		l.cursor = l.cursor.add(cursorLoad{pages: 1, bytes: l.size - size, values: l.values - values})
+	}
+	return !full && !over()
+}
+
 // listAllTools returns the tool list of a backend, following the cursor of
 // each answer until the backend sends none. An error on any page is the
 // error of the listing as a whole: a list with a gap would hide tools
 // without a trace of which. A backend that still returns a cursor on page
-// maxToolListPages is cut off there with a warning and keeps the tools
-// listed up to that page.
+// maxToolListPages, or lists more than the limits above, is cut off there
+// with a warning and keeps the tools listed up to that point. With an error
+// it returns the pages read before.
 //
 // The loop asks page by page instead of ranging over ClientSession.Tools,
-// which follows a cursor without any bound. It also returns the number of
-// pages it read.
-func (a *MCPAdapter) listAllTools(ctx context.Context, name string, session *mcp.ClientSession) (tools []*mcp.Tool, pages int, err error) {
+// which follows a cursor without any bound.
+func (a *MCPAdapter) listAllTools(ctx context.Context, name string, session *mcp.ClientSession) (toolPages, error) {
+	var listed toolPages
 	params := &mcp.ListToolsParams{}
 	for page := 1; ; page++ {
 		result, err := session.ListTools(ctx, params)
 		if err != nil {
 			if page == 1 {
-				return nil, 0, fmt.Errorf("list tools: %w", err)
+				return listed, fmt.Errorf("list tools: %w", err)
 			}
-			return nil, 0, fmt.Errorf("list tools, page %d: %w", page, err)
+			return listed, fmt.Errorf("list tools, page %d: %w", page, err)
 		}
-		tools = append(tools, result.Tools...)
+		if !listed.add(result) {
+			a.logger.Warn("tool list cut off: it is larger than ToolMesh keeps, the further tools are missing",
+				"backend", name,
+				"tools", len(listed.tools),
+				"max_tools", maxListedTools,
+				"max_bytes", maxToolListBytes,
+				"max_values", maxToolListValues,
+			)
+			return listed, nil
+		}
 		if result.NextCursor == "" {
-			return tools, page, nil
+			return listed, nil
 		}
 		if page == maxToolListPages {
 			a.logger.Warn("tool list cut off: the backend returns a cursor with every page, tools of further pages are missing",
 				"backend", name,
 				"pages", page,
-				"tools", len(tools),
+				"tools", len(listed.tools),
 			)
-			return tools, page, nil
+			return listed, nil
 		}
 		params.Cursor = result.NextCursor
 	}
@@ -750,8 +862,10 @@ func (a *MCPAdapter) shadowedBy(name, tool string) string {
 // discoverTools reads the tool list of a connected backend again; see
 // listLocked.
 func (a *MCPAdapter) discoverTools(ctx context.Context, name string, conn *backendConn) error {
-	conn.op.Lock()
-	defer conn.op.Unlock()
+	if err := conn.op.lock(ctx); err != nil {
+		return err
+	}
+	defer conn.op.unlock()
 	session := a.currentSession(conn)
 	if session == nil {
 		return errNotConnected
@@ -815,7 +929,7 @@ func (a *MCPAdapter) admitTools(name string, conn *backendConn, listed []*mcp.To
 		schema := make(map[string]any)
 		if t.InputSchema != nil {
 			schemaBytes, _ := json.Marshal(t.InputSchema)
-			_ = json.Unmarshal(schemaBytes, &schema)
+			_ = json.Unmarshal(a.sent.Redact(schemaBytes), &schema)
 		}
 		stripHeaderAnnotations(schema)
 
@@ -829,7 +943,7 @@ func (a *MCPAdapter) admitTools(name string, conn *backendConn, listed []*mcp.To
 
 		out.tools = append(out.tools, ToolDescriptor{
 			Name:        t.Name,
-			Description: t.Description,
+			Description: a.sent.RedactString(t.Description),
 			InputSchema: schema,
 			Backend:     "mcp:" + name,
 			Annotations: hints,
@@ -851,14 +965,15 @@ func (a *MCPAdapter) admitTools(name string, conn *backendConn, listed []*mcp.To
 func (a *MCPAdapter) listLocked(ctx context.Context, name string, conn *backendConn, session *mcp.ClientSession) error {
 	listCtx, cancel := context.WithTimeout(ctx, a.currentPace().list)
 	defer cancel()
-	listed, pages, err := a.listAllTools(listCtx, name, session)
+	listed, err := a.listAllTools(listCtx, name, session)
+	if usesListCache(session) {
+		conn.cursor = conn.cursor.add(listed.cursor)
+	}
 	if err != nil {
 		return err
 	}
-	if usesListCache(session) {
-		conn.cursorPages += pages - 1
-	}
-	admitted := a.admitTools(name, conn, listed)
+	a.reportOversized(name, conn, listed.oversized)
+	admitted := a.admitTools(name, conn, listed.tools)
 
 	// The lists are compared outside the adapter lock: a large one would
 	// otherwise hold up the calls to every backend for the time it takes.
@@ -890,6 +1005,28 @@ func (a *MCPAdapter) listLocked(ctx context.Context, name string, conn *backendC
 		a.toolSetChanged()
 	}
 	return nil
+}
+
+// reportOversized logs which tools of a reading were left out for their
+// size, when they are others than those of the reading before. The caller
+// holds conn.op.
+func (a *MCPAdapter) reportOversized(name string, conn *backendConn, oversized []string) {
+	sort.Strings(oversized)
+	shown := loggedToolNames(oversized)
+	if slices.Equal(shown, conn.oversized) {
+		return
+	}
+	conn.oversized = shown
+	if len(oversized) == 0 {
+		return
+	}
+	a.logger.Warn("tools left out for their size",
+		"backend", name,
+		"count", len(oversized),
+		"tools", shown,
+		"max_bytes", maxListedToolBytes,
+		"max_name_bytes", maxListedToolName,
+	)
 }
 
 // reportListing logs a reading of a tool list: what the backend sent, what
@@ -989,6 +1126,13 @@ func (a *MCPAdapter) validateSurfaceConfig(name string, conn *backendConn, upstr
 // backend names match, the longest wins (see matchBackend); a call that this
 // backend refuses fails and is never sent to another one.
 func (a *MCPAdapter) Execute(ctx context.Context, toolName string, params map[string]any) (*ToolResult, error) {
+	result, err := a.call(ctx, toolName, params)
+	redactSentCredentials(result, &a.sent)
+	return result, redactSentError(err, &a.sent)
+}
+
+// call is Execute without the search for credentials in the result.
+func (a *MCPAdapter) call(ctx context.Context, toolName string, params map[string]any) (*ToolResult, error) {
 	a.mu.RLock()
 	// Debug: log all registered backend names for matching
 	registeredNames := make([]string, 0, len(a.backends))
@@ -1057,19 +1201,16 @@ func (a *MCPAdapter) Execute(ctx context.Context, toolName string, params map[st
 		"params", params,
 	)
 
-	result, err := calls.call(ctx, session, &mcp.CallToolParams{
-		Name:      realTool,
-		Arguments: params,
-	})
+	result, taken, err := a.send(ctx, conn, calls, session, realTool, params)
 	if err != nil {
 		a.logger.DebugContext(ctx, "MCP CallTool error",
 			"backend", backendName,
 			"tool", realTool,
-			"error", loggableError(err),
+			"error", a.loggable(err),
 		)
 
 		// Auto-reconnect: if the connection died, try once to re-establish it.
-		if isConnectionClosed(err) {
+		if !taken {
 			a.logger.WarnContext(ctx, "backend connection lost, attempting reconnect",
 				"backend", backendName,
 			)
@@ -1078,16 +1219,13 @@ func (a *MCPAdapter) Execute(ctx context.Context, toolName string, params map[st
 			if reconnErr != nil {
 				a.logger.ErrorContext(ctx, "reconnect failed",
 					"backend", backendName,
-					"error", loggableError(reconnErr),
+					"error", a.loggable(reconnErr),
 				)
 				return nil, fmt.Errorf("call tool %s on backend %s (reconnect also failed): %w", realTool, backendName, withClass(reconnErr, toolerr.ClassConnection))
 			}
 
 			// Retry with the fresh session.
-			result, err = a.callsOn(conn, fresh).call(ctx, fresh, &mcp.CallToolParams{
-				Name:      realTool,
-				Arguments: params,
-			})
+			result, _, err = a.send(ctx, conn, a.callsOn(conn, fresh), fresh, realTool, params)
 			if err != nil {
 				return nil, fmt.Errorf("call tool %s on backend %s (after reconnect): %w", realTool, backendName, withClass(err, toolerr.ClassTarget))
 			}
@@ -1096,7 +1234,8 @@ func (a *MCPAdapter) Execute(ctx context.Context, toolName string, params map[st
 				"tool", realTool,
 			)
 		} else {
-			// The connection stands, so this is the server's own answer.
+			// The call was sent: this is the server's own answer, or the call
+			// may have run without one.
 			return nil, fmt.Errorf("call tool %s on backend %s: %w", realTool, backendName, withClass(err, toolerr.ClassTarget))
 		}
 	}
@@ -1116,7 +1255,9 @@ func (a *MCPAdapter) Execute(ctx context.Context, toolName string, params map[st
 	}
 
 	// Log the full response as JSON so it is always human-readable in the log
-	if respJSON, err := json.Marshal(content); err == nil {
+	if !a.logger.Enabled(ctx, slog.LevelDebug) {
+		// The line below is a copy of the whole answer.
+	} else if respJSON, err := json.Marshal(content); err == nil {
 		a.logger.DebugContext(ctx, "MCP CallTool response",
 			"backend", backendName,
 			"tool", realTool,
@@ -1180,25 +1321,52 @@ func (a *MCPAdapter) Healthy(_ context.Context) error {
 	return fmt.Errorf("no backends connected")
 }
 
-// isConnectionClosed returns true when the error indicates the MCP session
-// is no longer usable (server restart, network drop, idle timeout, etc.).
-func isConnectionClosed(err error) bool {
+// send calls a tool over session. taken is false when the call failed
+// because the session was over and has not reached a tool; it may then be
+// sent over another session.
+//
+// A call that the backend refused with an HTTP status, or answered with
+// something that is no MCP message, fails alone. The server may mean with it
+// that it takes no request over this session any more, so the watcher asks
+// the session soon, and replaces it when the server refuses that as well. It
+// does so too when the connection ended before the answer was there. A
+// server that says that it does not know the session is asked at once: if it
+// says so of a ping too, the call may be sent again.
+func (a *MCPAdapter) send(ctx context.Context, conn *backendConn, calls *sessionCalls, session *mcp.ClientSession, tool string, args map[string]any) (result *mcp.CallToolResult, taken bool, err error) {
+	trace := &callTrace{}
+	// The SDK writes the revision of the session into the parameters: they
+	// are of no use for another one.
+	params := &mcp.CallToolParams{Name: tool, Arguments: args}
+	result, err = calls.call(context.WithValue(ctx, callTraceKey{}, trace), session, params)
 	if err == nil {
-		return false
+		return result, true, nil
 	}
-	msg := err.Error()
-	for _, pattern := range []string{
-		"connection closed",
-		"client is closing",
-		"broken pipe",
-		"connection reset",
-		"use of closed network connection",
-	} {
-		if strings.Contains(msg, pattern) {
-			return true
-		}
+	if trace.unknownSession.Load() && a.forgotten(ctx, session) {
+		return nil, false, err
 	}
-	return false
+	if trace.badAnswer() || trace.sent.Load() && ctx.Err() == nil && !answeredByBackend(err) && !unanswered(err) {
+		a.wakeWatcher(conn)
+	}
+	if status := int(trace.refused.Load()); status != 0 && !answeredByBackend(err) {
+		err = toolerr.WithClass(toolerr.ClassOfCode("", status), err)
+	}
+	return nil, !trace.notTaken(err), err
+}
+
+// forgotten asks the server of a session, which answered a call with the 404
+// of a server that does not know the session, whether it still knows it. It
+// reports true when the server says the same of a ping, unless it says with
+// it that it has no pings, and when the session has ended since.
+func (a *MCPAdapter) forgotten(ctx context.Context, session *mcp.ClientSession) bool {
+	ctx, cancel := context.WithTimeout(ctx, cmp.Or(a.currentPace().ping, mcpPingTimeout))
+	defer cancel()
+	var refused atomic.Int32
+	err := session.Ping(noteRefusal(ctx, &refused), nil)
+	if refused.Load() != http.StatusNotFound {
+		return errors.Is(err, mcp.ErrSessionMissing) || errors.Is(err, mcp.ErrConnectionClosed)
+	}
+	var failure *jsonrpc.Error
+	return !errors.As(err, &failure) || failure.Code != jsonrpc.CodeMethodNotFound
 }
 
 // reconnectBackend closes the session of a backend and establishes a new one.
@@ -1217,13 +1385,16 @@ func (a *MCPAdapter) reconnectBackend(ctx context.Context, name string) error {
 // the backend, gets that one: several calls that fail on one lost connection
 // open one new connection, not one each.
 //
-// The old session is ended in the background. When no connection can be
-// made, the backend is left without a session, so that the calls after this
-// one fail at once instead of each waiting for a connect, and its watcher
-// tries again in the background.
+// The old session stays in place until the new one replaces it, and is ended
+// in the background. When no connection can be made, the backend is left
+// without a session, so that the calls after this one, and those that waited
+// for the attempt, fail at once instead of each waiting for a connect, and
+// its watcher tries again in the background.
 func (a *MCPAdapter) reconnectAfter(ctx context.Context, name string, conn *backendConn, failed *mcp.ClientSession) (*mcp.ClientSession, error) {
-	conn.op.Lock()
-	defer conn.op.Unlock()
+	if err := conn.op.lock(ctx); err != nil {
+		return nil, err
+	}
+	defer conn.op.unlock()
 
 	a.mu.Lock()
 	if a.closed {
@@ -1235,13 +1406,20 @@ func (a *MCPAdapter) reconnectAfter(ctx context.Context, name string, conn *back
 		a.mu.Unlock()
 		return current, nil
 	}
-	conn.session, conn.ended = nil, false
-	if current != nil {
-		a.retireLocked(current)
+	if failed != nil && conn.unreplaced == failed {
+		class := cmp.Or(conn.failure, toolerr.ClassConnection)
+		a.mu.Unlock()
+		return nil, toolerr.WithClass(class, errNotConnected)
 	}
 	a.mu.Unlock()
 
 	if err := a.connectLocked(ctx, name, conn); err != nil {
+		a.dropSession(conn, current)
+		if ctx.Err() == nil {
+			a.mu.Lock()
+			conn.unreplaced = failed
+			a.mu.Unlock()
+		}
 		a.wakeWatcher(conn)
 		return nil, err
 	}

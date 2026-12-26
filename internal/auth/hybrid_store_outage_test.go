@@ -403,7 +403,7 @@ func TestHybridStore_RemovalSurvivesRestart(t *testing.T) {
 	}
 	s.primary.down = false
 	h := NewHybridTokenStore(s.primary, restarted)
-	restarted.WarmUp(ctx, s.primary)
+	h.WarmUp(ctx)
 
 	if _, ok := s.primary.tokens[s.pair.AccessToken]; ok {
 		t.Error("after the warm-up the primary store still holds the revoked access token")
@@ -434,11 +434,12 @@ func TestHybridStore_RestartWithoutPrimary(t *testing.T) {
 	ctx := context.Background()
 	s.primary.down = true
 
-	alone, err := NewFileTokenStore(s.dir)
+	file, err := NewFileTokenStore(s.dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	alone.RememberRemovals()
+	alone := NewHybridTokenStore(s.primary, file)
+	alone.AwaitPrimary(true)
 	revokePair(t, alone, s.pair.AccessToken)
 	now := time.Now()
 	own := &TokenInfo{ //nolint:gosec // test tokens, not credentials
@@ -448,7 +449,7 @@ func TestHybridStore_RestartWithoutPrimary(t *testing.T) {
 	_ = alone.SaveToken(ctx, own)
 	_ = alone.SaveRefreshToken(ctx, own)
 	revokePair(t, alone, own.AccessToken)
-	if n := alone.removed.size(); n != 2 {
+	if n := file.removed.size(); n != 2 {
 		t.Fatalf("%d removals remembered, want those of the pair issued before the restart", n)
 	}
 
@@ -458,7 +459,7 @@ func TestHybridStore_RestartWithoutPrimary(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := NewHybridTokenStore(s.primary, again)
-	again.WarmUp(ctx, s.primary)
+	h.WarmUp(ctx)
 	if _, err := h.GetToken(ctx, s.pair.AccessToken); !errors.Is(err, ErrNotFound) {
 		t.Errorf("the revoked access token works again: %v", err)
 	}
@@ -478,8 +479,6 @@ func TestHybridStore_RestartWithoutPrimary(t *testing.T) {
 func TestHybridStore_RemovalReachesOtherProcesses(t *testing.T) {
 	s := newOutageStore(t)
 	ctx := context.Background()
-	// The warm-up at startup names the store to keep told.
-	s.file.WarmUp(ctx, s.primary)
 
 	otherFile, err := NewFileTokenStore(t.TempDir())
 	if err != nil {
@@ -492,13 +491,13 @@ func TestHybridStore_RemovalReachesOtherProcesses(t *testing.T) {
 
 	s.primary.down = true
 	s.revoke(t)
-	s.file.reconcile(ctx)
+	s.h.reconcile(ctx)
 	if !s.file.removed.hasPending() {
 		t.Fatal("the removals count as told although the primary store is down")
 	}
 
 	s.primary.down = false
-	s.file.reconcile(ctx)
+	s.h.reconcile(ctx)
 	if _, err := other.GetToken(ctx, s.pair.AccessToken); !errors.Is(err, ErrNotFound) {
 		t.Errorf("the other process honors the revoked access token: %v", err)
 	}
@@ -521,10 +520,10 @@ func TestHybridStore_OutageRemembersOnlyHeldEntries(t *testing.T) {
 
 	s.primary.down = true
 	for _, made := range []string{"made-up-1", "made-up-2"} {
-		if _, err := s.h.ConsumeRefreshToken(ctx, made); !errors.Is(err, ErrNotFound) {
+		if _, err := s.h.ConsumeRefreshToken(ctx, made); !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("a made-up refresh token was found: %v", err)
 		}
-		if _, err := s.h.ConsumeAuthCode(ctx, made); !errors.Is(err, ErrNotFound) {
+		if _, err := s.h.ConsumeAuthCode(ctx, made); !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("a made-up code was found: %v", err)
 		}
 		_ = s.h.DeleteToken(ctx, made)

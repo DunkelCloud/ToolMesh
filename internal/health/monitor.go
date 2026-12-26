@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -160,13 +161,29 @@ func (m *Monitor) check(ctx context.Context, t Target) {
 	case <-ctx.Done():
 		return
 	}
-	res := t.Checker.CheckHealth(ctx)
+	res := m.runCheck(ctx, t)
 	<-m.sem
 	if ctx.Err() != nil {
 		return
 	}
 	m.Observe(t.Name, res)
 }
+
+// runCheck runs the check of t. A check that panics counts as failed: it runs in
+// a goroutine of its own, where the panic would end the process.
+func (m *Monitor) runCheck(ctx context.Context, t Target) (res backend.HealthResult) {
+	start := m.now()
+	defer func() {
+		if p := recover(); p != nil {
+			m.logger.ErrorContext(ctx, "health check panicked", "backend", t.Name, "panic", p, "stack", string(debug.Stack()))
+			res = backend.HealthResult{CheckedAt: start, Latency: m.now().Sub(start), Error: checkPanicked, Reason: checkPanicked}
+		}
+	}()
+	return t.Checker.CheckHealth(ctx)
+}
+
+// checkPanicked describes a check that panicked.
+const checkPanicked = "the health check failed inside ToolMesh, see the log"
 
 // Observe records a check result for a watched backend; results for other
 // names are ignored. It is the HealthObserver installed on every target.

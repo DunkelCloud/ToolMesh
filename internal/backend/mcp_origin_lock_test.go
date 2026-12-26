@@ -81,6 +81,8 @@ func mcpClientOf(t *testing.T, tr mcp.Transport) *http.Client {
 	switch x := tr.(type) {
 	case *mcp.StreamableClientTransport:
 		return x.HTTPClient
+	case *boundedTransport:
+		return mcpClientOf(t, x.Transport)
 	case *mcp.SSEClientTransport:
 		return x.HTTPClient
 	}

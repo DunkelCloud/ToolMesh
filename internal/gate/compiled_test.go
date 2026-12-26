@@ -125,7 +125,7 @@ func compiledTestGate(t testing.TB, extra map[string]string, keep func(example s
 // were compiled at load: the same policies without their programs, and a
 // rate limiter of its own.
 func sourceGate(g *Gate) *Gate {
-	ref := &Gate{policies: slices.Clone(g.policies), rateLimiter: NewRateLimiter(), logger: g.logger}
+	ref := &Gate{policies: slices.Clone(g.policies), rateLimiter: NewRateLimiter(), room: g.room, logger: g.logger}
 	for i := range ref.policies {
 		ref.policies[i].program = nil
 	}

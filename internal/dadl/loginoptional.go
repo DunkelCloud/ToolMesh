@@ -118,7 +118,7 @@ func (a AuthConfig) CanOmitCredential(name string) bool {
 func (a *RestAuth) resolveLoginBody(ctx context.Context, tenant credentials.TenantInfo) (any, error) {
 	login := a.config.Login
 	if len(login.Optional) == 0 {
-		return a.resolveLoginCredentials(ctx, login.Body, tenant)
+		return a.resolveLoginCredentials(ctx, "", login.Body, tenant)
 	}
 	optional := make(map[string]bool, len(login.Optional))
 	for _, field := range login.Optional {
@@ -128,7 +128,7 @@ func (a *RestAuth) resolveLoginBody(ctx context.Context, tenant credentials.Tena
 	}
 	out := make(map[string]any, len(login.Body))
 	for field, value := range login.Body {
-		resolved, err := a.resolveLoginCredentials(ctx, value, tenant)
+		resolved, err := a.resolveLoginCredentials(ctx, field, value, tenant)
 		if err != nil {
 			if optional[field] && errors.Is(err, credentials.ErrCredentialNotFound) {
 				a.logger.Debug("session login goes without an optional field: its credential has no value", "field", field, "per_user", a.perUser)

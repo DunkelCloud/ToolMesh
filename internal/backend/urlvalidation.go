@@ -17,6 +17,7 @@ package backend
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -34,6 +35,11 @@ import (
 func ValidateBaseURL(rawURL string) error {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
+		// The error of url.Parse quotes the URL, which can hold a password.
+		var parseErr *url.Error
+		if errors.As(err, &parseErr) {
+			err = parseErr.Err
+		}
 		return fmt.Errorf("invalid base_url: %w", err)
 	}
 
@@ -49,7 +55,7 @@ func ValidateBaseURL(rawURL string) error {
 	// Resolve and check every address; fail closed on DNS errors, zones and
 	// answers that do not parse.
 	if _, err := resolvePublic(context.Background(), hostname); err != nil {
-		return fmt.Errorf("base_url %q: %w", rawURL, err)
+		return fmt.Errorf("base_url %q: %w", LoggableEndpoint(rawURL), err)
 	}
 	return nil
 }

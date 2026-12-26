@@ -16,7 +16,10 @@
 package audit
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"time"
@@ -50,17 +53,60 @@ const StatusConfigReloaded = "config_reloaded"
 // one in force; the error says why.
 const StatusConfigReloadRefused = "config_reload_refused"
 
-// PolicyModification captures a single before/after snapshot proving that a
-// policy mutated the tool call. Recorded only when the bytes actually differ —
-// a no-op policy run produces no PolicyModification. Before and After are
-// stored as raw JSON so the audit trail keeps the exact value as the policy
-// saw it, including ordering and types.
+// PolicyModification proves that a policy mutated the tool call. Recorded
+// only when the bytes actually differ: a no-op policy run produces no
+// PolicyModification.
+//
+// A change of the arguments is recorded with the arguments before and after
+// it, shown as in the rest of the entry (see ShownParams).
+//
+// What a policy masks in a response must not reappear in the audit trail, so
+// a change of the response is recorded with the sizes before and after it
+// and the SHA-256 digest of the content after it, which shows whether a given
+// text is the one that was passed on. There is no digest of the content
+// before: a masked phone or card number could be found from it by trying.
+// The content itself, as raw JSON, is recorded only on the operator's
+// request (AUDIT_POLICY_SNAPSHOTS).
 type PolicyModification struct {
-	Policy string          `json:"policy"`
-	Phase  string          `json:"phase"`  // "pre" or "post"
-	Target string          `json:"target"` // ModificationTarget* constant
-	Before json.RawMessage `json:"before"`
-	After  json.RawMessage `json:"after"`
+	Policy      string          `json:"policy"`
+	Phase       string          `json:"phase"`  // "pre" or "post"
+	Target      string          `json:"target"` // ModificationTarget* constant
+	BeforeBytes int             `json:"before_bytes,omitempty"`
+	AfterBytes  int             `json:"after_bytes,omitempty"`
+	AfterSHA256 string          `json:"after_sha256,omitempty"`
+	Before      json.RawMessage `json:"before,omitempty"`
+	After       json.RawMessage `json:"after,omitempty"`
+}
+
+// Recorded is the modification as an audit entry holds it; with snapshots
+// set, a change of the response keeps the content before and after it.
+func (m PolicyModification) Recorded(snapshots bool) PolicyModification {
+	if m.Target == ModificationTargetParams {
+		m.Before, m.After = shownRaw(m.Before), shownRaw(m.After)
+		return m
+	}
+	sum := sha256.Sum256(m.After)
+	m.BeforeBytes, m.AfterBytes, m.AfterSHA256 = len(m.Before), len(m.After), hex.EncodeToString(sum[:])
+	if !snapshots {
+		m.Before, m.After = nil, nil
+	}
+	return m
+}
+
+// shownRaw is ShownParams for arguments given as JSON. Arguments that cannot
+// be read are left out.
+func shownRaw(raw json.RawMessage) json.RawMessage {
+	var params map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&params); err != nil {
+		return nil
+	}
+	out, err := json.Marshal(ShownParams(params, EntryParams))
+	if err != nil {
+		return nil
+	}
+	return out
 }
 
 // AuditEntry represents a single tool execution record.
@@ -88,9 +134,9 @@ type AuditEntry struct {
 	ChildEvents []AuditEntry      `json:"child_events,omitempty"`
 	Metadata    map[string]string `json:"metadata,omitempty"`
 	// Modifications lists policy-driven mutations of params or response
-	// content with full before/after snapshots. Populated only when at
-	// least one policy actually changed the data; an unchanged tool call
-	// leaves this nil so audit consumers can filter on existence.
+	// content. Populated only when at least one policy actually changed the
+	// data; an unchanged tool call leaves this nil so audit consumers can
+	// filter on existence.
 	Modifications []PolicyModification `json:"modifications,omitempty"`
 }
 

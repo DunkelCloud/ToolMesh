@@ -196,7 +196,7 @@ func checkUploadSource(paramName, raw string) error {
 var errUploadFileGone = errors.New("the file is not stored (expired or deleted)")
 
 // openUploadSource opens the blob an upload tool sends.
-func (a *RESTAdapter) openUploadSource(paramName, raw string, limit int64) (*uploadSource, error) {
+func (a *RESTAdapter) openUploadSource(ctx context.Context, paramName, raw string, limit int64) (*uploadSource, error) {
 	if a.blobStore == nil {
 		return nil, fmt.Errorf("file parameter %q: %s requires the built-in file broker, which is not configured on this server", paramName, raw)
 	}
@@ -210,6 +210,10 @@ func (a *RESTAdapter) openUploadSource(paramName, raw string, limit int64) (*upl
 	rc, info, err := a.blobStore.Open(id)
 	if err != nil {
 		return nil, fmt.Errorf("file parameter %q: %w: %w", paramName, errUploadFileGone, err)
+	}
+	if err := checkScriptBlob(ctx, info, fragment); err != nil {
+		_ = rc.Close()
+		return nil, fmt.Errorf("file parameter %q: %w", paramName, err)
 	}
 	file, ok := rc.(uploadFile)
 	if !ok {
@@ -453,7 +457,7 @@ func (u *uploadRun) run(raw string) *ToolResult {
 		}
 	}
 
-	src, err := a.openUploadSource(u.fileParam, raw, a.uploadFileLimit(u.tool))
+	src, err := a.openUploadSource(u.ctx, u.fileParam, raw, a.uploadFileLimit(u.tool))
 	if err != nil {
 		switch {
 		case sess.uri == nil || !sess.sentLast:
@@ -719,7 +723,7 @@ func (u *uploadRun) openSession(retryer *dadl.Retryer) *ToolResult {
 				a.logger.InfoContext(u.ctx, "resumable upload session opened",
 					"backend", a.spec.Backend.Name, "tool", u.toolName,
 					"size", sess.size, "content_type", mediaType,
-					"endpoint", loggableEndpoint(sessionURI.String()))
+					"endpoint", LoggableEndpoint(sessionURI.String()))
 				return nil
 			}
 			if resp.StatusCode == http.StatusUnauthorized && !reauthed {
@@ -822,7 +826,7 @@ func sessionLocation(requestURL *url.URL, location string) (*url.URL, error) {
 		// Only the origin of the other address: its path can be the
 		// session's capability.
 		return nil, fmt.Errorf("the API answered with an upload session on %s that is not the address of the session request (%s); refused",
-			urlredact.Origin(loc.String()), loggableEndpoint(requestURL.String()))
+			urlredact.Origin(loc.String()), LoggableEndpoint(requestURL.String()))
 	}
 	loc.Fragment = ""
 	return loc, nil

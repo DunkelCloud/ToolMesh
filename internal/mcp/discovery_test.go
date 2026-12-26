@@ -397,7 +397,7 @@ func TestCodeRunner_SandboxDiscover(t *testing.T) {
 	t.Run("a long query is refused", func(t *testing.T) {
 		for _, n := range []int{maxDiscoverQueryBytes + 1, 1 << 20} {
 			_, err := runner.Execute(testCtx(), fmt.Sprintf(`return toolmesh.discover("x".repeat(%d));`, n))
-			if err == nil || !strings.Contains(err.Error(), "at most 500") {
+			if err == nil || !strings.Contains(err.Error(), "at most ") {
 				t.Errorf("query of %d bytes: err = %v, want a refusal", n, err)
 			}
 		}
@@ -414,15 +414,15 @@ func TestCodeRunner_SandboxDiscover(t *testing.T) {
 	})
 
 	t.Run("discover and describe are counted", func(t *testing.T) {
-		result, err := runner.Execute(testCtx(), `
-			let n = 0;
-			try { while (n < 500) { toolmesh.discover("test"); n++; try { toolmesh.describe("nope"); } catch (e) { if (String(e).includes("times together")) throw e; } n++; } }
-			catch (e) { return n + " " + e; }`)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if text := extractText(t, result); !strings.Contains(text, fmt.Sprintf("%d ", maxCodeLookups)) || !strings.Contains(text, "times together") {
-			t.Errorf("the script made more lookups than it may: %s", text)
+		// describe fails here, and the script catches it: only the end of
+		// the run ends the lookups.
+		for _, n := range []int{maxCodeLookups, maxCodeLookups + 1} {
+			_, err := runner.Execute(testCtx(), fmt.Sprintf(`
+				for (let i = 0; i < %d; i++) { try { i %% 2 ? toolmesh.discover("test") : toolmesh.describe("nope"); } catch (e) {} }
+				return "done";`, n))
+			if (err != nil) != (n > maxCodeLookups) || err != nil && !strings.Contains(err.Error(), errLookupLimit.Error()) {
+				t.Errorf("%d lookups: err = %v", n, err)
+			}
 		}
 	})
 

@@ -25,11 +25,13 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"strings"
 	"time"
 
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
 	"github.com/DunkelCloud/ToolMesh/internal/blob"
 	"github.com/DunkelCloud/ToolMesh/internal/executor"
+	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 	"github.com/DunkelCloud/ToolMesh/internal/urlredact"
 	"github.com/DunkelCloud/ToolMesh/internal/userctx"
 )
@@ -65,12 +67,15 @@ func (h *Handler) SetBlobStore(store *blob.Store, limits blob.UploadLimits) {
 	// Reachable from execute_code too, for clients that keep the tool list
 	// they read before this server offered the tool.
 	if store != nil && h.codeRunner != nil && h.codeRunner.metaTools != nil {
-		h.codeRunner.metaTools[toolCreateUploadURL] = func(ctx context.Context, params map[string]any) *backend.ToolResult {
-			res, err := h.callFileTool(ctx, toolCreateUploadURL, params)
-			if err != nil {
-				return createUploadURLError(err.Error())
+		for _, name := range FileToolNames() {
+			h.codeRunner.metaTools[name] = func(ctx context.Context, params map[string]any) *backend.ToolResult {
+				res, err := h.callFileTool(ctx, name, params)
+				if err != nil {
+					failure := toolerr.From(err)
+					return backend.RefusalResult(failure.Code, failure.TraceID, name+": "+failure.Message)
+				}
+				return res
 			}
-			return res
 		}
 	}
 }
@@ -125,22 +130,30 @@ func (h *Handler) callFileTool(ctx context.Context, name string, params map[stri
 	return h.executor.ExecuteBuiltin(ctx, tool, params)
 }
 
-// metaURLHost is the audit metadata of a call of upload_file that names the
-// host the URL leads to.
-const metaURLHost = "url_host"
+// The audit metadata of a call of upload_file: the host of the URL, and the
+// hosts that redirects led to from there, also one that a policy refused.
+const (
+	metaURLHost       = "url_host"
+	metaRedirectHosts = "redirect_hosts"
+)
+
+// notAURL stands in an audit entry for a url argument that is none.
+const notAURL = "(not a URL)"
 
 // auditUploadFile returns what the audit entry of upload_file shows: the URL
 // without userinfo, query and fragment, which often hold a credential, such
 // as the signature of a presigned URL, and its host.
 func auditUploadFile(params map[string]any) (shown map[string]any, metadata map[string]string) {
-	raw, ok := params[argNameURL].(string)
+	given, ok := params[argNameURL]
 	if !ok {
 		return params, nil
 	}
 	shown = maps.Clone(params)
+	raw, _ := given.(string)
 	u, err := url.Parse(raw)
-	if err != nil {
-		shown[argNameURL] = "(not a URL)"
+	if err != nil || u.Host == "" {
+		// What it is may still hold a credential.
+		shown[argNameURL] = notAURL
 		return shown, nil
 	}
 	short := url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path, RawPath: u.RawPath, Opaque: u.Opaque}
@@ -177,23 +190,78 @@ func (h *Handler) handleUploadFile(ctx context.Context, params map[string]any) (
 	if err != nil {
 		return uploadFileError(fmt.Sprintf("create fetch request: %s", err)), nil
 	}
-	resp, err := h.uploadFetchClient.Do(req)
+	redirects := &uploadRedirects{h: h, ctx: ctx, params: params}
+	client := *h.uploadFetchClient
+	client.CheckRedirect = redirects.check
+	resp, err := client.Do(req)
+	if err != nil && redirects.refused != nil {
+		refused := toolerr.From(redirects.refused)
+		return redirects.audited(backend.RefusalResult(refused.Code, toolerr.TraceID(ctx),
+			fmt.Sprintf("%s: the redirect to %s is refused: %s", toolUploadFile, redirects.hosts[len(redirects.hosts)-1], refused.Message))), nil
+	}
 	if err != nil {
-		return uploadFileError(fmt.Sprintf("fetch %s: %s", rawURL, err)), nil
+		return redirects.audited(uploadFileError(fmt.Sprintf("fetch %s: %s", rawURL, err))), nil
 	}
 	defer func() { _ = resp.Body.Close() }()
+	return redirects.audited(h.storeFetched(ctx, resp, u, params, ttl)), nil
+}
+
+// uploadRedirects checks the redirects of one fetch of upload_file: the
+// policies decide about the URL each of them leads to, as they did about the
+// one the caller gave.
+type uploadRedirects struct {
+	h       *Handler
+	ctx     context.Context
+	params  map[string]any
+	hosts   []string // where the redirects led
+	refused error    // why the last one is not followed
+}
+
+// check is the CheckRedirect of the fetch.
+func (r *uploadRedirects) check(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxUploadRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxUploadRedirects)
+	}
+	r.hosts = append(r.hosts, req.URL.Host)
+	if r.h.executor == nil {
+		return nil
+	}
+	params := maps.Clone(r.params)
+	params[argNameURL] = req.URL.String()
+	r.refused = r.h.executor.CheckBuiltin(r.ctx, r.h.fileTool(toolUploadFile), params)
+	return r.refused
+}
+
+// audited adds the hosts of the redirects to what the audit entry records.
+func (r *uploadRedirects) audited(result *backend.ToolResult) *backend.ToolResult {
+	if len(r.hosts) == 0 {
+		return result
+	}
+	if result.Metadata == nil {
+		result.Metadata = make(map[string]any)
+	}
+	result.Metadata[executor.MetadataKeyAudit] = map[string]string{metaRedirectHosts: strings.Join(r.hosts, ",")}
+	return result
+}
+
+// maxUploadRedirects is how many redirects a fetch follows.
+const maxUploadRedirects = 10
+
+// storeFetched stores the file that resp brings for u and returns the result
+// of upload_file.
+func (h *Handler) storeFetched(ctx context.Context, resp *http.Response, u *url.URL, params map[string]any, ttl time.Duration) *backend.ToolResult {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// Do not echo the upstream body — for a caller-controlled URL that
 		// would be an SSRF read channel. The status code is enough.
-		return uploadFileError(fmt.Sprintf("fetch %s returned HTTP %d", rawURL, resp.StatusCode)), nil
+		return uploadFileError(fmt.Sprintf("fetch %s returned HTTP %d", u, resp.StatusCode))
 	}
 	if resp.ContentLength > h.uploadLimits.MaxBytes {
-		return uploadFileError(fmt.Sprintf("file is %d bytes, exceeding the %d byte limit", resp.ContentLength, h.uploadLimits.MaxBytes)), nil
+		return uploadFileError(fmt.Sprintf("file is %d bytes, exceeding the %d byte limit", resp.ContentLength, h.uploadLimits.MaxBytes))
 	}
 	owner := blobOwner(ctx)
 	if resp.ContentLength > 0 {
 		if err := h.blobStore.CheckQuota(owner, resp.ContentLength); err != nil {
-			return uploadFileError(err.Error()), nil
+			return uploadFileError(err.Error())
 		}
 	}
 
@@ -211,18 +279,18 @@ func (h *Handler) handleUploadFile(ctx context.Context, params map[string]any) (
 	// Content-Length header.
 	id, size, err := h.blobStore.PutOwned(io.LimitReader(resp.Body, h.uploadLimits.MaxBytes+1), contentType, filename, owner, ttl)
 	if errors.Is(err, blob.ErrQuotaExceeded) {
-		return uploadFileError(err.Error()), nil
+		return uploadFileError(err.Error())
 	}
 	if err != nil {
-		return uploadFileError(fmt.Sprintf("store fetched file: %s", err)), nil
+		return uploadFileError(fmt.Sprintf("store fetched file: %s", err))
 	}
 	if size > h.uploadLimits.MaxBytes {
 		_ = h.blobStore.Delete(id)
-		return uploadFileError(fmt.Sprintf("file exceeds the %d byte limit", h.uploadLimits.MaxBytes)), nil
+		return uploadFileError(fmt.Sprintf("file exceeds the %d byte limit", h.uploadLimits.MaxBytes))
 	}
 	info, err := h.blobStore.Stat(id)
 	if err != nil {
-		return uploadFileError(fmt.Sprintf("stat stored blob: %s", err)), nil
+		return uploadFileError(fmt.Sprintf("stat stored blob: %s", err))
 	}
 
 	payload, err := json.Marshal(blob.UploadResult{
@@ -234,12 +302,12 @@ func (h *Handler) handleUploadFile(ctx context.Context, params map[string]any) (
 		ContentType: contentType,
 	})
 	if err != nil {
-		return uploadFileError(fmt.Sprintf("encode result: %s", err)), nil
+		return uploadFileError(fmt.Sprintf("encode result: %s", err))
 	}
 
 	h.logger.InfoContext(ctx, "upload_file stored blob",
-		"blob_id", id,
-		"source", urlredact.Origin(rawURL),
+		"blob_id", blob.LogID(id),
+		"source", urlredact.Origin(u.String()),
 		"size_bytes", size,
 		"content_type", contentType,
 	)
@@ -249,7 +317,7 @@ func (h *Handler) handleUploadFile(ctx context.Context, params map[string]any) (
 			contentKeyType: contentKeyText,
 			contentKeyText: string(payload),
 		}},
-	}, nil
+	}
 }
 
 // blobOwner names the user a blob stored during the request counts against

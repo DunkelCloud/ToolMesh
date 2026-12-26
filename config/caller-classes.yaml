@@ -1,6 +1,8 @@
 # Caller class definitions for ToolMesh.
 # Maps CallerID patterns to trust classes used by gate policies.
 # Supports exact match and suffix-wildcard (e.g. "partner-*" matches "partner-acme").
+# The most exact pattern decides: an exact match before every wildcard, and of
+# the wildcards the longest. A pattern listed under two classes stops the start.
 # CallerIDs that don't match any pattern default to "untrusted".
 #
 # CallerID sources:

@@ -15,6 +15,7 @@
 package unit_test
 
 import (
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -67,7 +68,7 @@ backend:
 	write("unit.yaml", "unit: notes\nimplementation: ./notes.js\nbackends:\n  - name: notesapi\n    transport: rest\n"+
 		"    dadl: ./notes.dadl\n    url: \""+server.URL+"\"\n    allow_private_url: true\n")
 	write("notes.js", `function describe() { return { tools: [{ name: "add", params: { text: { type: "string" } } }] }; }
-async function add(args) { return await api.notesapi.add_note({ text: args.text }); }
+async function add(args) { return await api.notesapi.add_note({ text: args.text.trim() }); }
 `)
 	logger := slog.New(slog.DiscardHandler)
 	store, err := blob.NewStore(t.TempDir(), "http://broker.local", logger)
@@ -97,6 +98,21 @@ async function add(args) { return await api.notesapi.add_note({ text: args.text 
 		t.Fatal(err)
 	}
 	if gotBody != `{"text":"main"}` {
+		t.Errorf("the API got %q", gotBody)
+	}
+
+	// A handle that the script makes from a part of a text was not seen as
+	// one before the gate, and is not taken.
+	gotBody = ""
+	time.Sleep(20 * time.Millisecond) // the clock of Windows is coarse
+	hidden, err := res.Backend.Execute(t.Context(), "add", map[string]any{"text": " " + blob.Handle(id) + "#base64"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text := fmt.Sprint(hidden.Content); !strings.Contains(text, "not among the arguments") {
+		t.Errorf("a handle within a text: result = %s, want a refusal", text)
+	}
+	if gotBody != "" {
 		t.Errorf("the API got %q", gotBody)
 	}
 }

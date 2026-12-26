@@ -443,8 +443,8 @@ An access token lives one hour, a refresh token seven days; every refresh issues
 - **Tokens from before the upgrade.** Tokens issued by a version before v0.6.0 carry no fingerprint. They are refused, and their users sign in once more. The log lines `access token refused` and `refresh refused` then have the `reason` `token from before the password binding, sign in again`. Versions from v0.6.0 on bound such a token to the password in force at its next refresh, so a token kept alive since then has a fingerprint and is not affected.
 - **Ending every session.** Clear the stored tokens while ToolMesh is stopped:
   - **Without Redis:** delete `oauth-state.json` in the data directory (`TOOLMESH_DATA_DIR`). It also holds the registered OAuth clients, so clients register again and every user signs in again.
-  - **With Redis:** delete both the Redis keys `oauth:token:*` and `oauth:refresh:*` (for example `redis-cli --scan --pattern 'oauth:token:*' | xargs -r redis-cli del`, and the same for `oauth:refresh:*`; with the shipped Compose file, run `keydb-cli` inside the `keydb` service) and `oauth-state.json` in the data directory. Clearing only one of them is not enough: at startup ToolMesh copies the tokens from `oauth-state.json` back into Redis, and while running it reads Redis first. The registered clients stay in Redis and are written back to the file.
-- **Revocation.** `POST /revoke` ([RFC 7009](https://www.rfc-editor.org/rfc/rfc7009)) takes `token=<access or refresh token>` and revokes both tokens of the pair. It answers `200` also for an unknown token. Holding a token is enough to revoke it; the metadata advertises the endpoint as `revocation_endpoint`. Because the endpoint takes no credential, it answers one client address (an IPv6 address counts as its /64) at most 60 times a minute; further requests get `429` with `Retry-After`, unless the token is one the instance holds, which is revoked whatever the count. The count lives in Redis when it is connected, and in process memory otherwise and while Redis cannot be reached. A revocation holds through an outage of Redis: when a token is revoked, or a refresh token or authorization code is used, while Redis cannot be reached, ToolMesh notes it in `oauth-state.json`, does not honor the copy Redis kept once Redis answers again, and removes that copy within half a minute, or at the next start. The same holds when ToolMesh was started while Redis did not answer and runs on its file store alone until the next start. Logins, token refreshes and client registrations keep working during the outage: what is written then is kept in `oauth-state.json` and found there afterwards. A Redis that accepts connections but does not answer is left alone for five seconds after a call to it timed out, so a request waits for it once and not for every call it makes. All this covers the tokens an instance holds in its own `oauth-state.json`.
+  - **With Redis:** delete both the Redis keys `oauth:token:*` and `oauth:refresh:*` (for example `redis-cli --scan --pattern 'oauth:token:*' | xargs -r redis-cli del`, and the same for `oauth:refresh:*`; with the shipped Compose file, run `keydb-cli` inside the `keydb` service) and `oauth-state.json` in the data directory. Clearing only one of them is not enough: at startup ToolMesh copies the tokens from `oauth-state.json` back into Redis, and while running it reads Redis first. With several instances, stop all of them and delete the file at each: deleting the keys also deletes the marks of what was revoked, and an instance that keeps its file honors those tokens again. The registered clients stay in Redis and are written back to the file.
+- **Revocation.** `POST /revoke` ([RFC 7009](https://www.rfc-editor.org/rfc/rfc7009)) takes `token=<access or refresh token>` and revokes both tokens of the pair. It answers `200` also for an unknown token. Holding a token is enough to revoke it; the metadata advertises the endpoint as `revocation_endpoint`. Because the endpoint takes no credential, it answers one client address (an IPv6 address counts as its /64) at most 60 times a minute; further requests get `429` with `Retry-After`, unless the token is one the instance holds, which is revoked whatever the count. The count lives in Redis when it is connected, and in process memory otherwise and while Redis cannot be reached. A revocation holds through an outage of Redis: when a token is revoked, or a refresh token or authorization code is used, while Redis cannot be reached, ToolMesh notes it in `oauth-state.json`, does not honor the copy Redis kept once Redis answers again, and removes that copy within half a minute, or at the next start. Logins, token refreshes and client registrations keep working during the outage: what is written then is kept in `oauth-state.json` and copied to Redis within half a minute of Redis answering again. A start during the outage works the same way: ToolMesh runs on its file store, tries Redis every 5 seconds, logs `primary store reached` and uses it from then on. A Redis that accepts connections but does not answer is left alone for five seconds after a call to it timed out, so a request waits for it once and not for every call it makes. All this covers the tokens an instance holds in its own `oauth-state.json`. With **several instances** on one Redis, a token revoked or used at one instance is refused at every other: Redis keeps a mark in its place (a value that starts with `removed:`) for as long as the token would have lived, and an instance that finds it drops its own copy. That takes a Redis that answers and keeps its data: while an instance cannot reach Redis, and after Redis has lost its data, it does not learn what was revoked at another instance and honors its own copy until the token expires. A Redis that is at its `maxmemory` and evicts nothing takes no mark either; the token is removed there without one. All instances have to run a version that knows the marks (see the changelog). An instance that is asked about a token it does not hold while it cannot reach Redis answers `503` with `Retry-After` and `temporarily_unavailable`, at `/revoke` and at `/token`: the client tries again and keeps its token. An access token that has expired names its pair only at the instance that issued it, so a client that signs out later than an hour after its last refresh should send the refresh token.
 
 Registrations are limited to 5 per hour from one client address (an IPv6 address counts as its /64). The counters live in Redis, so the limit holds across replicas. Without Redis they live in process memory and the limit applies per process, which the startup log reports as `dynamic client registration (/register) is rate-limited per process`. When Redis cannot be reached for a check, the count in process memory decides, which includes the registrations this process has seen in the current hour: an outage of Redis neither stops new connections nor lifts the limit. Each such registration is logged at `WARN` as `dcr rate limit: redis unavailable, registrations counted in process memory` with `error` and `remote`.
 
@@ -456,6 +456,7 @@ A registration is refused with `400` when its `client_name` is longer than 256 b
 |----------|---------|-------------|
 | `AUDIT_STORE` | `log` | Audit store: `log` (structured slog output, write-only), `sqlite` (append-only SQLite database in `data/audit.db`, queryable), or both, comma-separated: `log,sqlite` |
 | `AUDIT_RETENTION_DAYS` | `90` | Retention period in days for the sqlite store — entries older than this are automatically deleted |
+| `AUDIT_POLICY_SNAPSHOTS` | `false` | Record a response that a policy changed before and after the change, in full |
 
 With `log,sqlite` every entry goes to both: the log line keeps reaching a
 log pipeline such as Graylog, and the database answers queries, such as
@@ -470,6 +471,40 @@ cannot: for kit grants the approver, the grant id and the kit, and for a
 request the reason and the duration asked for (`ttl_requested`); for a call
 the kits the caller held (`held_kits`), and for a denial the kits that would
 have allowed it (`remedy_kits`).
+
+**What an entry holds.** Only the `sqlite` store keeps the parameters of a
+call; the `log` store writes them only where a policy changed them. The value
+of a parameter whose name says that it is a secret (`password`,
+`client_secret`, `x-api-key`, `access_token` and the like) is `[REDACTED]`,
+also inside objects and lists, and so is the value of a pair such as
+`{"name": "DB_PASSWORD", "value": "..."}`. A text over 4 KiB is cut to its
+start, its size and its SHA-256 digest, and an entry keeps at most 64 KiB of
+the texts in the parameters; of a call that authorization denied and of
+`tell_me_my_rights`, 512 bytes of a text and 4 KiB in all. The calls that a
+composite makes have no entries of their own; when a policy changes their
+parameters, only the log says so.
+
+**When it is written.** The entry of a call is written when the call has ended,
+also when the caller has closed the connection by then or the `execute_code`
+run it belongs to is over. At a shutdown, calls in flight have 10 seconds to
+end; what runs then is canceled and recorded as failed. Give the container more
+than that before it is killed (`stop_grace_period: 20s`, as in
+`docker-compose.yml`). The lines of the `log` store have the level `INFO` and
+are written at every `LOG_LEVEL`. When a store cannot write an entry, the call
+is answered all the same: ToolMesh logs the failure and counts it in
+`toolmesh_audit_write_failures_total` (see [metrics.md](metrics.md)).
+
+**Changes by policies.** When a [policy](#gate-policies) changes the parameters
+or the response, the entry names the policy, the phase and what it changed
+(`params` or `response.content`). The `log` store writes this as a line
+`audit.policy_modification`. Changed parameters are recorded before and after
+the change, redacted and cut as above. Of a changed response the entry has the
+size before and after the change and the SHA-256 digest of what the policy
+left, both of the list of content blocks as JSON. What stood there before is
+not recorded, since it is what a masking policy keeps from being passed on. To
+check a new policy, set `AUDIT_POLICY_SNAPSHOTS=true`: entries then hold both
+texts of a changed response in full (`before` and `after`). The security
+posture summary at startup lists the setting while it is on.
 
 ## Authorization
 
@@ -773,23 +808,36 @@ over a part as over a kit.
 
 **Where grants live.** In Redis when ToolMesh is connected to one
 ([`REDIS_URL`](#redis)): requests and grants survive a restart and are shared
-between instances. Otherwise in process memory: a restart ends all requests
-and grants, and every caller is back to its steady-state rights. A store that
+between instances. Without one (`REDIS_URL=none`, or no `REDIS_URL` and no
+Redis on the same host that answers at the start) in process memory: a restart
+ends all requests and grants, and every caller is back to its steady-state
+rights. Set `REDIS_URL` when you use a Redis on the same host as well: without
+it, a start that does not reach that Redis falls back to process memory, and
+grants made before are in force again after the next start. A store that
 fails is logged and contributes no kits.
 
+When `REDIS_URL` names a Redis that does not answer at the start, kits are not
+available until it does: a request, an approval, a denial and a revocation
+fail, on the approver API with `503`, and nobody holds a kit. Redis may hold
+grants from before, and a revocation that found nothing to revoke would let
+them come back. ToolMesh tries every 5 seconds and logs `Redis reached, kits
+can be requested and granted`.
+
 **Audit.** Every request, approval, denial and revocation is recorded, with
-backend `toolmesh` and the tool `request_grant`, `grant_approve`,
-`grant_deny` or `grant_revoke`. The entry carries the user and caller the
-grant is for, and in its metadata the grant id, kit, duration, expiry and, for
-the approver actions, the approver. An approval records how it was given
-(`approved_with`: `key` or `signature`) and, for part of a kit, the entries
-granted (`part_grants`, `part_tools`). An approval on the approval page also
-records the address, the signature, the statement and its SHA-256
-(`statement_sha256`), so that it can be verified later; a refused signature is
-recorded as an error. A call made while the caller holds kits records them in
-its metadata (`held_kits`, a kit held in part marked `(part)`); when one of
-them covers the tool, `kit_applied` names it and `gate_skipped` the
-pre-execution policies it replaced (see [Gate policies](#gate-policies)).
+backend `toolmesh` and the tool `request_grant`, `grant_approve`, `grant_deny`
+or `grant_revoke`. The entry carries the user and caller the grant is for, and
+in its metadata the grant id, kit, duration, expiry and, for the approver
+actions, the approver. An approval records how it was given (`approved_with`:
+`key` or `signature`) and, for part of a kit, the entries granted
+(`part_grants`, `part_tools`). An approval on the approval page also records
+the address, the signature, the statement and its SHA-256 (`statement_sha256`),
+so that it can be verified later; a refused signature is recorded as an error,
+with the address it came from (`remote`) and the name of the approver it
+claimed to be from (`approver_claimed`). A call made while the caller holds
+kits records them in its metadata (`held_kits`, a kit held in part marked
+`(part)`); when one of them covers the tool, `kit_applied` names it and
+`gate_skipped` the pre-execution policies it replaced (see [Gate
+policies](#gate-policies)).
 
 #### Approver API
 
@@ -841,12 +889,13 @@ no login: approving takes a signature by the key of an approver's address.
   minutes to 24 hours up to the kit's `ttl_max` (24 hours without one);
   "Other" takes whole minutes or hours up to that maximum. A grant may be
   shorter or longer than requested, never longer than the maximum.
-- **The statement.** For these choices ToolMesh writes a statement, plain
-  text that names this ToolMesh, the request and its nonce, the approver and
+- **The statement.** For these choices ToolMesh writes a statement, plain text
+  that names this ToolMesh, the request and its nonce, the approver and
   address, the kit, the entries granted and left out, the duration, whom the
   grant is for and the reason. The page shows it as it is, under "Show the
-  exact text you sign", and it is what is signed. ToolMesh writes it again from the stored request to verify the
-  signature, so nothing the page or the requester adds can change it.
+  exact text you sign", and it is what is signed. ToolMesh writes it again from
+  the stored request to verify the signature, so nothing the page or the
+  requester adds can change it.
 - **Signing.** Paste the private key (WIF or 64 hex characters) and press
   and hold the button to sign in the page; the key stays in the browser and
   only the signature is sent.
@@ -872,7 +921,9 @@ no login: approving takes a signature by the key of an approver's address.
   [login throttling](#login-throttling), with the same source address
   (see [Client address](#client-address)) and in Redis when it is
   connected, but apart from them: refused signatures never use up the login
-  limits.
+  limits. An approval of a request that is not pending answers `404`, counts
+  against no limit and leaves no audit entry, only a log line at `debug`
+  level: it needs no credential, and it changes nothing.
 
 The page loads only its own style sheet and scripts, which are part of the
 ToolMesh binary (Content Security Policy `default-src 'none'`, no other
@@ -1016,6 +1067,12 @@ and reports it in the security-posture summary on every start: every
 authenticated caller may still call every tool. The record stays until you set
 `TOOLMESH_AUTHZ_PRESET` or write a grants file.
 
+An installation that ran with its own OpenFGA server
+(`TOOLMESH_AUTHZ_MODE=external`) had authorization. Versions after 0.7.0
+record that in the data directory (`.authz-bootstrap`), so that a later change
+to the embedded engine is no upgrade. For one that ran up to 0.7.0 only, set
+`TOOLMESH_AUTHZ_PRESET` with the change.
+
 An installation whose callers only ever used API keys and whose audit trail
 goes to the log has neither file. It starts with the
 [default preset](#presets), so callers from `apikeys.yaml` get the rights of
@@ -1066,7 +1123,8 @@ Next to `discover_tools` and `execute_code`, ToolMesh lists the meta-tool
 every call is checked again when it runs.
 
 - Without arguments: per backend, how many tools the caller may call, how
-  many a kit would add, and which kits.
+  many a kit would add, and which kits; for `upload_file` and
+  `create_upload_url`, which belong to no backend, the verdict.
 - `backend: "<name>"`: the verdict for each tool of that backend.
 - `tools: [...]`, the preflight (at most 500 tools): one verdict per tool,
   `allowed`, `escalatable` with the kits that would allow it, or `denied`,
@@ -1099,20 +1157,20 @@ approval link and fingerprint, so that the link can be handed over later), and
 describes these kits with their warnings.
 
 The built-in tools ToolMesh lists (`discover_tools`, `execute_code`,
-`tell_me_my_rights`, and `request_grant` where offered) are
-`allowed` in a preflight: ToolMesh runs them itself, without the authorization
-step and the gate policies, and checks every tool that `execute_code` calls
-when it calls it. The tools of the file broker, `upload_file` and
-`create_upload_url`, are checked like the tools of a backend and get their
-verdict here (see [Rights of the file tools](#rights-of-the-file-tools)). The answer shows only the tools the caller may call or get
-through a kit. For any other name a preflight says `denied` with the reason
-`unknown tool`, both when no tool has the name and when the caller may not see
-the tool, so that it does not tell whether the tool exists.
-Every call is recorded in the audit trail (tool `tell_me_my_rights`, backend
-`toolmesh`): the answer is the first thing an agent that was taken over would
-look up. In external mode there are no kits, so the verdicts are `allowed` and
-`denied`; with authorization disabled, every tool is `allowed` unless a
-policy refuses it.
+`tell_me_my_rights`, and `request_grant` where offered) are `allowed` in a
+preflight: ToolMesh runs them itself, without the authorization step and the
+gate policies, and checks every tool that `execute_code` calls when it calls
+it. The tools of the file broker, `upload_file` and `create_upload_url`, are
+checked like the tools of a backend and get their verdict here (see [Rights of
+the file tools](#rights-of-the-file-tools)). The answer shows only the tools
+the caller may call or get through a kit. For any other name a preflight says
+`denied` with the reason `unknown tool`, both when no tool has the name and
+when the caller may not see the tool, so that it does not tell whether the tool
+exists. Every call is recorded in the audit trail (tool `tell_me_my_rights`,
+backend `toolmesh`): the answer is the first thing an agent that was taken over
+would look up. In external mode there are no kits, so the verdicts are
+`allowed` and `denied`; with authorization disabled, every tool is `allowed`
+unless a policy refuses it.
 
 ## Gate Policies
 
@@ -1145,13 +1203,24 @@ A policy sees one object, `ctx`:
 | `ctx.phase` | `"pre"` or `"post"` |
 | `ctx.tool` | The tool's full name, `<backend>_<tool>`, or `upload_file` or `create_upload_url` |
 | `ctx.toolAccess` | The tool's DADL `access` classification; `""` without one; `write` for `upload_file` and `create_upload_url` |
-| `ctx.params` | The parameters. Changes made in the pre-execution phase reach the backend and are recorded in the audit entry |
+| `ctx.params` | The parameters. Changes made in the pre-execution phase reach the backend, and the audit entry [says so](#audit). A policy that leaves no object there refuses the call |
 | `ctx.user` | The caller: `userId`, `companyId`, `roles`, `plan`, `authenticated`, `callerId`, `callerName`, `callerClass` |
-| `ctx.response` | The result, in the post-execution phase; changes to `content` reach the caller and are recorded. `null` in the pre-execution phase |
+| `ctx.response` | The result, in the post-execution phase; changes to `content` reach the caller and are recorded. An empty array, `null` or a deleted `content` withholds the result; any other value that is no array refuses the call. A failed call has its error text there, and a script gets `api_message` and `provider_code` of the error as the policies left them in it. Changes to the other fields have no effect. `null` in the pre-execution phase |
 | `ctx.kits` | The kits the caller holds, whole or in part, by name; an empty array without any |
 | `ctx.kitCovered` | `true` when one of them covers the tool |
 | `ctx.preflight` | `true` when ToolMesh asks whether a call would pass without making it: for the verdicts of `tell_me_my_rights`, where `ctx.params` is empty, and to name the kits that would lift a refusal. Nothing runs or is recorded, and changes to `ctx.params` are discarded. A policy that requires a parameter should not refuse a preflight for its absence |
 | `ctx.rateLimitExceeded(n)` | Whether the caller made more than `n` calls in the last hour |
+
+What a policy leaves in `ctx` is read like `JSON.stringify` reads it: a
+property that is not enumerable is left out, and so is a block that `delete`
+took out of `content`. A number that is not exact as a float, such as a
+`BigInt` above 2^53 can be, refuses the call; set such a number as a string.
+A call whose policy runs for more than 5 seconds is refused. So is a call or
+result that would take more than about 128 MB as objects of the policy: some
+100,000 lists and objects, 250,000 members of objects or 500,000 numbers in
+lists. Those that take more than 1 MB count together, 128 MB for one user and
+256 MB for all: a further one waits up to 5 seconds and is refused then. The
+text of a result is a single value, however long it is.
 
 Policies load at startup. The log shows one line `loaded policy` per file,
 and a warning for every tool-name literal in a policy that matches no
@@ -1221,7 +1290,7 @@ a kit that covers the tool, which is how `tell_me_my_rights` tells
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `REDIS_URL` | `redis://keydb:6379/0` | KeyDB/Redis connection URL (Docker Compose service name: `keydb`). Also holds kit requests and grants (see [Granting kits](#granting-kits)) |
+| `REDIS_URL` | `redis://keydb:6379/0` | KeyDB/Redis connection URL (Docker Compose service name: `keydb`). Also holds kit requests and grants (see [Granting kits](#granting-kits)). `none` runs ToolMesh without Redis; when the variable is not set, ToolMesh tries `redis://localhost:6379/0` |
 
 ## Credential Store
 
@@ -2039,7 +2108,7 @@ mail addresses would be unreadable.
 | `TOOLMESH_MCP_TIMEOUT` | `120` | Timeout in seconds for a request to a downstream MCP server, from sending it until its answer has been read. The streams on which a server sends notifications are not bound by it. A request that runs into it got no answer from the server, also when ToolMesh asks whether a session still answers (see [Tools that change while ToolMesh runs](#tools-that-change-while-toolmesh-runs)). |
 | `TOOLMESH_EXEC_TIMEOUT` | `120` | Tool execution timeout in seconds — context deadline for a single backend call. Falls back to `TOOLMESH_ACTIVITY_TIMEOUT` if set (backwards compat). It also bounds how long a call keeps the session of an MCP server backend in place that has stopped answering (see [Tools that change while ToolMesh runs](#tools-that-change-while-toolmesh-runs)). |
 | `TOOLMESH_CODE_TIMEOUT` | `120` | Wall-clock budget in seconds for one `execute_code` run. Bounds a whole orchestration of `toolmesh.*` calls, so set it at least as high as the slowest backend timeout times the number of calls chained in one run (e.g. a committee of slow models). |
-| `TOOLMESH_CODE_MAX_CONCURRENT` | `16` | `execute_code` runs in progress at once; `0` for no limit. One user may hold at most half of them, rounded up (8 with the default), so a single caller cannot keep every other user waiting; a run beyond that share is refused at once. A run that finds every slot taken waits up to 10 seconds for one and is then refused with an error result. On a deployment with a single user, that user can run half the limit in parallel; raise the limit there if needed. Must be an integer of `0` or more; anything else stops the server at startup. |
+| `TOOLMESH_CODE_MAX_CONCURRENT` | `16` | `execute_code` runs in progress at once; `0` for no limit. One user may hold at most half of them, rounded up (8 with the default), so a single caller cannot keep every other user waiting; a run beyond that share is refused at once. A run keeps its slot until its answer has been sent, and another run of the same user waits up to 10 seconds for that. A run that finds every slot taken waits up to 10 seconds for one and is then refused with an error result. On a deployment with a single user, that user can run half the limit in parallel; raise the limit there if needed. Must be an integer of `0` or more; anything else stops the server at startup. |
 | `TOOLMESH_CODE_MEMORY_LIMIT` | `512` | Memory in MB that one script run may use: an `execute_code` run, or a call of a composite or unit tool. A run that uses more ends with an error, and the server goes on. Must be an integer of `32` or more; anything else stops the server at startup. |
 
 Increase these for backends that need more time, e.g. browser-based web fetchers processing heavy pages, or `execute_code` runs that fan out across several slow models:
@@ -2050,9 +2119,9 @@ TOOLMESH_EXEC_TIMEOUT=180
 TOOLMESH_CODE_TIMEOUT=600
 ```
 
-Each script runs in a process of its own: an `execute_code` run, and each call of a composite or unit tool. ToolMesh starts its own binary again for it, without the server's environment, so no credential reaches that process; its `toolmesh.*` and `api.*` calls go back to the server and through the same pipeline as a direct call. The process has a memory limit (`TOOLMESH_CODE_MEMORY_LIMIT`) and a small stack, and it is ended one second after the end of the run's time when the script does not stop by then, as inside a long built-in function of the JavaScript engine. A script that passes one of these limits ends with an error of its run, the calls it made are listed, and its slot is free again. The time of a run begins once its process runs; starting the process takes about 30 ms on Linux. ToolMesh starts one such process at startup to check that it can, and logs `script processes cannot be started` when it cannot, such as when `/proc` is missing or its binary lies on a filesystem it may not execute from; tools called directly keep working then. The process bounds memory, stack and time; it runs as the same user as the server, and what keeps a script from files, the network and other processes is the sandbox, which offers none of them. What else bounds a run is the cap of 50 `toolmesh.*` calls, 64 MB of arguments for all calls of a run together (a text argument longer than 4 KB is cut short in the listing of a failed call), a call-stack depth cap and `TOOLMESH_CODE_MAX_CONCURRENT`: parallel `execute_code` runs take at most `TOOLMESH_CODE_MAX_CONCURRENT` times `TOOLMESH_CODE_MEMORY_LIMIT` (16 × 512 MB with the defaults), and a composite or unit tool takes one such process per call in progress. In a container with a memory limit, such as the `mem_limit: 1g` of `docker-compose.yml`, these processes count against that limit; on Linux, when it runs out, the kernel ends a script process before the server, and that run ends with the error that the system ended its process.
+Each script runs in a process of its own: an `execute_code` run, and each call of a composite or unit tool. ToolMesh starts its own binary again for it, without the server's environment, so no credential reaches that process; its `toolmesh.*` and `api.*` calls go back to the server and through the same pipeline as a direct call. The process has a memory limit (`TOOLMESH_CODE_MEMORY_LIMIT`) and a small stack, and it is ended one second after the end of the run's time when the script does not stop by then, as inside a long built-in function of the JavaScript engine. A script that passes one of these limits ends with an error of its run, the calls it made are listed, and its slot is free again. The time of a run begins once its process runs; starting the process takes about 30 ms on Linux. ToolMesh starts one such process at startup to check that it can, and logs `script processes cannot be started` when it cannot, such as when `/proc` is missing or its binary lies on a filesystem it may not execute from; tools called directly keep working then. The process bounds memory, stack and time; it runs as the same user as the server, and what keeps a script from files, the network and other processes is the sandbox, which offers none of them. What else bounds a run is the cap of 50 `toolmesh.*` calls, 10 MB of arguments for one call and 64 MB for all calls of a run together (a text argument longer than 4 KB is cut short in the listing of a failed call), a call-stack depth cap and `TOOLMESH_CODE_MAX_CONCURRENT`: the processes of parallel `execute_code` runs take at most `TOOLMESH_CODE_MAX_CONCURRENT` times `TOOLMESH_CODE_MEMORY_LIMIT` (16 × 512 MB with the defaults), and a composite or unit tool takes one such process per call in progress. The server itself holds, for each run, the arguments or the result of the call in progress and up to 30 MB of results for the listing: at most 10 MB each of failed calls, of read tools and of all others; a result beyond that reaches the script and is listed by its size. In a container with a memory limit, such as the `mem_limit: 1g` of `docker-compose.yml`, these processes count against that limit; on Linux, when it runs out, the kernel ends a script process before the server, and that run ends with the error that the system ended its process.
 
-> Long tool calls no longer trip a "connector isn't responding" error: ToolMesh streams the `tools/call` response over SSE and emits keepalives while the backend works, so the MCP client's idle timer never fires mid-call. The per-request write deadline is also lifted for tool calls, so these timeouts — not the HTTP server's `WriteTimeout` — are the real bound.
+> Long tool calls no longer trip a "connector isn't responding" error: ToolMesh streams the `tools/call` response over SSE and emits keepalives while the backend works, so the MCP client's idle timer never fires mid-call. The per-request write deadline is also lifted for tool calls, so these timeouts — not the HTTP server's `WriteTimeout` — are the real bound. Once the answer is there, the client has a minute to take it, and a second more for each 64 KiB; after that the connection is closed. An `execute_code` run keeps its slot until then. The answers to one user's tool calls and requests for the tool list that have not been read yet may take 64 MB together. A further one waits up to 10 seconds for room, or not at all when as much is waiting already; then its call gets an error that says that the call ran and that its result is left out. Answers of up to 64 KiB do not count.
 
 ## Errors in execute_code
 
@@ -2077,10 +2146,10 @@ A `ToolError` is an `Error` (`e instanceof ToolError` holds, and so does
 | Property | Content |
 |----------|---------|
 | `name` | `"ToolError"` |
-| `message` | What failed, as text. Starts with the call: `toolmesh.<tool> failed: ...`. Cut after 4096 bytes; the response lists the whole error result |
+| `message` | What failed, as text. Starts with the call: `toolmesh.<tool> failed: ...`. Cut after 4096 bytes; the response lists the error result the call returned |
 | `tool` | Canonical name of the tool, `<backend>_<tool>` |
 | `backend` | Name of the backend that owns the tool; empty for a built-in tool such as `request_grant` |
-| `trace_id` | ID of the call in the log and in the audit trail. Empty when the call failed before it was recorded (arguments that could not be coerced) and for a built-in tool other than `create_upload_url` |
+| `trace_id` | ID of the call in the log and in the audit trail. Empty when the call failed before it was recorded (arguments that could not be coerced) and for a built-in tool other than `upload_file` and `create_upload_url` |
 | `code` | What kind of failure it is, see the next table |
 | `http_status` | The status the API answered with. Only for an API's answer |
 | `provider_code` | The API's own error code (`errors.code_path` of the DADL). Only when the API gave one |
@@ -2089,7 +2158,9 @@ A `ToolError` is an `Error` (`e instanceof ToolError` holds, and so does
 | `result` | The content of the error result, when the backend answered the failure with a JSON object or array: for a command over SSH that ended with an exit code, `e.result.exit_code` and `e.result.stdout`; for an MCP server, the JSON it sent with `isError`. Absent otherwise, and for the error status of a REST API, whose message is `api_message`. Not enumerable, so `JSON.stringify(e)` and a returned error leave it out |
 
 A URL in `message`, `api_message` or `provider_code` has lost its query,
-where a credential can sit.
+where a credential can sit. With [output policies](#gate-policies),
+`api_message` and `provider_code` say what the policies left of them in the
+error text, and are missing when a policy rewrote the text around them.
 
 | `code` | Failure |
 |--------|---------|
@@ -2128,10 +2199,19 @@ Three things end a script whatever it catches: a call refused for a missing
 [hint proof](#backend-hints), the time limit of the run
 (`TOOLMESH_CODE_TIMEOUT`) and the limit of 50 calls.
 
+A run answers at most 10 MB. A return value that takes more as JSON fails the
+run. Of the calls listed next to it, or without a return value, those that no
+longer fit appear without their result, with its size (`resultBytes`) and a
+`notice`, and a failed one without its arguments when these do not fit
+either. The script itself gets every result in full.
+
 `toolmesh.discover()` and `toolmesh.describe()` reach no backend and do not
-count as calls. A script may call them 100 times together. The query of
-`toolmesh.discover()` and of `discover_tools` has at most 500 bytes, the
-`pattern` of `discover_tools` at most 4096.
+count as calls. A script may call them 100 times together; one more ends the
+run. The query of `toolmesh.discover()` and of `discover_tools` has at most 500
+bytes, the `pattern` of `discover_tools` too, and a pattern that is expensive
+to match, by large repeat counts such as `.{0,1000}`, is refused. A user runs
+two searches of `discover_tools` at a time; a further one waits up to 5 seconds
+and is then refused.
 
 In the response every failed call is listed with its arguments (`params`,
 secrets redacted) and with `toolError`, an object with the properties above
@@ -2198,7 +2278,7 @@ The two quota limits must be plain integers of bytes, `0` or more, and the file 
 
 `upload_file` requests a URL that the caller chooses, and both it and `create_upload_url` store a file. They therefore go through the same steps as the tools of a backend: [authorization](#authorization), the [gate policies](#gate-policies) in both phases, and the audit trail.
 
-- **Grants.** Both count as `access: write` and belong to no backend. A caller with `all_tools`, with `access: [write]` or with the tool by name may call them; a grant on `backends` does not cover them. With the preset `team`, plan `free` may not. `tools/list` shows them only to callers who may call them. To give them to everyone:
+- **Grants.** Both count as `access: write` and belong to no backend. A caller with `all_tools`, with `access: [write]` or with the tool by name may call them; a grant on `backends` does not cover them. With the preset `team`, plan `free` may not. `tools/list` shows them only to callers who may call them. `tell_me_my_rights` names the kits that would add them. To give them to everyone:
 
   ```yaml
   grants:
@@ -2207,9 +2287,10 @@ The two quota limits must be plain integers of bytes, `0` or more, and the file 
   ```
 
   With an own OpenFGA server (`TOOLMESH_AUTHZ_MODE=external`) the store needs `can_execute` on `tool:upload_file` and `tool:create_upload_url`.
-- **Policies.** `ctx.tool` is `upload_file` or `create_upload_url` and `ctx.toolAccess` is `write`. `ctx.params.url` is the whole URL, so a policy can limit the hosts `upload_file` may reach:
+- **Policies.** `ctx.tool` is `upload_file` or `create_upload_url` and `ctx.toolAccess` is `write`. `ctx.params.url` is the whole URL, so a policy can limit the hosts `upload_file` may reach. When a server answers with a redirect, the policies are asked again with the URL it leads to, and a policy that refuses the call or changes any of its parameters ends it. A kit that covers `upload_file` replaces the policies as for any tool; the directive in the first line keeps this one in force:
 
   ```javascript
+  // toolmesh: enforce-with-kit
   if (ctx.phase === "pre" && ctx.tool === "upload_file" && ctx.params.url) {
     if (!/^https:\/\/([a-z0-9-]+\.)*example\.com\//i.test(ctx.params.url)) {
       throw "upload_file may only fetch from example.com";
@@ -2217,17 +2298,17 @@ The two quota limits must be plain integers of bytes, `0` or more, and the file 
   }
   ```
 
-- **Audit.** Every call has an entry, also one that was refused or whose fetch failed, with `toolmesh` as the backend. For `upload_file` the metadata names the host of the URL (`url_host`), and the URL is recorded without userinfo, query and fragment, which often carry a credential.
+- **Audit.** Every call has an entry, also one that was refused or whose fetch failed, with `toolmesh` as the backend. For `upload_file` the metadata names the host of the URL (`url_host`) and those that redirects led to (`redirect_hosts`), and the URL is recorded without userinfo, query and fragment, which often carry a credential.
 - **`POST /files/upload`** is no tool: every authenticated caller may store a file of its own there, within the quota. ToolMesh requests nothing for it.
 
 ### File handles in tool arguments
 
-A file in the broker is named by its handle, `tm-blob://<id>`. A `file_url` parameter takes the bare handle and gets the file streamed. Any other string of an argument that is as a whole a handle with a format is replaced: `#base64` by the Base64 text of the file, `#dataurl` by a `data:` URL, `#url` by the download URL.
+A file in the broker is named by its handle, `tm-blob://<id>`. A `file_url` parameter takes the bare handle and gets the file streamed. In the arguments of REST tools, composites and units, any other string that is as a whole a handle with a format is replaced: `#base64` by the Base64 text of the file, `#dataurl` by a `data:` URL with the media type of the file, `#url` by the download URL. The tools of MCP and SSH backends get a handle as it is written.
 
-- **What policies and the audit trail see.** The value is put in before the argument check and the [pre-execution gate](#gate-policies), so that they, the audit entry and the API get the same value, as they would if the caller had written it out. That holds for values of up to 4 KiB. For a longer one the policy and the audit entry see the handle with the size and the SHA-256 of the file: `tm-blob://<id>#base64;size=<bytes>;sha256=<hex>`. The request then carries exactly the file with this digest, or the call fails. A policy that must not let content pass unseen can refuse a value that starts with `tm-blob://`.
-- **Composites and units.** Their arguments are resolved the same way before their own gate check, except that a bare handle stays, since the script may pass it on to a `file_url` parameter.
+- **What policies and the audit trail see.** The value is put in before the argument check and the [pre-execution gate](#gate-policies), so that they, the audit entry and the API get the same value, as they would if the caller had written it out. That holds for `#base64` and `#dataurl` with values of up to 4 KiB, 256 KiB per call. For a longer one, and for every `#url`, the policy and the audit entry see the handle with the size and the SHA-256 of the file: `tm-blob://<id>#base64;size=<bytes>;sha256=<hex>`, for `#dataurl` followed by `;type=<media type>`. The request then carries exactly the file with this digest, or the call fails. A policy that must not let content pass unseen can refuse a value that starts with `tm-blob://`. The [DADL specification](https://dadl.ai/spec) v0.2 describes this differently in sections 6.2.4 and 6.2.5, where policies see the handle alone and the formats work in every parameter; what stands here is what ToolMesh does.
+- **Composites and units.** Their arguments are resolved the same way before their own gate check, except that a bare handle stays, since the script may pass it on to a `file_url` parameter. Their script therefore gets a longer value as the handle with size and digest, and the call it passes the handle to sends the content; that includes the tool of an MCP server in a unit. A script may send the files its arguments name, each with a handle as a value of its own, and those stored since it started, also through a composite it calls. A handle it takes out of a longer text is refused. A bare handle among the arguments names its file in every form, so a policy on what a composite or unit sends has to look at it as well.
 - **Only in the request body.** `#base64` and `#dataurl` are for body parameters. In a path, query or header parameter they fail the call; pass the value itself there. `#url` works in any parameter.
-- **Limits.** A file put in with `#base64` or `#dataurl` may have up to 10 MB. All handles of one call together may expand to 50 MB, or to the tool's `max_body_size` if that is smaller; a handle that occurs several times counts each time. The call is refused by the sizes, before a file is read.
+- **Limits.** A file put in with `#base64` or `#dataurl` may have up to 10 MB. All handles of one call together may expand to 50 MB, or to the tool's `max_body_size` if that is smaller; a handle that occurs several times counts each time. The call is refused by the sizes, before a file is read. Such a value stays in memory several times over until the API has answered, so the calls of one user may hold 50 MB of them at a time and those of all users 100 MB: a further one waits, and fails with a timeout when its time is up. A call whose handles expand to 1 MiB or less does not wait. For large files use `#url` or a `file_url` parameter, which do not count here. A tool that sends `multipart/form-data` has the file of a `file_url` parameter in memory during the call; the requests that carry files may take 100 MB for one user and 200 MB for all users together, and a further one waits in the same way. A file whose size its host does not say counts with the tool's `max_body_size`. While a call waits, the connection to the host of the file stays open; when the host closes it, the call fails and says that it had waited.
 
 ### Upload URLs
 
@@ -2375,7 +2456,11 @@ Two tools can also share a name in `execute_code`, where a script calls a tool a
 
 The rule holds as well when an MCP server adds a tool while ToolMesh runs. Where the MCP backend has the longer name, the tool it adds takes the name from the other backend's tool, and a script that used the name reaches the added tool from then on, given the rights for it. The warning shows when that happens; `include_tools` keeps an MCP backend from adding tools at all.
 
-A backend that returns its tool list in pages is read to the end of the list, for at most 100 pages. A backend that returns a cursor even then is cut off there, with the warning `tool list cut off`.
+A backend that returns its tool list in pages is read to the end of the list, for at most 100 pages. A backend that returns a cursor even then is cut off there, with the warning `tool list cut off`. So is a list of more than 5000 tools, 16 MiB or about a million JSON values, where a page counts also with what is not kept of it, such as its metadata: the backend keeps the tools up to that point. A tool that takes more than 256 KiB as JSON, or whose name is longer than 256 bytes, is left out, with the warning `tools left out for their size`, which is repeated only when other tools are left out.
+
+An answer of an MCP backend may have up to 16 MiB, after unpacking where it is compressed, and about a million JSON values (1048576), since a small value such as an empty list takes many times the memory of its text. One with more values fails its call with `the answer of the backend has more than 1048576 JSON values`; a notification with more is ignored, or fails the call on whose stream it comes. Over Streamable HTTP, a larger one, as JSON or as an event of a stream, fails its call with `the answer of the backend is larger than 16 MB`, and the session stays. Over HTTP+SSE (a `url` that ends in `/sse`) and `stdio`, where all answers come over one connection, and on the stream of notifications, a larger message ends the session, and the backend is connected again. Over these connections a message whose JSON is nested deeper than 1000 levels, or is no JSON-RPC message, ends the session too.
+
+A call that the server refuses with an HTTP status, for example `413` for an argument larger than the server takes, fails with `the backend answered the call with HTTP status 413 Request Entity Too Large`, or over Streamable HTTP with the JSON-RPC error the refusal carries. One that it answers over Streamable HTTP with something that is no JSON-RPC message, such as a login page, fails with `the backend answered the call with something that is no JSON-RPC message`. One whose answer breaks off, and whose rest the server refuses or does not send, fails as well. None of them ends the session that all callers of the backend share. ToolMesh asks the backend within 5 seconds after such a call, with a `ping` and for its tool list, and connects it again when the server refuses both, with whatever status. `429` does not count: a server that has too many requests to answer keeps its session. So does one that refuses the `ping` alone. A server of revision `2026-07-28` has no `ping`, and no session to be replaced; ToolMesh reads its tool list.
 
 #### Tools that change while ToolMesh runs
 
@@ -2383,8 +2468,8 @@ An MCP server can add and remove tools while it runs, and come back from a resta
 
 - **When the backend says so.** A backend that sends `notifications/tools/list_changed` has its list read again at once. A backend that sends many of them is read once every 5 seconds at most.
 - **At an interval.** The list of every connected backend is read again every 60 seconds, because not every change is announced: a server may send no notification, the stream a notification arrives on may be down, and a server of revision 2026-07-28 that was restarted answers the next request like the one before. The stream of such a server is not opened again once it has ended; from then on its changes are found by this reading.
-- **After the connection was lost.** A backend whose session has ended is connected again in the background, and its list is read over the new session. That happens at once for a session that had lasted a minute, and at the growing intervals below for a backend whose sessions end sooner. A call that finds the connection closed connects the backend itself and is sent once more, as before. A call that was running when the session ended is not sent again: the backend may have run it.
-- **When a session stops answering.** Before each reading, ToolMesh asks the session of an HTTP backend with a `ping` whether it still answers. A session that answers neither the ping nor the reading that follows, 10 seconds each, is replaced: calls no longer go to it, the calls running on it are left to finish, and once it is closed the backend is connected again. Until then a call to the backend fails at once as not connected. The log line `backend did not answer on its session, connecting it again once that session is closed` names the backend. Any answer keeps the session, an error included, and so does the answer to a call on it. Only what the server sends counts: a ping or a call that runs into `TOOLMESH_MCP_TIMEOUT` got no answer, and neither did a call that fails because the connection does. A call that ran on the session when it fell silent keeps it until the call has returned, at most until the call's deadline (`TOOLMESH_EXEC_TIMEOUT`), and the session is asked again as soon as those calls have returned, also when the periodic reading is off: a server that handles one request at a time says nothing while it works on a call, and the calls that come meanwhile wait for it as they would otherwise. Calls that come after it fell silent do not keep it. A backend that leaves pings unanswered and answers the reading keeps its session; the log line `backend did not answer a ping but answered the reading of its tool list` names it once. From then on its reading after a ping without an answer gets 60 seconds instead of 10, and so does that of a backend whose session was replaced before it had answered any ping, until one of its sessions does: a server that ignores pings and takes longer than 10 seconds for its tool list loses its session once at most. A session can stop answering without ending when a server serves all of its sessions over one connection: such a server answers only the session opened last, and no session at all once one of them has been closed. A reload of `backends.yaml` opens the new session before it closes the old one; once it has closed sessions, the old ones or, when it is refused, those it opened itself, the sessions in use are asked at once, and so is the session of a backend when another session of it has ended. A server of revision 2026-07-28 is not asked, it keeps no session, and neither is a `stdio` backend, which is a process of its own for every session.
+- **After the connection was lost.** A backend whose session has ended is connected again in the background, and its list is read over the new session. That happens at once for a session that had lasted a minute, and at the growing intervals below for a backend whose sessions end sooner. A call that finds the session closed connects the backend itself and is sent over the new session, and so is a call the server answers with `404` when it answers a `ping` over the same session with `404` too, because it no longer knows the session, for example after a restart. A call that was running when the session ended, or whose connection broke, is not sent again: the backend may have run it. An error the backend sends, whatever its text or code, neither replaces the session nor repeats the call.
+- **When a session stops answering.** Before each reading, ToolMesh asks the session of an HTTP backend with a `ping` whether it still answers. A session that answers neither the ping nor the reading that follows, 10 seconds each, is replaced: calls no longer go to it, the calls running on it are left to finish, and once it is closed the backend is connected again. Until then a call to the backend fails at once as not connected. The log line `backend did not answer on its session, connecting it again once that session is closed` names the backend. Any answer keeps the session, an error included, and so does the answer to a call on it; only a server that refuses the ping and the reading with an HTTP status is connected again, as described above. Only what the server sends counts: a ping or a call that runs into `TOOLMESH_MCP_TIMEOUT` got no answer, and neither did a call that fails because the connection does. A call that ran on the session when it fell silent keeps it until the call has returned, at most until the call's deadline (`TOOLMESH_EXEC_TIMEOUT`), and the session is asked again as soon as those calls have returned, also when the periodic reading is off: a server that handles one request at a time says nothing while it works on a call, and the calls that come meanwhile wait for it as they would otherwise. Calls that come after it fell silent do not keep it. A backend that leaves pings unanswered and answers the reading keeps its session; the log line `backend did not answer a ping but answered the reading of its tool list` names it once. From then on its reading after a ping without an answer gets 60 seconds instead of 10, and so does that of a backend whose session was replaced before it had answered any ping, until one of its sessions does: a server that ignores pings and takes longer than 10 seconds for its tool list loses its session once at most. A session can stop answering without ending when a server serves all of its sessions over one connection: such a server answers only the session opened last, and no session at all once one of them has been closed. A reload of `backends.yaml` opens the new session before it closes the old one; once it has closed sessions, the old ones or, when it is refused, those it opened itself, the sessions in use are asked at once, and so is the session of a backend when another session of it has ended. A server of revision 2026-07-28 is not asked, it keeps no session, and neither is a `stdio` backend, which is a process of its own for every session.
 - **When the backend was down.** A backend that cannot be connected when ToolMesh starts, or when `backends.yaml` is loaded again, is tried again after 5 seconds and then at doubling intervals of up to 5 minutes. The log line `backend is not connected, trying again later` names the backend, the error and the wait. A call to a backend that is not connected fails at once, and has the next attempt made within 5 seconds.
 
 | Variable | Default | Description |
@@ -2395,7 +2480,7 @@ A changed list shows in `discover_tools`, in `execute_code` and, for tools under
 
 A reading that finds another list is logged as `backend tool list changed`, with the names of the tools `added`, `removed` and `changed`, at most 20 names each. A tool counts as changed when it keeps its name and gets another description, another input schema or, with `trust_annotations`, other hints. A reading that finds the list as it was logs nothing. While a backend is slow to answer, calls to the other backends and to its own tools go on.
 
-A backend of revision 2026-07-28 that returns its tool list in pages gets a new session after 1000 pages read with a cursor, logged as `replacing the session of backend`. The SDK ToolMesh uses keeps every such page for as long as a session lasts. Calls that are running on the old session finish there.
+A backend of revision 2026-07-28 that returns its tool list in pages gets a new session after 1000 pages read with a cursor, or 64 MiB or about four million JSON values of them, logged as `replacing the session of backend`. The SDK ToolMesh uses keeps every such page for as long as a session lasts. Calls that are running on the old session finish there.
 
 What this means for a configuration:
 
@@ -2552,7 +2637,7 @@ These rules apply to every REST backend, whatever its `backends.yaml` options:
 - **Path parameters.** A path parameter value fills one path segment. Where its placeholder is a whole segment, with `/` before it and `/`, `?` or the end of the path after it (`/interface/ethernet/{id}`), what RFC 3986 allows in a segment is sent as it is: letters, digits, `-` `.` `_` `~`, `!` `$` `&` `'` `(` `)` `*` `+` `,` `=`, `:` and `@`. Everything else is percent-encoded, `/`, `?`, `#`, `%`, `;`, white space and every byte outside ASCII among it. An ID such as `*3D`, as the RouterOS REST API hands them out, thus reaches the API as `*3D`, and a value that is already percent-encoded is encoded once more: `%2A` is sent as `%252A`. Where the placeholder shares its segment with other text of the tool path (`{id}.json`, `Orders(Id='{id}')`), `!` `'` `(` `)` `*` `,` are encoded as well (`%2A3D.json`): the tool path can give them a meaning there, and a value with `'` and `,` sent as it is could close the quote and add a key of its own. A backend with `auth.type: sigv4` sends the path in the encoding its signature covers, with these characters encoded wherever they stand. The values `.` and `..` are refused, also with white space around them or with `+` there, which a server that form-decodes its path reads as a space, and so is a value with such a part between two `/` (`../admin`). A value with `/` is refused when a part of it is empty, at either end or between two `/` (`/`, `a/`, `a//b`): a proxy that decodes `%2F` and merges slashes would read `/projects/%2F` as `/projects/`, the collection instead of one object. A value that contains a control character, `;` or a backslash is refused as well: a server or proxy can cut a `;` suffix off a path segment or read a backslash as `/`, and would then see `..;` or a `..` followed by a backslash as a dot segment. The same rules apply to the value once percent-decoded, since a proxy that forwards the decoded path to a server that decodes it again reads `%2e%2e` as `..`: `%2e%2e`, `a%2F..%2Fb`, `%2F` and `..%3B` are refused. They are checked through four rounds of decoding, and a value that still holds escapes after the fourth is refused. An object whose name holds such text, such as an S3 key `report%3Bfinal.pdf`, cannot be addressed through ToolMesh. Only the `%XX` escapes are decoded for this check, not decodings of single servers such as `%u002e`. A joined URL that leaves the scheme, host or path prefix of `base_url` is refused before any request is sent, as is a tool path that does not parse. Only a DADL tool path that is itself an absolute `http(s)` URL with a host addresses another host, and parameter values cannot make a relative path into one: a call whose values would turn a path such as `{a}//{b}/x` into a URL is refused. The scheme, host and port of an absolute tool path must not contain a `{placeholder}`, which `lint-dadl` and the loader refuse. They also refuse a `{placeholder}` after a `?` or `#` in a tool path (`/search?q={q}`): a path parameter is escaped as a path segment, which leaves `&` and `=` as they are, so its value could add query parameters. Declare such a parameter with `in: query`. A `/` in a value is sent encoded (`%2F`) and stays one path segment, as `group%2Fproject` needs. A proxy in front of the API that decodes `%2F` still turns such a value into two segments, which the API may route to another resource, so such a proxy should not decode it; the rules above only keep it from turning a value into a step up the path or an empty segment.
 - **Parameter types.** Arguments are checked against the declared DADL types before the [pre-execution gate](#gate-policies) runs: `boolean` takes only `true` or `false`, `integer` a whole number or a string of decimal digits with an optional sign, `number` a number or a plain decimal string, `array` and `object` their JSON forms, `string` a string, number or boolean but no array or object. The file types are passed as given, except that a query parameter takes an array only when it is declared `array` (see [Array query parameters](#array-query-parameters)). A mismatch is answered with an `invalid_input` error and never reaches the gate or the API. Accepted numeric strings become numbers (an integer beyond 2^53 stays a string), a number or boolean for a `string` parameter becomes the text the request carries (`42` becomes `"42"`, also in a JSON body), and declared defaults are filled in before the gate, in the same form as a value the caller sends (the default `"5"` of an `integer` parameter becomes `5`), so the gate and the API see the same values. For this to hold for every parameter, a DADL is refused when it is parsed if a parameter of a tool or composite has no `type` or one other than `string`, `integer`, `number`, `boolean`, `array`, `object` and `file_url` (the types of the DADL schema), or a `default` that does not fit its type, such as `"false"` for a `boolean`, or the array default of a query parameter that could not go out as a caller's array would (see [Array query parameters](#array-query-parameters)).
 - **Error texts.** A transport error names only scheme and host of the request URL, never its path or query, which can hold a query-injected credential; this includes OAuth2 token and session login requests. The text of an error result has userinfo, query and fragment removed from every URL in it. The audit log and the tool result see the same reduced form.
-- **Credentials an API quotes back.** An API may repeat what it was sent, for example in a link it builds from the request URL, in an error page or in an answer that echoes the request headers. ToolMesh replaces the credentials it sent with a call by `[REDACTED]` in the result, the error text and the metadata, for every `auth.type` and every status: keys, tokens and passwords, the token or cookie of a session login, and the secrets of the login or token request, as sent and as JSON, HTML or a URL escapes them. Not searched for are a credential shorter than 8 bytes, a cookie shorter than 16, a user name next to a password, and an extracted value whose name or header names an identity (`userId`, `X-User-Id`, `username`, `email`). A file that a tool with `response.binary` downloads is stored as the API sent it.
+- **Credentials an API quotes back.** An API may repeat what it was sent, for example in a link it builds from the request URL, in an error page or in an answer that echoes the request headers. ToolMesh replaces the credentials it sent with a call by `[REDACTED]` in the result, the error text and the metadata, for every `auth.type` and every status: keys, tokens and passwords, the token or cookie of a session login, and the secrets of the login or token request, as sent and as JSON, HTML or a URL escapes them. Of a header with several parts, such as `Basic <pair>`, `<user> <secret>` or `Token token="<secret>"`, each secret part counts too. The key an MCP server gets (`api_key_env`) is replaced the same way in its answers, its tool descriptions and what the log says of them; the lines of `LOG_LEVEL=debug` may show it. Not searched for are a credential shorter than 8 bytes, a cookie shorter than 16 or with the name of a setting or a user (`timezone`, `last_page`, `username`), more than 16 cookies of a call (those with the name of a secret and those sent last come first), a user name next to a password, and a login field or extracted value whose name says who or where somebody is and not what proves it (`userId`, `X-User-Id`, `username`, `shop_login`, `database`). The name of the login field decides before that of the credential. Every place where the text of a credential stands is replaced, also where it is an ordinary word of the answer: use a generated password, not a word or a name. In a JSON answer a number that is a credential becomes the string `"[REDACTED]"`. A file that a tool with `response.binary` downloads is stored as the API sent it.
 - **Private addresses.** With `allow_private_url: false` a backend may not resolve to loopback, private, link-local, carrier-grade NAT (`100.64.0.0/10`), documentation, benchmarking (`198.18.0.0/15`), multicast or reserved addresses, nor to a NAT64 (`64:ff9b::/96`), 6to4 or IPv4-compatible (`::/96`) address embedding one of them, nor to site-local `fec0::/10`. `allow_private_url` defaults to `true` for backends in `backends.yaml`, since the operator configures their URLs. It covers only the destinations the configuration names: the host and port of `base_url` (or the `backends.yaml` `url`), of `token_url` and of absolute tool paths. Any other destination, such as the target of a redirect, must resolve to a public address, checked when the connection is made. The redirect and credential rules above hold either way.
 
 ### REST backend options
@@ -2604,7 +2689,7 @@ Binary responses (`response.type: file_url` or a binary content type) have a lim
 A DADL shapes a response with `response.result_path` and `response.transform` before it is returned (DADL spec §9). How a failure there ends depends on its kind:
 
 - **The expression is invalid.** A `result_path` or a jq `transform` that cannot be parsed or compiled — a syntax error, a jq keyword such as `label` as a function name, a function jq does not have — fails on every response. ToolMesh reports it when the DADL is loaded, with an `ERROR` line `invalid response expression in DADL` that names the backend and the tool (or `defaults`); the backend still loads. A call of such a tool fails with the error code `invalid_transform` and the status the API answered with. The request has been carried out by then; the message says so, so that a write is not repeated because of the error. The DADL needs fixing.
-- **The response does not fit the pipeline.** A `result_path` that the response does not contain, a body that is not JSON, an answer that cannot be converted from XML (`response.format: xml`, see [XML responses](#xml-responses)), or a jq error on the data passes the body on as the API sent it, with a `WARN` line `response transformation error` naming backend and tool. DADLs rely on this: a backend-wide `result_path: "$.results"` unwraps the lists of an API and leaves its single objects, which have no such field, as they are, and a backend-wide pipeline meets the plain text of an endpoint that does not answer in JSON. On a tool with `response.redact` the body is never passed on unshaped; the call fails instead.
+- **The response does not fit the pipeline.** A `result_path` that the response does not contain, a body that is not JSON, an answer that cannot be converted from XML (`response.format: xml`, see [XML responses](#xml-responses)), or a jq error on the data passes the body on as the API sent it, the [credentials it quotes](#requests-to-rest-backends) aside, with a `WARN` line `response transformation error` naming backend and tool. DADLs rely on this: a backend-wide `result_path: "$.results"` unwraps the lists of an API and leaves its single objects, which have no such field, as they are, and a backend-wide pipeline meets the plain text of an endpoint that does not answer in JSON. On a tool with `response.redact` the body is never passed on unshaped; the call fails instead.
 - **The body is empty.** A write answered without content passes through; there is nothing to shape, and nothing is logged.
 
 ### XML responses
@@ -2645,7 +2730,7 @@ The answer `<ListBucketResult><Name>example-bucket</Name><IsTruncated>false</IsT
 
 - **Mapping.** The answer becomes an object with one member, named after the root element. An element with neither attributes nor child elements becomes a string: its text, with entities decoded and white space kept; an empty element is `""`. Any other element becomes an object: its attributes are members named `@` and the attribute's name, its child elements members named by theirs, and its text, if there is more than white space, the member `#text`. Text around child elements (mixed content) is joined as it stands into `#text`, so its place between the elements is lost. Namespaces are dropped: names are local names (`s3:Key` is `Key`), `xmlns` declarations are not attributes, and of two attributes with the same local name the first is kept. Values stay strings, `<Size>12</Size>` is `"12"` and `<IsTruncated>false</IsTruncated>` is `"false"`; a transform converts them (`tonumber`, `== "true"`). Comments and processing instructions are skipped. Keys come out sorted, not in document order.
 - **Lists.** Child elements with the same name become an array, in document order. Whether an element is an array then depends on how often it occurs: a listing with one object would have `Contents` as an object, one with two as an array. `xml_arrays` names the elements that are always arrays, also when they occur once: `Contents` and `CommonPrefixes` for S3, `member` for the lists of IAM and STS. An element that does not occur is absent, not an empty array; write `.Contents[]?` or `(.Contents // [])` in a transform. The names in `xml_arrays` are local names and apply at any depth, the root element included.
-- **Errors.** Error answers are read as XML too, so `errors.message_path` and `errors.code_path` apply to their JSON form: `$.Error.Message` and `$.Error.Code` for S3, `$.ErrorResponse.Error.Message` and `$.ErrorResponse.Error.Code` for IAM and STS. `errors.format` decides: `xml` reads the error answers as XML whatever the tool's `response.format`, `json` and `text` do not, and without it the error answers follow `response.format`. With `errors.format: xml` under `defaults`, as above, the error answers of a tool with `format: json`, such as S3 `GetObject`, are read as XML too. An error answer that is not XML, such as the HTML page of a proxy, is read as before. With [`auth.type: sigv4`](#aws-signature-version-4), the session token is searched for in an XML error answer also after the conversion, which decodes character references and joins text that CDATA sections, comments or child elements split; if it turns up there, the converted answer with the token replaced takes the place of the XML. The tool's `redact` paths are applied to that form at once, by the rules under Redaction below, so that an error message or error text that quotes it shows nothing the tool redacts; on a tool with `result_path` or `transform`, whose paths name places in the shaped result, the whole answer becomes `[REDACTED]`, and `errors.message_path` and `errors.code_path` find nothing in it, so the error carries the status without the API's message and code. A streamed `binary` or `file_url` tool (`streaming: true`, `stream_handling: collect`) reads at most 64 KiB of an error answer. An error answer longer than that, or one whose read breaks off, is not read whole and cannot be converted, so the token could not be searched for in its decoded form: when a session token was sent, the error text leaves out any such answer of a tool whose error answers are read as XML, the HTML page of a proxy as well as an XML answer.
+- **Errors.** Error answers are read as XML too, so `errors.message_path` and `errors.code_path` apply to their JSON form: `$.Error.Message` and `$.Error.Code` for S3, `$.ErrorResponse.Error.Message` and `$.ErrorResponse.Error.Code` for IAM and STS. `errors.format` decides: `xml` reads the error answers as XML whatever the tool's `response.format`, `json` and `text` do not, and without it the error answers follow `response.format`. With `errors.format: xml` under `defaults`, as above, the error answers of a tool with `format: json`, such as S3 `GetObject`, are read as XML too. An error answer that is not XML, such as the HTML page of a proxy, is read as before. The credentials sent with the call are searched for in an XML error answer also after the conversion, which joins text that CDATA sections, comments or child elements split; if one turns up there, the converted answer with the credential replaced takes the place of the XML. The tool's `redact` paths are applied to that form at once, by the rules under Redaction below, so that an error message or error text that quotes it shows nothing the tool redacts; on a tool with `result_path` or `transform`, whose paths name places in the shaped result, the whole answer becomes `[REDACTED]`, and `errors.message_path` and `errors.code_path` find nothing in it, so the error carries the status without the API's message and code. A streamed `binary` or `file_url` tool (`streaming: true`, `stream_handling: collect`) reads at most 64 KiB of an error answer. An error answer longer than that, or one whose read breaks off, is not read whole and cannot be converted, so a credential could not be searched for in its decoded form: when the call sent one, the error text leaves out any such answer of a tool whose error answers are read as XML, the HTML page of a proxy as well as an XML answer.
 - **Redaction.** `response.redact` paths are written against the converted answer (after `result_path` and `transform`, as always): `$.GetSessionTokenResponse.GetSessionTokenResult.Credentials.SecretAccessKey`. Since an element is an array only when it repeats, a redact path of a tool with `format: xml` matches the same elements however often an element occurs: a name that meets an array applies to each of its items; `[0]` and `[-1]` take an element that occurs once as a list of one; and `[*]` and `.*` select each occurrence of an element and each child of an occurrence, what `[*]` selects in a list and what `.*` selects in a single element. This holds after a name (`$.R.Keys.Key[*].Secret`, `$.R.Keys.Key.*.Secret`) and at the start of a path that follows `result_path` (`$[*].Secret`, `$[0].Secret`). Likewise `#text` also matches an element without attributes and child elements, which is a plain string, and a name with a dot, which XML allows, is written with its dot: `$.R.Secret.Key` matches `<Secret.Key>` as well as `<Secret><Key>`. A path can only match more this way, never less: `$.R.*` redacts `R` as a whole. If an answer cannot be converted, a tool with `redact` fails instead of passing the XML on; the error names the rule the answer breaks, and the line for a syntax error, but quotes nothing of the answer. A tool whose own response block is `binary` or `type: file_url` stores its answer without the pipeline, so a `redact` list under `defaults.response` could not reach it; a DADL with that combination is refused when it is parsed, as one with both in the same block already was.
 - **`result_path` and `transform`.** `result_path` reaches elements by the same rules, so what it selects does not depend on how often an element occurs either, with one difference: `[*]` and `.*` select only the occurrences of an element, the items of a list or the element itself when it occurs once, never its children, whose names a redact path after it needs. `$.R.Keys.Key[*]` is a list of `Key` elements however many there are, also of one; `$.R.Keys.Key.Id` is the one `Id`, or the list of them when `Key` repeats. So `$.*` does not unwrap the root element; name it instead. A name with a dot cannot be written in `result_path`; select its parent, or use a transform (`.R["Secret.Key"]`). A `transform` is not held to these rules: jq sees the converted answer as it is, and iterating an element that occurs once (`.Key[]`, `map(...)`) yields the values of its children without their names, where several elements yield objects, and a redact path after the transform no longer finds the secret among those values. On a tool with `redact`, list every element its transform iterates in `xml_arrays`.
 - **Defaults.** `format` and `xml_arrays` describe the API, not a single tool, so a tool with a `response` block of its own still takes them from `defaults.response`, unlike the other keys of the block: the tool's `format` wins over the default one, and the `xml_arrays` of both add up. `format: json` on a tool turns the conversion off for it, for example for S3 `GetObject`, whose answer is the object itself. A `binary` or `file_url` tool stores its answer as it is; only its error answers are read as XML.
@@ -2748,7 +2833,7 @@ backend:
 ```
 
 - **What happens.** ToolMesh signs each request with AWS Signature Version 4 (`AWS4-HMAC-SHA256`) for `region` and `service`, the signing name of the API (`s3`, `iam`, `sts`, ...). It sets `X-Amz-Date`, `X-Amz-Content-Sha256` (the hash of the body, which S3 and the IAM API of some S3-compatible stores require) and `Authorization`, with a session token also `X-Amz-Security-Token`. The signature covers method, path, query, the headers of the request, the idempotency key among them, and the hash of its body; the secret key never leaves ToolMesh. Path and query go out in the encoding the signature covers, the query parameters sorted. A retry is signed anew. A header value with a tab, a control character or a character outside ASCII is refused, since servers normalize such values differently.
-- **Credentials.** `access_key_credential` and `secret_key_credential` are required. `session_token_credential` is optional: temporary credentials from STS come with a token, long-term keys without one, and with no value in the store the request is signed without a token. The token is used without white space around it, as the transport sends it; one with white space inside is refused. S3 quotes the token in some error answers, as text and as hex bytes; ToolMesh replaces it there, and in the usual encodings of it, with `[REDACTED]` before the answer reaches the caller, a log or the audit trail. An `Accept-Encoding` of the DADL is not sent, so compressed answers are decompressed before they are searched. This holds for an API that quotes the token in these forms; it is no guarantee against an API that hides it. Successful answers are passed on as the API sent them: a tool that hands out credentials, such as STS `GetSessionToken` or `AssumeRole`, needs `response.redact` (see Responses below). The access key ID is not secret and is not replaced. As with the other auth types, a backend whose access key or secret key is not set sends its requests unsigned, which a bucket with public read access answers.
+- **Credentials.** `access_key_credential` and `secret_key_credential` are required. `session_token_credential` is optional: temporary credentials from STS come with a token, long-term keys without one, and with no value in the store the request is signed without a token. The token is used without white space around it, as the transport sends it; one with white space inside is refused. S3 quotes the token in some error answers, as text and as hex bytes; ToolMesh replaces it there, and in the usual encodings of it, with `[REDACTED]` before the answer reaches the caller, a log or the audit trail. An `Accept-Encoding` of the DADL is not sent, so compressed answers are decompressed before they are searched. This holds for an API that quotes the token in these forms; it is no guarantee against an API that hides it. Successful answers are searched for the token too, but credentials the API issues are passed on: a tool that hands out some, such as STS `GetSessionToken` or `AssumeRole`, needs `response.redact` (see Responses below). The access key ID is not secret and is not replaced. As with the other auth types, a backend whose access key or secret key is not set sends its requests unsigned, which a bucket with public read access answers.
 - **Keys per user.** With `user_credentials`, list the access key and the secret key together, or neither: a pair of which one half comes from the user and the other from the instance is refused at load. A session token listed there is required like the keys, so list it only when every user stores temporary credentials, and only together with the keys. With the users' keys and no token listed, the instance's token is not sent. A call without the user's keys is not sent.
 - **Body.** A body that ToolMesh builds (JSON, form or multipart) is hashed, and the hash is signed. A `file_url` passed on as the raw body is streamed and goes out as `UNSIGNED-PAYLOAD`, which S3 accepts when the length is known; a source that answers without `Content-Length` is sent in chunks, and S3 refuses that. Over an `http` `base_url` such a body has no protection against changes on the way. For another service a streamed body is refused.
 - **Object keys.** An object key with `/` goes in a greedy label, `/{bucket}/{key+}` (see [Path parameters with slashes](#path-parameters-with-slashes)), which sends its `/` as `/`, the way the AWS SDKs do. For `s3` and its variants (`s3express`, `s3-outposts`, `s3-object-lambda`), a path with an encoded `/` (`%2F`) or a `.` or `..` segment is refused, signed or not: S3 knows no other reading for `%2F` than a separator, and a server that decodes the path first would take a bucket value `bucket/key` as an object, turning a bucket operation into an object operation. For other services an encoded `/` stays encoded. As with every path parameter, a value with `;`, `\` or a control character is refused, also once percent-decoded (`%3B`, `%5C`, `%0A`), so keys with such text (`report%3Bfinal.pdf`) cannot be addressed.
@@ -2916,7 +3001,7 @@ When troubleshooting a specific backend, set `DEBUG_BACKENDS` and `DEBUG_FILE` t
 ```bash
 DEBUG_BACKENDS=github
 DEBUG_FILE=debug.log
-LOG_LEVEL=error          # keep stdout quiet, debug goes to the file
+LOG_LEVEL=error          # keep stdout quiet but for the audit lines, debug goes to the file
 ```
 
 The `./data` directory is typically volume-mounted to the host, so the debug file is directly accessible without `docker cp`.

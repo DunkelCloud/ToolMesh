@@ -183,6 +183,9 @@ func setupAuthzInForce(ctx context.Context, cfg *config.Config, priorState bool,
 		if err != nil {
 			return nil, err
 		}
+		if err := authz.MarkBootstrapped(cfg.DataDir); err != nil {
+			logger.Warn("could not record that this installation has authorization; set TOOLMESH_AUTHZ_PRESET when you change to the embedded engine", "error", err)
+		}
 		logger.Info("authorization: external OpenFGA server", "url", cfg.OpenFGAAPIURL, "store_id", cfg.OpenFGAStoreID)
 		return &authzSetup{authorizer: ext}, nil
 	}
@@ -414,6 +417,6 @@ func recordAuthzDisabled(ctx context.Context, store audit.AuditStore, cfg *confi
 		},
 	})
 	if err != nil {
-		logger.Error("failed to record the authz-disabled audit entry", "error", err)
+		logger.Error("failed to record audit entry", "event", "authz_disabled", "error", err)
 	}
 }

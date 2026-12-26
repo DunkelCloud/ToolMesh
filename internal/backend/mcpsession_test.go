@@ -416,7 +416,7 @@ func TestMCPAdapter_SessionThatReadManyPagesIsReplaced(t *testing.T) {
 
 	pace := rfPace()
 	pace.refresh = 20 * time.Millisecond
-	pace.maxCursorPages = 5
+	pace.maxCursor.pages = 5
 	tr := rfConnected(t, pace, BackendEntry{Name: rfLive, Transport: transportTypeHTTP, URL: ts.URL})
 	conn := tr.backends[rfLive]
 	first := tr.currentSession(conn)

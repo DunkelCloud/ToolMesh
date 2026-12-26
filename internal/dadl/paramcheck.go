@@ -34,6 +34,27 @@ import (
 // the caller knows the list was cut.
 const maxDeclaredParamsListed = 40
 
+// maxParamNameShown is how much of the name of an argument an error quotes, in
+// bytes. The caller chooses the names, and the error goes into the log.
+const maxParamNameShown = 128
+
+// ShownParamNames returns the names of arguments the caller sent as an error
+// quotes them: each in quotes, a long one cut, and no more than the first
+// ones, with the number of the others.
+func ShownParamNames(names []string) (shown []string, more int) {
+	if len(names) > maxDeclaredParamsListed {
+		names, more = names[:maxDeclaredParamsListed], len(names)-maxDeclaredParamsListed
+	}
+	shown = make([]string, 0, len(names))
+	for _, name := range names {
+		if len(name) > maxParamNameShown {
+			name = strings.ToValidUTF8(name[:maxParamNameShown], "") + "…"
+		}
+		shown = append(shown, strconv.Quote(name))
+	}
+	return shown, more
+}
+
 // MaxQueryArrayElements bounds the elements of an array an `in: query`
 // parameter takes. Each element goes out as a pair of its own under the
 // parameter's name, so the URL grows with every element, and it is built
@@ -91,12 +112,16 @@ type ParamError struct {
 // guessed a name recovers in one round trip instead of guessing again.
 func (e *ParamError) Error() string {
 	parts := make([]string, 0, len(e.Unknown)+len(e.MissingRequired))
-	for _, name := range e.Unknown {
-		if suggestion := e.Suggestions[name]; suggestion != "" {
-			parts = append(parts, fmt.Sprintf("unknown parameter %q (did you mean %q?)", name, suggestion))
+	unknown, more := ShownParamNames(e.Unknown)
+	for i, name := range unknown {
+		if suggestion := e.Suggestions[e.Unknown[i]]; suggestion != "" {
+			parts = append(parts, fmt.Sprintf("unknown parameter %s (did you mean %q?)", name, suggestion))
 			continue
 		}
-		parts = append(parts, fmt.Sprintf("unknown parameter %q", name))
+		parts = append(parts, "unknown parameter "+name)
+	}
+	if more > 0 {
+		parts = append(parts, fmt.Sprintf("%d more unknown parameters", more))
 	}
 	for _, name := range e.MissingRequired {
 		parts = append(parts, fmt.Sprintf("missing required parameter %q", name))
@@ -248,7 +273,13 @@ func validateParams(toolName string, declared map[string]ParamDef, params map[st
 	sort.Strings(names)
 
 	suggestions := make(map[string]string, len(unknown))
-	for _, name := range unknown {
+	for i, name := range unknown {
+		if i == maxDeclaredParamsListed {
+			break // the message names no more
+		}
+		if len(name) > maxParamNameShown {
+			continue
+		}
 		if s := suggestParam(name, names); s != "" {
 			suggestions[name] = s
 		}

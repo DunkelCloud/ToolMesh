@@ -678,7 +678,7 @@ func (s *Store) completeUploadURL(w http.ResponseWriter, t *uploadTicket, path s
 	}
 	s.mu.Unlock()
 	s.logger.Info("blob stored",
-		"blob_id", id,
+		"blob_id", LogID(id),
 		"content_type", contentType,
 		"size_bytes", size,
 		"ttl", ttl.String(),

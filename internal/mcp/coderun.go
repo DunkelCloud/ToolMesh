@@ -22,8 +22,8 @@ import (
 	"math"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
+	"github.com/DunkelCloud/ToolMesh/internal/audit"
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 	"github.com/DunkelCloud/ToolMesh/internal/executor"
@@ -51,11 +51,15 @@ type codeRun struct {
 	results  []any
 	console  int // lines the script logged
 	failed   map[failedCall]struct{}
-	// stopped is what the run was stopped for: a *hintStop or errCallLimit.
+	// stopped is what the run was stopped for: a *hintStop, errCallLimit or
+	// errLookupLimit.
 	stopped any
 	// scanned: the process has reported the static analysis, so the script
 	// parsed.
 	scanned bool
+	// heldFailed, heldRead and heldOther are the bytes of the results kept
+	// for the listing (see list).
+	heldFailed, heldRead, heldOther int
 	// refusal is the result of a script refused after its scan.
 	refusal *backend.ToolResult
 }
@@ -254,7 +258,8 @@ func callParams(data json.RawMessage) (map[string]any, error) {
 }
 
 // failCall hands a failed call to the script and lists it in the response.
-// The entry carries what such an entry has always carried, plus the failure
+// The entry carries what such an entry has always carried, with a long error
+// text cut, plus the failure
 // in structured form. With on_error "throw" the call rejects with that
 // failure as a ToolError; with "return" it resolves to returned, the value
 // it resolved to before the ToolError existed, and the failure counts as
@@ -262,12 +267,44 @@ func callParams(data json.RawMessage) (map[string]any, error) {
 func (c *codeRun) failCall(entry map[string]any, te *toolerr.Error, swallowed failedCall, returned codeReply) codeReply {
 	fields := te.Fields()
 	entry[resultKeyToolError] = fields
-	c.results = append(c.results, entry)
+	if text, ok := entry[outcomeError].(string); ok {
+		entry[outcomeError] = cutText(text, toolerr.MaxMessageLen)
+	}
+	c.list(entry)
 	if !c.throws {
 		c.failed[swallowed] = struct{}{}
 		return returned
 	}
 	return codeReply{Kind: replyThrow, Fields: fields, Result: te.Result}
+}
+
+// list adds the entry of a call to the listing of the run. The results the
+// server keeps for it are bounded: those of failed calls together, those of
+// read tools and those of all other calls, each by what a run may answer. A
+// result beyond that goes to the script, and its size into the listing. The
+// three are counted apart, since a run that returns a value lists only the
+// failed calls in full, and one that stops for a hint also the calls that
+// changed something (see backendTool). They count as they are listed, as
+// JSON: one that is too long in that form takes no room from the others.
+func (c *codeRun) list(entry map[string]any) {
+	if size, failed, ok := callResult(entry); ok {
+		listed := size
+		if result, ok := entry[resultKeyResult].(*backend.ToolResult); ok {
+			listed = listedBytes(result)
+		}
+		held := &c.heldOther
+		if name, _ := entry[logKeyTool].(string); failed {
+			held = &c.heldFailed
+		} else if c.view.isReadTool(name) {
+			held = &c.heldRead
+		}
+		if *held+listed > maxRunResultBytes {
+			entry[resultKeyResult] = leftOutResult{size: size, failed: failed}
+		} else {
+			*held += listed
+		}
+	}
+	c.results = append(c.results, entry)
 }
 
 // backendTool runs a call of the backend tool cn, which the script made as
@@ -292,7 +329,7 @@ func (c *codeRun) backendTool(sn, cn string, toolParams map[string]any) codeRepl
 				map[string]any{
 					logKeyTool:      cn,
 					outcomeError:    text,
-					resultKeyParams: listedParams(toolParams),
+					resultKeyParams: audit.ShownParams(toolParams, listedParams),
 				},
 				r.toolError(sn, cn, toolerr.New(dadl.ErrCodeInvalidInput, text)),
 				failedCall{r.backendLabel(cn), metrics.SwallowedCoercion},
@@ -316,7 +353,7 @@ func (c *codeRun) backendTool(sn, cn string, toolParams map[string]any) codeRepl
 		entry := map[string]any{
 			logKeyTool:      cn,
 			outcomeError:    err.Error(),
-			resultKeyParams: listedParams(toolParams),
+			resultKeyParams: audit.ShownParams(toolParams, listedParams),
 		}
 		addNotice(entry, te.SetupHelp)
 		return c.failCall(
@@ -348,7 +385,7 @@ func (c *codeRun) backendTool(sn, cn string, toolParams map[string]any) codeRepl
 		c.results = append(c.results, map[string]any{
 			logKeyTool:      cn,
 			outcomeError:    "not executed: hint proof for " + hintBackend + " missing or expired",
-			resultKeyParams: listedParams(toolParams),
+			resultKeyParams: audit.ShownParams(toolParams, listedParams),
 		})
 		// An interrupt, not an exception: a script cannot catch it, so the
 		// run ends here whatever the script does with errors, and the
@@ -356,13 +393,11 @@ func (c *codeRun) backendTool(sn, cn string, toolParams map[string]any) codeRepl
 		return c.stop(&hintStop{text: hintStopText(result, ran, cut)})
 	}
 
-	if contentJSON, merr := json.Marshal(result.Content); merr == nil {
-		r.logger.DebugContext(ctx, "execute_code tool result",
-			logKeyTool, cn,
-			"isError", result.IsError,
-			"content", redactUploadURLs(string(contentJSON)),
-		)
-	}
+	r.logger.DebugContext(ctx, "execute_code tool result",
+		logKeyTool, cn,
+		"isError", result.IsError,
+		"content", redactedForLog{result.Content},
+	)
 
 	// Collect result for the wire-format output. A first-use backend hint
 	// travels as a sibling key: the script reads the result itself, so the
@@ -377,7 +412,7 @@ func (c *codeRun) backendTool(sn, cn string, toolParams map[string]any) codeRepl
 	}
 	if result.IsError {
 		addNotice(entry, result.SetupHelp)
-		entry[resultKeyParams] = listedParams(toolParams)
+		entry[resultKeyParams] = audit.ShownParams(toolParams, listedParams)
 		te := r.toolError(sn, cn, backend.ToolErrorOf(result))
 		te.Result = errorResultObject(result)
 		return c.failCall(
@@ -387,7 +422,7 @@ func (c *codeRun) backendTool(sn, cn string, toolParams map[string]any) codeRepl
 			codeReply{Kind: replyValue, Value: resultValue(result)},
 		)
 	}
-	c.results = append(c.results, entry)
+	c.list(entry)
 
 	// The actual API response content for the script, not the ToolMesh
 	// wrapper: the script uses result.field directly instead of
@@ -412,7 +447,7 @@ func (c *codeRun) metaTool(mn string, mfn metaTool, params map[string]any) codeR
 	result := mfn(c.ctx, params)
 	entry := map[string]any{logKeyTool: mn, resultKeyResult: result}
 	if result == nil || result.IsError {
-		entry[resultKeyParams] = listedParams(params)
+		entry[resultKeyParams] = audit.ShownParams(params, listedParams)
 		te := backend.ToolErrorOf(result)
 		if te == nil {
 			te = toolerr.New(toolerr.CodeToolError, "the tool gave no result")
@@ -428,7 +463,7 @@ func (c *codeRun) metaTool(mn string, mfn metaTool, params map[string]any) codeR
 			codeReply{Kind: replyValue, Value: resultValue(result)},
 		)
 	}
-	c.results = append(c.results, entry)
+	c.list(entry)
 	return codeReply{Kind: replyValue, Value: resultValue(result)}
 }
 
@@ -442,14 +477,20 @@ func (c *codeRun) lookup(name string, args json.RawMessage, req any) (refused *c
 	if !c.cleared() {
 		return refuse("the call could not be read")
 	}
+	if c.stoppedRun() != nil {
+		return &codeReply{Kind: replyUndefined}
+	}
 	c.lookups++
 	switch {
 	case c.lookups > maxCodeLookups:
-		return refuse(fmt.Sprintf("a script may call discover and describe %d times together", maxCodeLookups))
+		// As with the calls of tools: a script that catches the failure of
+		// every lookup would run on.
+		reply := c.stop(errLookupLimit)
+		return &reply
 	case c.ctx.Err() != nil:
 		return refuse(c.ctx.Err().Error())
 	case len(args) > maxLookupArgBytes:
-		return refuse(fmt.Sprintf("the argument is too long, at most %d bytes are allowed", maxDiscoverQueryBytes))
+		return refuse(fmt.Sprintf("the argument is too long, at most %d bytes of JSON are allowed", maxLookupArgBytes))
 	case json.Unmarshal(args, req) != nil:
 		return refuse("the call could not be read")
 	}
@@ -463,12 +504,12 @@ func (c *codeRun) discover(args json.RawMessage) codeReply {
 	if refused := c.lookup("discover", args, &req); refused != nil {
 		return *refused
 	}
-	query := strings.TrimSpace(req.Query)
+	if problem := req.Query.tooLong("query"); problem != "" {
+		return errorReply("toolmesh.discover: " + problem + ": a few words that describe the tool are enough")
+	}
+	query := strings.TrimSpace(req.Query.Text)
 	if query == "" || query == "undefined" {
 		return errorReply("toolmesh.discover: pass a non-empty free-text query, e.g. toolmesh.discover(\"dns record\")")
-	}
-	if len(query) > maxDiscoverQueryBytes {
-		return errorReply(fmt.Sprintf("toolmesh.discover: the query has %d bytes, at most %d are allowed: a few words that describe the tool are enough", len(query), maxDiscoverQueryBytes))
 	}
 	limit := int64(discoverQueryLimit)
 	if req.Limit > 0 {
@@ -504,7 +545,10 @@ func (c *codeRun) describe(args json.RawMessage) codeReply {
 	if refused := c.lookup("describe", args, &req); refused != nil {
 		return *refused
 	}
-	name := req.Name
+	if problem := req.Name.tooLong("name"); problem != "" {
+		return errorReply("toolmesh.describe: " + problem)
+	}
+	name := req.Name.Text
 	d, ok := c.view.descBySanitized[name]
 	if !ok {
 		d, ok = c.view.descBySanitized[sanitizeName(name)]
@@ -608,82 +652,6 @@ func plainValue(v any) any {
 	return plainValue(generic)
 }
 
-// maxListedText is how much of a text argument the listing of a failed call
-// keeps, in bytes.
-const maxListedText = 4096
-
-// maxListedValues is how many values the listing of a failed call keeps of
-// its arguments.
-const maxListedValues = 10000
-
-// listedParams is the arguments of a failed call as its listing shows them:
-// secrets redacted, a long text cut to its start and its length, and no more
-// than maxListedValues values, the rest replaced by a note.
-func listedParams(params map[string]any) map[string]any {
-	sanitized := executor.SanitizeParams(params)
-	if sanitized == nil {
-		return nil
-	}
-	c := &clipper{left: maxListedValues}
-	out := make(map[string]any, min(len(sanitized), maxListedValues))
-	for _, k := range slices.Sorted(maps.Keys(sanitized)) {
-		if c.left <= 0 {
-			out[elidedKey] = c.elided(len(sanitized) - len(out))
-			break
-		}
-		out[k] = c.clip(sanitized[k])
-	}
-	return out
-}
-
-// elidedKey is the member of a listed object that stands for the members
-// the listing leaves out.
-const elidedKey = "…"
-
-// clipper clips listed values and counts how many may still be kept.
-type clipper struct {
-	left int
-}
-
-// elided is the note for n values left out.
-func (c *clipper) elided(n int) string {
-	return fmt.Sprintf("… (%d more not listed)", n)
-}
-
-// clip is v with a text longer than maxListedText cut short, and with values
-// past the clipper's count left out.
-func (c *clipper) clip(v any) any {
-	c.left--
-	switch x := v.(type) {
-	case string:
-		if len(x) <= maxListedText {
-			return x
-		}
-		cut := maxListedText
-		for cut > 0 && !utf8.RuneStart(x[cut]) {
-			cut--
-		}
-		return x[:cut] + fmt.Sprintf("… (%d bytes)", len(x))
-	case map[string]any:
-		out := make(map[string]any, min(len(x), max(c.left, 0)+1))
-		for _, k := range slices.Sorted(maps.Keys(x)) {
-			if c.left <= 0 {
-				out[elidedKey] = c.elided(len(x) - len(out))
-				break
-			}
-			out[k] = c.clip(x[k])
-		}
-		return out
-	case []any:
-		out := make([]any, 0, min(len(x), max(c.left, 0)+1))
-		for _, item := range x {
-			if c.left <= 0 {
-				out = append(out, c.elided(len(x)-len(out)))
-				break
-			}
-			out = append(out, c.clip(item))
-		}
-		return out
-	}
-	return v
-}
+// listedParams bounds the arguments of a call that the listing of a run
+// shows.
+var listedParams = audit.ParamLimit{Text: 4 << 10, Total: 128 << 10, Values: 10000}

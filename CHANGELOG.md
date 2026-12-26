@@ -222,6 +222,15 @@ for the full narrative and details.
 
 ### Added
 
+- ToolMesh tells the operator about a new release. It asks GitHub for the
+  latest one, a few minutes after a start and then once a day, and when that
+  is newer than the running version, it writes a warning with a link to the
+  release notes into the log; `toolmesh doctor` and the metric
+  `toolmesh_update_available` show it too. ToolMesh does not update itself.
+  The check is on by default: it is a request to `api.github.com` that says
+  nothing about the installation, and `TOOLMESH_UPDATE_CHECK=false` turns it
+  off. The telemetry setting does not affect it. See
+  [New Releases](docs/configuration.md#new-releases).
 - Instructions and skills for the models that use ToolMesh, written by the
   operator. `config/instructions.md` is sent to every client that connects
   and says which systems are here and what to use when. A skill is a

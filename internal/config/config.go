@@ -329,6 +329,10 @@ type Config struct {
 	MetricsBind      string // TOOLMESH_METRICS_BIND, default ":9090"
 	MetricsLabelTool bool   // TOOLMESH_METRICS_LABEL_TOOL, default true
 
+	// UpdateCheck asks GitHub once a day for the latest release of ToolMesh,
+	// to tell the operator about a newer one.
+	UpdateCheck bool // TOOLMESH_UPDATE_CHECK, default true
+
 	// Debug tools (debug_echo, debug_generate). When enabled, the MCP
 	// surface gains two diagnostic tools for probing transport-level size
 	// limits and round-trip integrity. Default off; intended for dev/test.
@@ -478,6 +482,7 @@ func Check() (cfg *Config, errs []error, warnings []string) {
 		cfg.loadFileBroker,
 		cfg.loadDCRClientTTL,
 		cfg.loadCIMD,
+		cfg.loadUpdateCheck,
 		cfg.loadTrustedProxies,
 		cfg.checkCredentialsPage,
 		cfg.loadTLS,
@@ -860,6 +865,18 @@ func (c *Config) loadGrantAnchor() error {
 // OpenTimestamps promise.
 func calendarURIChar(r rune) bool {
 	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("-._/:", r)
+}
+
+// loadUpdateCheck reads the switch of the check for a newer release. It is
+// parsed strictly: a value that is no boolean, such as "off", must not leave
+// requests to GitHub on that the operator meant to turn off.
+func (c *Config) loadUpdateCheck() error {
+	enabled, err := envBoolStrict("TOOLMESH_UPDATE_CHECK", true)
+	if err != nil {
+		return err
+	}
+	c.UpdateCheck = enabled
+	return nil
 }
 
 // loadCIMD reads the switch and the host allowlist of client ID metadata

@@ -18,9 +18,50 @@
 //	go build -ldflags "-X github.com/DunkelCloud/ToolMesh/internal/version.Version=1.0.0 ..."
 package version
 
+import (
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+)
+
 // These variables are set at build time via -ldflags.
 var (
 	Version   = "dev"
 	Commit    = "unknown"
 	BuildDate = "unknown"
 )
+
+// Number is the version of a release: major, minor and patch.
+type Number [3]int
+
+// literalRe matches the version of a release: optional v prefix,
+// MAJOR.MINOR with optional .PATCH.
+var literalRe = regexp.MustCompile(`^v?(\d+)\.(\d+)(?:\.(\d+))?$`)
+
+// Parse parses the version of a release. A missing patch component defaults
+// to 0. Prerelease and build suffixes are not supported and report ok=false,
+// and so do the versions of builds that are no release, such as "dev", the
+// name of a branch, or what git describe says between two releases.
+func Parse(s string) (n Number, ok bool) {
+	m := literalRe.FindStringSubmatch(strings.TrimSpace(s))
+	if m == nil {
+		return Number{}, false
+	}
+	for i, part := range m[1:] {
+		if part == "" {
+			continue // optional patch
+		}
+		v, err := strconv.Atoi(part)
+		if err != nil {
+			return Number{}, false // digits only per regexp; guards absurd lengths
+		}
+		n[i] = v
+	}
+	return n, true
+}
+
+// Compare returns -1, 0, or 1 as n is less than, equal to, or greater than m.
+func (n Number) Compare(m Number) int {
+	return slices.Compare(n[:], m[:])
+}

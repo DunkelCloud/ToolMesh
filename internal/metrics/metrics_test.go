@@ -88,6 +88,7 @@ func TestNilRegistry_IsSafe(t *testing.T) {
 	r.RecordMCPRequest("tools/list", metrics.MCPProtocolUnspecified)
 	r.RecordSwallowedError(testBackendShop, metrics.SwallowedDispatch)
 	r.InitSwallowedErrors([]string{testBackendShop})
+	r.SetUpdateAvailable(true)
 
 	srv := httptest.NewServer(r.Handler())
 	t.Cleanup(srv.Close)
@@ -120,6 +121,19 @@ func TestEmptyScrape_LoginsPreinitialized_NoPromhttpSelfMetrics(t *testing.T) {
 	if strings.Contains(body, "promhttp_metric_handler_") {
 		t.Errorf("promhttp self-metrics leaked into scrape output:\n%s", body)
 	}
+}
+
+// The gauge has no series before the first answer: 0 would say that no newer
+// release exists.
+func TestSetUpdateAvailable(t *testing.T) {
+	r := metrics.New(metrics.Options{LabelTool: true})
+	if body := scrapeMetrics(t, r); strings.Contains(body, "toolmesh_update_available") {
+		t.Errorf("the gauge exists before it is set:\n%s", body)
+	}
+	r.SetUpdateAvailable(true)
+	mustContain(t, scrapeMetrics(t, r), "toolmesh_update_available 1\n")
+	r.SetUpdateAvailable(false)
+	mustContain(t, scrapeMetrics(t, r), "toolmesh_update_available 0\n")
 }
 
 func TestCodeModeCounters(t *testing.T) {

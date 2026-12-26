@@ -15,6 +15,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -48,6 +49,7 @@ func TestLoad_Defaults(t *testing.T) {
 		{"DebugBackends", cfg.DebugBackends, ""},
 		{"DebugFile", cfg.DebugFile, ""},
 		{"DevMode", cfg.DevMode, false},
+		{"UpdateCheck", cfg.UpdateCheck, true},
 		{"AuthzMode", cfg.AuthzMode, AuthzModeEmbedded},
 		{"AuthzModeSource", cfg.AuthzModeSource, AuthzSourceDefault},
 		{"AuthzPreset", cfg.AuthzPreset, ""},
@@ -104,6 +106,26 @@ func TestLoad_CustomValues(t *testing.T) {
 	}
 	if cfg.LogFormat != "text" {
 		t.Errorf("LogFormat = %q, want \"text\"", cfg.LogFormat)
+	}
+}
+
+// A value that is no boolean stops the server: with "no" taken for the
+// default, the requests to GitHub would go on.
+func TestLoad_UpdateCheck(t *testing.T) {
+	const key = "TOOLMESH_UPDATE_CHECK"
+	for value, want := range map[string]bool{"": true, "true": true, "false": false, "0": false} {
+		t.Setenv(key, value)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("%s=%q: %v", key, value, err)
+		}
+		if cfg.UpdateCheck != want {
+			t.Errorf("%s=%q: UpdateCheck = %t, want %t", key, value, cfg.UpdateCheck, want)
+		}
+	}
+	t.Setenv(key, "no")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), key) {
+		t.Errorf("%s=no: error = %v, want one that names the setting", key, err)
 	}
 }
 

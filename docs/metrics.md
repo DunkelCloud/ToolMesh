@@ -252,6 +252,14 @@ at startup. A failed run keeps the previous credentials. Present only with
 Unix time of the last successful run of the `command` credential store.
 Present only with `CREDENTIAL_STORE=command`.
 
+### `toolmesh_update_available` (gauge)
+
+`1` when a [newer release](configuration.md#new-releases) of ToolMesh is
+available, `0` when not. The value is that of the latest check that got an
+answer. The series is absent before the first one, with
+`TOOLMESH_UPDATE_CHECK=false` and in a build that is no release, such as the
+image `dev`. It has no labels; the log line names the release.
+
 ## Example queries
 
 ```promql

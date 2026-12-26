@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -37,6 +38,8 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/diagnostics"
 	"github.com/DunkelCloud/ToolMesh/internal/health"
 	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
+	"github.com/DunkelCloud/ToolMesh/internal/updatecheck"
+	"github.com/DunkelCloud/ToolMesh/internal/version"
 )
 
 // Backends of the fixture.
@@ -57,6 +60,7 @@ const (
 	docAnswers  = "  host answers"
 	docProgram  = "  program found"
 	docUsers    = "credentials of users"
+	docRelease  = "latest release"
 )
 
 // docInstallation is an installation in a directory of its own, described by
@@ -326,6 +330,7 @@ func TestDoctor_NoCredentialValues(t *testing.T) {
 	}
 	for label, value := range map[string]string{
 		"backends": strconv.Itoa(7 + 5*len(d.misplaced)), docUsers: "on", "telemetry": "on, install source not valid and not reported",
+		docRelease: "not compared, this build is no release",
 	} {
 		if got := docField(report, label); got != value {
 			t.Errorf("%q = %q, want %q", label, got, value)
@@ -333,6 +338,42 @@ func TestDoctor_NoCredentialValues(t *testing.T) {
 	}
 	if t.Failed() {
 		t.Logf("report:\n%s", report)
+	}
+}
+
+// Neither -offline nor the switch lets the report ask GitHub. The version is
+// one of a release, so that nothing else keeps it from asking.
+func TestDoctor_LatestReleaseNotChecked(t *testing.T) {
+	running := version.Version
+	version.Version = "v0.8.0"
+	t.Cleanup(func() { version.Version = running })
+	newDocInstallation(t)
+
+	if got, want := docField(doctor(t, "-offline"), docRelease), "not checked, -offline is given"; got != want {
+		t.Errorf("with -offline: %q, want %q", got, want)
+	}
+	t.Setenv(updatecheck.Setting, "false")
+	if got, want := docField(doctor(t), docRelease), "not checked, TOOLMESH_UPDATE_CHECK is off"; got != want {
+		t.Errorf("with the check off: %q, want %q", got, want)
+	}
+}
+
+func TestReleaseText(t *testing.T) {
+	const tag, page = "v0.9.0", "https://github.com/DunkelCloud/ToolMesh/releases/tag/v0.9.0"
+	for _, tc := range []struct {
+		name string
+		res  updatecheck.Result
+		err  error
+		want string
+	}{
+		{"newer", updatecheck.Result{Latest: tag, URL: page, Newer: true}, nil, tag + ", NEWER than this version: " + page},
+		{"up to date", updatecheck.Result{Latest: tag, URL: page}, nil, tag + ", no newer one"},
+		{"no release", updatecheck.Result{}, updatecheck.ErrNoRelease, "not compared, this build is no release"},
+		{"an error, which can quote an address", updatecheck.Result{}, errors.New("proxy.example.com refused"), "not known, GitHub gave no usable answer"},
+	} {
+		if got := releaseText(tc.res, tc.err); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }
 

@@ -30,6 +30,7 @@ func TestCheck_AllSettings(t *testing.T) {
 		"TOOLMESH_CODE_MEMORY_LIMIT":   "lots",
 		"TOOLMESH_CODE_ON_ERROR":       "ignore",
 		"TOOLMESH_ROOT_REDIRECT":       "somewhere",
+		"TOOLMESH_UPDATE_CHECK":        "no",
 		"TOOLMESH_EXEC_TIMEOUT":        "long",
 		"TOOLMESH_DEBUG_TOOLS":         "perhaps",
 	} {
@@ -43,7 +44,7 @@ func TestCheck_AllSettings(t *testing.T) {
 	for _, err := range errs {
 		texts = append(texts, err.Error())
 	}
-	refused := []string{"TOOLMESH_TRANSPORT", "TOOLMESH_CODE_MAX_CONCURRENT", "TOOLMESH_CODE_MEMORY_LIMIT", "TOOLMESH_CODE_ON_ERROR", "TOOLMESH_ROOT_REDIRECT"}
+	refused := []string{"TOOLMESH_TRANSPORT", "TOOLMESH_CODE_MAX_CONCURRENT", "TOOLMESH_CODE_MEMORY_LIMIT", "TOOLMESH_CODE_ON_ERROR", "TOOLMESH_ROOT_REDIRECT", "TOOLMESH_UPDATE_CHECK"}
 	for _, name := range refused {
 		if !mentions(texts, name) {
 			t.Errorf("no error about %s: %q", name, texts)

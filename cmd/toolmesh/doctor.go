@@ -38,6 +38,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/health"
 	"github.com/DunkelCloud/ToolMesh/internal/telemetry"
 	"github.com/DunkelCloud/ToolMesh/internal/unit"
+	"github.com/DunkelCloud/ToolMesh/internal/updatecheck"
 	"github.com/DunkelCloud/ToolMesh/internal/version"
 	"github.com/DunkelCloud/ToolMesh/internal/yamlfile"
 )
@@ -61,7 +62,8 @@ to.
 Run it with the environment of the server, for example
   docker compose exec toolmesh /toolmesh doctor
 
-  -offline  do not try to reach the hosts of the backends
+  -offline  do not try to reach the hosts of the backends, nor ask GitHub
+            for the latest release
 `
 
 	// doctorTimeout bounds the whole inspection.
@@ -138,6 +140,7 @@ func (r *report) write(ctx context.Context, reach bool) {
 // installation writes what the configuration describes and what the running
 // server says about it.
 func (r *report) installation(ctx context.Context, cfg *config.Config, reach bool) {
+	r.field("latest release", latestRelease(ctx, cfg.UpdateCheck, reach))
 	running, healthReport := askServer(ctx, cfg)
 	r.field("server", running)
 	r.field("tls", onOff(cfg.TLSEnabled()))
@@ -291,6 +294,33 @@ func askServer(ctx context.Context, cfg *config.Config) (string, *health.Report)
 		return "answers, but not as ToolMesh does", nil
 	}
 	return "runs, health " + healthText(rep.Status), &rep
+}
+
+// latestRelease says whether a newer release than the running one is
+// available. It asks GitHub itself, so that the answer is not a day old,
+// unless the operator has turned the check off or wants no requests.
+func latestRelease(ctx context.Context, enabled, reach bool) string {
+	switch {
+	case !enabled:
+		return "not checked, " + updatecheck.Setting + " is off"
+	case !reach:
+		return "not checked, -offline is given"
+	}
+	return releaseText(updatecheck.New(version.Version).Check(ctx))
+}
+
+// releaseText returns the result of the check for a newer release. An error
+// is not repeated, like every other one in the report.
+func releaseText(res updatecheck.Result, err error) string {
+	switch {
+	case errors.Is(err, updatecheck.ErrNoRelease):
+		return "not compared, this build is no release"
+	case err != nil:
+		return "not known, GitHub gave no usable answer"
+	case res.Newer:
+		return res.Latest + ", NEWER than this version: " + res.URL
+	}
+	return res.Latest + ", no newer one"
 }
 
 // telemetryState says whether the telemetry is on and which install source it

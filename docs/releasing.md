@@ -35,7 +35,13 @@ tag on `main` plus the artifacts that hang off it.
    [When the signing job failed](#when-the-signing-job-failed)).
 5. Create the GitHub release for the tag: title `vX.Y.Z — <user-visible
    focus>`, body from the CHANGELOG section, behavior and breaking changes
-   first, and the image tags that actually exist.
+   first, and the image tags that actually exist. Running installations look
+   at the latest GitHub release once a day and tell their operators about it
+   ([New Releases](configuration.md#new-releases)), so it comes last, when the
+   image can be pulled. Its tag has to have the form `vX.Y.Z`. Mark a release
+   candidate as a prerelease, which the check does not see, and only the
+   highest version as the latest release: GitHub does that for every new one
+   unless told otherwise, also for a fix of an older line.
 
 ## Image signatures
 

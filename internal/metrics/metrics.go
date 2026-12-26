@@ -115,6 +115,7 @@ type Registry struct {
 	authExpiry       *prometheus.GaugeVec
 	mcpRequests      *prometheus.CounterVec
 	auditFailures    prometheus.Counter
+	updateAvailable  *prometheus.GaugeVec
 	labelTool        bool
 }
 
@@ -192,7 +193,15 @@ func New(opts Options) *Registry {
 		Help:      "Audit entries a store could not record. The calls were answered all the same; the log names each entry.",
 	})
 
-	reg.MustRegister(auditFailures, logins, toolCalls, toolCallDuration, codeScripts, swallowedErrors, healthUp, healthDegraded, authExpiry, mcpRequests)
+	// A vector without labels: unlike a plain gauge it has no series until it
+	// is set, so an unknown state does not read as "up to date".
+	updateAvailable := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: metricsNamespace,
+		Name:      "update_available",
+		Help:      "1 when a newer release of ToolMesh is available, 0 when not, from the latest check that got an answer. Absent before the first one, when TOOLMESH_UPDATE_CHECK is off and in a build that is no release.",
+	}, nil)
+
+	reg.MustRegister(auditFailures, logins, toolCalls, toolCallDuration, codeScripts, swallowedErrors, healthUp, healthDegraded, authExpiry, mcpRequests, updateAvailable)
 
 	// Pre-initialize all login label combinations to zero so a fresh scrape
 	// returns informative output (HELP/TYPE plus zero counters) before the
@@ -219,6 +228,7 @@ func New(opts Options) *Registry {
 		authExpiry:       authExpiry,
 		mcpRequests:      mcpRequests,
 		auditFailures:    auditFailures,
+		updateAvailable:  updateAvailable,
 		labelTool:        opts.LabelTool,
 	}
 }
@@ -343,6 +353,16 @@ func (r *Registry) SetBackendAuthExpiry(backendName string, expires time.Time) {
 		return
 	}
 	r.authExpiry.WithLabelValues(backendName).Set(float64(expires.Unix()))
+}
+
+// SetUpdateAvailable records whether a newer release of ToolMesh is available.
+//
+// Safe to call on a nil receiver.
+func (r *Registry) SetUpdateAvailable(available bool) {
+	if r == nil {
+		return
+	}
+	r.updateAvailable.WithLabelValues().Set(boolGauge(available))
 }
 
 // DeleteBackendHealth removes the health series of a backend that is no

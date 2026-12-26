@@ -51,6 +51,7 @@ import (
 	"github.com/DunkelCloud/ToolMesh/internal/telemetry"
 	"github.com/DunkelCloud/ToolMesh/internal/tsdef"
 	"github.com/DunkelCloud/ToolMesh/internal/unit"
+	"github.com/DunkelCloud/ToolMesh/internal/updatecheck"
 	"github.com/DunkelCloud/ToolMesh/internal/version"
 	"github.com/redis/go-redis/v9"
 )
@@ -721,6 +722,9 @@ func main() {
 	// Start telemetry send loop (persists counters on ctx cancellation)
 	go tc.Run(ctx)
 	go calls.Run(ctx)
+	if cfg.UpdateCheck {
+		go updatecheck.New(version.Version).Run(ctx, metricsReg, logger)
+	}
 
 	// Graceful shutdown. drained is closed when the calls in flight are done
 	// or their time is up.

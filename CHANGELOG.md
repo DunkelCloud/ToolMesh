@@ -222,6 +222,14 @@ for the full narrative and details.
 
 ### Added
 
+- Instructions and skills for the models that use ToolMesh, written by the
+  operator. `config/instructions.md` is sent to every client that connects
+  and says which systems are here and what to use when. A skill is a
+  directory in `config/skills/` with a `SKILL.md`; ToolMesh serves it with
+  the MCP extension `io.modelcontextprotocol/skills`, and clients that support
+  it load the skill when a task calls for it. Changes take effect within
+  seconds, without a restart. Every authenticated caller can read both. See
+  [Instructions and Skills](docs/configuration.md#instructions-and-skills).
 - A setup skill for coding agents, `plugins/toolmesh`: an agent such as
   Claude Code or Codex installs ToolMesh for NetBox, Checkmk or Zammad, up to
   the first successful read-only call, and connects the client. The user

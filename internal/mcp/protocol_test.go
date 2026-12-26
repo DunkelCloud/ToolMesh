@@ -47,6 +47,9 @@ const (
 	testAcceptStream = "application/json, text/event-stream"
 	testHeaderOrigin = "Origin"
 
+	// testSDKClient is what a client of the SDK calls itself.
+	testSDKClient = "sdk-test"
+
 	// testStatelessMeta is the _meta a client of revision 2026-07-28 sends
 	// with every request.
 	testStatelessMeta = `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"test","version":"1"}}`
@@ -843,7 +846,7 @@ func TestSDKClient_BothGenerations(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 
-			client := mcpsdk.NewClient(&mcpsdk.Implementation{Name: "sdk-test", Version: "1"}, &mcpsdk.ClientOptions{Capabilities: &mcpsdk.ClientCapabilities{}})
+			client := mcpsdk.NewClient(&mcpsdk.Implementation{Name: testSDKClient, Version: "1"}, &mcpsdk.ClientOptions{Capabilities: &mcpsdk.ClientCapabilities{}})
 			session, err := client.Connect(ctx, &mcpsdk.StreamableClientTransport{
 				Endpoint:   ts.URL + "/mcp",
 				HTTPClient: &http.Client{Transport: bearerRoundTripper{base: http.DefaultTransport}},

@@ -262,16 +262,17 @@ func negotiateProtocol(r *http.Request, req *jsonRPCRequest) (protocolEra, *rpcE
 }
 
 // validateRequest checks that the routing headers of a request say what
-// its body says: Mcp-Method the method and, on a tools/call, Mcp-Name the
-// name of the tool.
+// its body says: Mcp-Method the method, and Mcp-Name the name of the tool on
+// a tools/call and the address of the resource on a resources/read.
 //
 // Revision 2026-07-28 requires both headers, and the client's capabilities
 // in _meta. A request of the handshake generation has no such headers, and
 // none is asked of it. One that carries them anyway is held to them all the
 // same: a proxy that admits requests by these headers without looking at
 // the revision would otherwise let through a request that merely leaves
-// the revision out.
-func validateRequest(r *http.Request, req *jsonRPCRequest, era protocolEra) *rpcError {
+// the revision out. With skills false the endpoint has no resources/read,
+// and nothing is asked of a request for it.
+func validateRequest(r *http.Request, req *jsonRPCRequest, era protocolEra, skills bool) *rpcError {
 	required := era == eraStateless
 	params := paramsObject(req)
 	if required {
@@ -283,14 +284,19 @@ func validateRequest(r *http.Request, req *jsonRPCRequest, era protocolEra) *rpc
 	if perr := checkMethodHeader(r, req.Method, required); perr != nil {
 		return perr
 	}
-	if req.Method != methodToolsCall {
+	key := jsonKeyName
+	switch {
+	case req.Method == methodToolsCall:
+	case req.Method == methodResourcesRead && skills:
+		key = jsonKeyURI
+	default:
 		return nil
 	}
-	name, isString := params[jsonKeyName].(string)
-	if _, present := params[jsonKeyName]; required && present && !isString {
-		return invalidParams("Invalid params: name must be a string")
+	name, isString := params[key].(string)
+	if _, present := params[key]; required && present && !isString {
+		return invalidParams("Invalid params: " + key + " must be a string")
 	}
-	return checkNameHeader(r, name, required)
+	return checkNameHeader(r, req.Method, name, required)
 }
 
 // checkMethodHeader compares the Mcp-Method header with the method of the
@@ -313,18 +319,18 @@ func checkMethodHeader(r *http.Request, method string, required bool) *rpcError 
 	return nil
 }
 
-// checkNameHeader compares the Mcp-Name header of a tools/call with the tool
-// name in the body. The header may carry the name as it is or, for a name
-// that does not fit into a header, as Base64 between the sentinel marks; it
-// is decoded before the comparison. With required false a missing header is
-// accepted, a wrong one is not.
-func checkNameHeader(r *http.Request, name string, required bool) *rpcError {
+// checkNameHeader compares the Mcp-Name header of a request with the name in
+// its body, that of the tool or the resource. The header may carry the name
+// as it is or, for a name that does not fit into a header, as Base64 between
+// the sentinel marks; it is decoded before the comparison. With required
+// false a missing header is accepted, a wrong one is not.
+func checkNameHeader(r *http.Request, method, name string, required bool) *rpcError {
 	header, present, repeated := singleHeader(r.Header, headerName)
 	switch {
 	case !present && !required:
 		return nil
 	case !present:
-		return headerMismatch("the Mcp-Name header is required for %s", methodToolsCall)
+		return headerMismatch("the Mcp-Name header is required for %s", method)
 	case repeated:
 		return headerMismatch("the Mcp-Name header occurs more than once")
 	}
@@ -386,16 +392,6 @@ func serverInfo() map[string]any {
 	}
 }
 
-// serverCapabilities are the capabilities of the endpoint: tools, and no
-// notification when their list changes.
-func serverCapabilities() map[string]any {
-	return map[string]any{
-		"tools": map[string]any{
-			"listChanged": false,
-		},
-	}
-}
-
 // finishResult adds what revision 2026-07-28 asks of every result: its
 // type, and who the server is, since no handshake has said so. Results of
 // the handshake generation are left exactly as they were.
@@ -421,13 +417,12 @@ func cacheable(result map[string]any) map[string]any {
 }
 
 // handleDiscover answers server/discover: the revisions the endpoint
-// speaks, its capabilities and who it is. A client of the stateless
-// revision asks this instead of opening with initialize.
+// speaks, its capabilities, the instructions and who it is. A client of the
+// stateless revision asks this instead of opening with initialize.
 func (s *Server) handleDiscover(w http.ResponseWriter, req *jsonRPCRequest) {
-	s.writeResult(w, req, cacheable(map[string]any{
+	s.writeResult(w, req, cacheable(s.describe(map[string]any{
 		"supportedVersions": supportedProtocolVersions,
-		"capabilities":      serverCapabilities(),
-	}))
+	})))
 }
 
 // handleSubscriptionsListen answers subscriptions/listen, the request a
@@ -485,7 +480,8 @@ func metricsMethod(req *jsonRPCRequest) string {
 		return metrics.MCPMethodNotification
 	}
 	switch req.Method {
-	case methodInitialize, methodPing, methodDiscover, methodToolsList, methodToolsCall, methodSubscriptionsListen:
+	case methodInitialize, methodPing, methodDiscover, methodToolsList, methodToolsCall, methodSubscriptionsListen,
+		methodSkillsList, methodSkillsGet, methodResourcesList, methodResourceTemplatesList, methodResourcesRead:
 		return req.Method
 	}
 	return metrics.MCPMethodOther

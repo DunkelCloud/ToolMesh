@@ -42,6 +42,8 @@ config/users.yaml
 config/apikeys.yaml
 config/authz.yaml
 config/caller-classes.yaml
+config/instructions.md
+config/skills/
 # Command files, known_hosts and key files of SSH backends
 config/ssh/*
 !config/ssh/*.example

@@ -29,6 +29,7 @@ ToolMesh moves the keys, the permissions and the record of calls into one servic
 - Files without their bytes in the conversation. `upload_file` fetches a file from the web into ToolMesh's file broker, and `create_upload_url` gives an agent a one-time URL to `PUT` a file from its own machine to, in parts if it is large; a tool then takes the file by its handle. See [File Broker](docs/configuration.md#file-broker).
 - Optional JavaScript policies that check a call before it runs and filter its result, for example to redact personal data. Examples are in [`config/policies/examples/`](config/policies/examples/).
 - Optional house rules per backend. A `hint` in `backends.yaml` says what an agent must know before it uses a backend, such as a naming convention. With `hint_required_for`, the calls you pick, such as all writes or single tools, are refused until the agent shows that it has received the hint, so every conversation gets it before its first such call.
+- Instructions and skills you write yourself. `config/instructions.md` tells every client which systems are here and what to use when; a skill in `config/skills/` describes one kind of task, and clients that support [MCP skills](https://modelcontextprotocol.io/extensions/skills/overview) load it when it is needed. Changes take effect without a restart; see [Instructions and Skills](docs/configuration.md#instructions-and-skills).
 
 ## How it works
 
@@ -85,7 +86,7 @@ The script runs in a sandbox (goja), in a process of its own with a memory and a
 
 ToolMesh is at version 0.x. A minor release can still change the configuration; the [changelog](CHANGELOG.md) lists under *Changed* and *Deprecated* what an operator has to adjust.
 
-`docker compose up` pulls the latest release (`ghcr.io/dunkelcloud/toolmesh:latest`, at present v0.7.0). This README describes `main`; when `main` is ahead of the latest release, this section names what the release does not have yet: `toolmesh check` ([Checking the configuration](#checking-the-configuration)), `toolmesh doctor` and the setup help ([Getting help](#getting-help)), and the error classes and the install source in the [telemetry](#telemetry).
+`docker compose up` pulls the latest release (`ghcr.io/dunkelcloud/toolmesh:latest`, at present v0.7.0). This README describes `main`; when `main` is ahead of the latest release, this section names what the release does not have yet: `toolmesh check` ([Checking the configuration](#checking-the-configuration)), instructions and skills ([Instructions and Skills](docs/configuration.md#instructions-and-skills)), `toolmesh doctor` and the setup help ([Getting help](#getting-help)), and the error classes and the install source in the [telemetry](#telemetry).
 
 ## Getting started
 

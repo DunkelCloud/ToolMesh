@@ -197,6 +197,7 @@ toolmesh/
 │   ├── ots/            # OpenTimestamps proofs, calendar client, merkle paths
 │   ├── credentials/    # Credential store interface, EmbeddedStore, CommandStore
 │   ├── gate/           # Output Gate (goja policy engine)
+│   ├── guidance/       # Instructions and skills of the operator
 │   ├── telemetry/      # Counts per DADL and the daily report
 │   ├── diagnostics/    # Record of how calls ended, setup help (toolmesh doctor)
 │   ├── yamlfile/       # Lines of a YAML file for messages about its content

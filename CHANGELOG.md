@@ -244,11 +244,12 @@ for the full narrative and details.
   got, how long it took and whether a credential reached its transcript.
 - `toolmesh check` checks the configuration before a start: the
   environment, `backends.yaml` with its DADLs and SSH command files, units,
-  `users.yaml`, `apikeys.yaml`, `authz.yaml`, `caller-classes.yaml` and
-  policies, and whether the backends, tools and callers they name exist. It
-  reports everything it finds in one run, as text or with `--json`, with
-  file, line and a documented code, and exits with 1 when there is an
-  error. It writes nothing and connects to no backend. See
+  `users.yaml`, `apikeys.yaml`, `authz.yaml`, `caller-classes.yaml`,
+  policies, instructions and skills, and whether the backends, tools and
+  callers they name exist. It reports everything it finds in one run, as
+  text or with `--json`, with file, line and a documented code, and exits
+  with 1 when there is an error. It writes nothing and connects to no
+  backend. See
   [Checking the Configuration](docs/configuration.md#checking-the-configuration-toolmesh-check).
 - `toolmesh doctor` prints a report about an installation: version,
   backends, whether their credentials are set and their hosts answer, and

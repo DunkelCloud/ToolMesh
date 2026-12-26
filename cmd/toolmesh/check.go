@@ -39,9 +39,10 @@ const (
 
 Checks the configuration a server would start with: the environment,
 backends.yaml with its DADL and command files, the units, users.yaml,
-apikeys.yaml, authz.yaml, caller-classes.yaml and the policies, and whether
-the names they use for each other exist. It reports everything it finds in
-one run, writes nothing and connects to no backend.
+apikeys.yaml, authz.yaml, caller-classes.yaml, the policies, the
+instructions and the skills, and whether the names they use for each other
+exist. It reports everything it finds in one run, writes nothing and
+connects to no backend.
 
 Run it with the environment and the files of the server, for example
   docker compose run --rm toolmesh check

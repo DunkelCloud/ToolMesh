@@ -2328,7 +2328,7 @@ What a skill can have:
 
 ToolMesh looks at the files every 5 seconds and puts a change in force once two looks in a row find the same, so 5 to 10 seconds after it is saved and without a restart. New and removed skills are covered as well. The log line is `instructions and skills loaded, in force now`, with the names of the skills that were added, removed and changed. As long as one of the files keeps changing, ToolMesh waits with all of them.
 
-- **A text with a mistake does not stop anything.** ToolMesh starts without it and loads the others. When a text that is in force gets a mistake, the version from before stays in force until the file is right again or ToolMesh restarts. Both are logged at `ERROR` with the file, the line and the reason.
+- **A text with a mistake does not stop anything.** ToolMesh starts without it and loads the others. When a text that is in force gets a mistake, the version from before stays in force until the file is right again or ToolMesh restarts. Both are logged at `ERROR` with the file, the line and the reason, and [`toolmesh check`](#checking-the-configuration-toolmesh-check) reports them before a start.
 - **Clients notice it later.** ToolMesh sends no change notifications. A client reads the instructions when it connects, and many keep the list of skills for a while: in Claude Code a new session or `/mcp` and *Reconnect* gets the new texts, and hosted clients can take longer.
 - **Mount the directory**, not single files, as for [users.yaml](#changing-users-and-api-keys). The shipped `docker-compose.yml` does.
 
@@ -3103,7 +3103,7 @@ docker compose run --rm toolmesh check
 docker compose up -d
 ```
 
-**What it checks.** The environment, `backends.yaml` with the DADLs and the SSH command files it names, the credentials the backends read (set or not set), `unit.yaml` of every unit, `users.yaml`, `apikeys.yaml`, `authz.yaml`, `caller-classes.yaml`, the policies, the TypeScript tool definitions and the certificate files, with the functions the server loads them with. After that it compares the files with each other: whether every backend, tool, user, role, plan, company and access classification that a grant, a deny or a kit in `authz.yaml` names exists, whether the kits of the approvers do, whether two backends have one name, and whether policies, `include_tools`, `expose_tools` and `hint_required_for` name tools that exist. For an SSH backend it also reads the `known_hosts` file and opens the private key, and for a stdio backend it looks whether the program is there.
+**What it checks.** The environment, `backends.yaml` with the DADLs and the SSH command files it names, the credentials the backends read (set or not set), `unit.yaml` of every unit, `users.yaml`, `apikeys.yaml`, `authz.yaml`, `caller-classes.yaml`, the policies, the [instructions and the skills](#instructions-and-skills), the TypeScript tool definitions and the certificate files, with the functions the server loads them with. After that it compares the files with each other: whether every backend, tool, user, role, plan, company and access classification that a grant, a deny or a kit in `authz.yaml` names exists, whether the kits of the approvers do, whether two backends have one name, and whether policies, `include_tools`, `expose_tools` and `hint_required_for` name tools that exist. For an SSH backend it also reads the `known_hosts` file and opens the private key, and for a stdio backend it looks whether the program is there.
 
 **What it leaves alone.** It writes nothing, also not to the data directory, and connects to no backend and not to Redis. It starts no stdio server, logs in nowhere and runs no policy and no script of a unit. There are two things it does as a start does: with `CREDENTIAL_STORE=command` it runs the credential command once, with [its timeout](#command-store), and for a REST backend with `allow_private_url: false` it looks up the host name of the API. Whether a host answers, [`toolmesh doctor`](#diagnostics-toolmesh-doctor) tells.
 
@@ -3159,12 +3159,12 @@ Read: /app/config/backends.yaml, /app/dadl/github.dadl, /app/config/authz.yaml
 | `setting_ignored` | warning | A setting, or an `authz.yaml`, that has no effect as it stands, or a rule for a tool that a setting switches off |
 | `setting_deprecated` | warning | A setting that has a new name |
 | `setting_doubtful` | warning | A setting ToolMesh uses and that is most likely a mistake, such as `TOOLMESH_ISSUER` with the placeholder from `.env.example`, or a `TOOLMESH_AUTHZ_PRESET` that covers no configured caller |
-| `file_missing` | warning | `backends.yaml` or the directory of the policies does not exist |
+| `file_missing` | warning | `backends.yaml` or the directory of the policies does not exist, or the file of the instructions or the directory of the skills that a setting names |
 | `file_unreadable` | error | A file or directory exists and cannot be read |
 | `yaml_invalid` | error | The file is not valid YAML, or a value is of the wrong kind, such as a text instead of a list |
 | `key_unknown` | error, warning | A key ToolMesh does not know. An error in `backends.yaml`, `authz.yaml` and SSH command files, which it then refuses; a warning in the other files, where it ignores the key |
-| `entry_invalid` | error | An entry that breaks a rule of its file |
-| `entry_doubtful` | warning | An entry or a policy that ToolMesh loads, but not as it is written, or that cannot work: a setting replaced by its default, a private key that is none, a program that is not found, an `authz.yaml` that lets no caller call a tool, a second YAML document that is ignored |
+| `entry_invalid` | error | An entry that breaks a rule of its file, or instructions or a skill that ToolMesh cannot use |
+| `entry_doubtful` | warning | An entry or a policy that ToolMesh loads, but not as it is written, or that cannot work: a setting replaced by its default, a private key that is none, a program that is not found, instructions longer than Claude Code shows, a directory of a skill without `SKILL.md`, an `authz.yaml` that lets no caller call a tool, a second YAML document that is ignored |
 | `name_duplicate` | error | Two backends or units have the same name |
 | `backend_refused` | error | ToolMesh does not load the backend or the unit |
 | `spec_invalid` | error | A DADL, an SSH command file or a TypeScript tool definition cannot be used |

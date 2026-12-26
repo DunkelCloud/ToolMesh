@@ -90,6 +90,7 @@ func checkConfiguration(ctx context.Context) checkReport {
 	c.checkAuthz(tools, ids)
 	c.checkCallerClasses()
 	c.checkPolicies(tools)
+	c.checkGuidance()
 	if v := os.Getenv(softMemoryLimitEnv); v != "" {
 		if _, ok := parseSoftMemoryLimit(v); !ok {
 			c.setting(severityWarning, codeSettingIgnored, softMemoryLimitEnv+" is ignored: it is no positive number of bytes")

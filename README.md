@@ -247,7 +247,7 @@ docker compose run --rm toolmesh check
 /app/config/authz.yaml:4: error: grant 1: there is no backend "githb" (similar: github) [backend_unknown]
 ```
 
-It reads the environment, `backends.yaml` with its DADLs, `users.yaml`, `apikeys.yaml`, `authz.yaml` and the policies as a start does, compares the names they use for each other, and reports everything it finds with file and line. It writes nothing and connects to no backend, so it runs next to a ToolMesh that is in use. To see whether your configuration works with a new version, run `docker compose pull toolmesh` first: the check then uses the new image, and the running container keeps the old one until `docker compose up -d`. `--json` prints the findings for scripts, and the exit code is 1 when there is an error. The codes are in [Checking the configuration](docs/configuration.md#checking-the-configuration-toolmesh-check).
+It reads the environment, `backends.yaml` with its DADLs, `users.yaml`, `apikeys.yaml`, `authz.yaml`, the policies, the instructions and the skills as a start does, compares the names they use for each other, and reports everything it finds with file and line. It writes nothing and connects to no backend, so it runs next to a ToolMesh that is in use. To see whether your configuration works with a new version, run `docker compose pull toolmesh` first: the check then uses the new image, and the running container keeps the old one until `docker compose up -d`. `--json` prints the findings for scripts, and the exit code is 1 when there is an error. The codes are in [Checking the configuration](docs/configuration.md#checking-the-configuration-toolmesh-check).
 
 ## Getting help
 

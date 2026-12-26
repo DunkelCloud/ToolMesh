@@ -33,7 +33,7 @@ import (
 )
 
 const (
-	echoSecret = "echo/Secret+0123="         //nolint:gosec // test fixture, not a credential
+	echoSecret = "echo/Secret+0123="         //nolint:gosec // test fixture, not a credential; gitleaks:allow
 	echoToken  = "echo-token-of-the-session" //nolint:gosec // test fixture, not a credential
 	echoCookie = "echo-cookie-of-the-login"
 )

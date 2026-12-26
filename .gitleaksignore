@@ -6,3 +6,6 @@
 # SHA-256 values of test approver keys in internal/authz/approvers_test.go.
 5b68f89c2adb6de117ea772c144dbf2f19d0907d:internal/authz/approvers_test.go:generic-api-key:27
 5b68f89c2adb6de117ea772c144dbf2f19d0907d:internal/authz/approvers_test.go:generic-api-key:28
+
+# A made-up credential in internal/backend/echoedcreds_test.go.
+dd7227c72d59f542b1ffbec97864fd7a693faef4:internal/backend/echoedcreds_test.go:generic-api-key:36

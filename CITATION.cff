@@ -1,0 +1,32 @@
+cff-version: 1.2.0
+message: "If you use ToolMesh in your research, please cite the paper on DADL (Dunkel API Description Language), the format it runs."
+title: ToolMesh
+type: software
+abstract: "Self-hosted MCP gateway with authorization, credential injection, audit logging and output policies. It serves REST APIs described in DADL (Dunkel API Description Language) as MCP tools."
+authors:
+  - family-names: Dunkel
+    given-names: Axel
+    affiliation: Dunkel Cloud GmbH
+    orcid: "https://orcid.org/0009-0007-5885-354X"
+repository-code: "https://github.com/DunkelCloud/ToolMesh"
+url: "https://www.toolmesh.io/"
+license: Apache-2.0
+keywords:
+  - MCP
+  - Model Context Protocol
+  - LLM agents
+  - DADL
+  - Dunkel API Description Language
+preferred-citation:
+  type: article
+  title: "DADL: A Declarative Description Language for Enterprise Tool Libraries in LLM Agent Systems"
+  authors:
+    - family-names: Dunkel
+      given-names: Axel
+      affiliation: Dunkel Cloud GmbH
+      orcid: "https://orcid.org/0009-0007-5885-354X"
+  year: 2026
+  month: 5
+  journal: "arXiv preprint arXiv:2605.05247"
+  doi: 10.48550/arXiv.2605.05247
+  url: "https://arxiv.org/abs/2605.05247"

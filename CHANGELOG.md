@@ -53,6 +53,13 @@ for the full narrative and details.
   keys only, audit trail in the log) starts with the default preset now;
   `TOOLMESH_AUTHZ_PRESET=open` keeps every tool open to every caller. See
   [Upgrading](docs/configuration.md#upgrading-an-installation-that-ran-without-authorization).
+- A DADL that lists `redact` in `requires.features` is no longer loaded when
+  its masking may not take effect as written: with an unknown key in a
+  `response` block, such as a misspelled `redact`, with `redact` at a place
+  where nothing reads it, or without any `redact` path. Until now ToolMesh
+  logged a warning and served the results unmasked. The error names the key
+  and its line. A file without the entry still loads with a warning. See
+  [Unknown keys in a DADL](docs/configuration.md#unknown-keys-in-a-dadl).
 - The embedded OpenFGA is v1.23.1 (was v1.22.0), with the fixes of the five
   OpenFGA advisories that v1.23.0 resolves. One of them concerns the
   embedded engine:
@@ -89,6 +96,18 @@ for the full narrative and details.
 
 ### Added
 
+- A setup skill for coding agents, `plugins/toolmesh`: an agent such as
+  Claude Code or Codex installs ToolMesh for NetBox, Checkmk or Zammad, up to
+  the first successful read-only call, and connects the client. The user
+  enters the credentials; the skill tells the agent not to ask for them and
+  not to read them. It installs as a plugin
+  (`claude plugin marketplace add DunkelCloud/ToolMesh`, then
+  `claude plugin install toolmesh@toolmesh`), and other agents read the one
+  file `SKILL.md`. See
+  [Let an agent set it up](README.md#let-an-agent-set-it-up).
+- `test/agentinstall` runs coding agents with that skill in fresh containers
+  against test instances of the three products and reports for each how far it
+  got, how long it took and whether a credential reached its transcript.
 - `toolmesh doctor` prints a report about an installation: version,
   backends, whether their credentials are set and their hosts answer, and
   the class of the latest failures. It holds no credential values, host
@@ -136,6 +155,10 @@ for the full narrative and details.
 
 ### Changed
 
+- `lint-dadl` reports two more mistakes as errors: a key that DADL defines
+  only at another place, such as `redact` directly under a tool, which was a
+  warning about a gap in ToolMesh, and `redact` or `idempotency` used without
+  the entry in `requires.features` that the DADL spec demands.
 - The store for credentials of users (`user-credentials.json`) asks the
   operating system to write its directory to disk after each change, where
   the system can do that for a directory, so that a change holds through a
@@ -165,6 +188,10 @@ for the full narrative and details.
 
 ### Fixed
 
+- `LICENSE` has the wording of the official Apache License 2.0 again. Three
+  places differed by one word each ("the Licensor", "any notices"), so
+  pkg.go.dev showed the license as UNKNOWN and hid the package
+  documentation. The license itself does not change.
 - A call of an OAuth2 backend with `user_credentials` that was refused
   because a credential is not set named the credential `oauth2`, which does
   not exist. The error now names the one to set, such as the client id; so

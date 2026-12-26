@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -108,8 +110,9 @@ func Parse(path string) (*Spec, error) {
 //
 // Keys the runtime does not implement are collected into Spec.Warnings and
 // otherwise ignored (DADL spec §15.3 warn-and-ignore) — except when the
-// file's requires block names a missing capability, which refuses the load
-// entirely (fail-closed, ADR-0003).
+// file's requires block names a missing capability, or lists redact and the
+// file's masking may not take effect as written (see checkRequiredRedact).
+// Both refuse the load entirely (fail-closed, ADR-0003).
 func ParseBytes(data []byte) (*Spec, error) {
 	var spec Spec
 	if err := yaml.Unmarshal(data, &spec); err != nil {
@@ -118,9 +121,13 @@ func ParseBytes(data []byte) (*Spec, error) {
 	if err := Validate(&spec); err != nil {
 		return nil, fmt.Errorf("validate dadl: %w", err)
 	}
-	spec.Warnings = append(unknownKeyWarnings(data), healthWarnings(&spec.Backend)...)
-	spec.Warnings = append(spec.Warnings, refreshTokenRotationWarnings(&spec)...)
+	unknown, others := unknownKeys(data)
+	spec.Warnings = slices.Concat(others, unknownKeyWarnings(unknown),
+		healthWarnings(&spec.Backend), refreshTokenRotationWarnings(&spec))
 	if err := checkRequires(&spec, version.Version); err != nil {
+		return nil, fmt.Errorf("refusing to load dadl: %w", err)
+	}
+	if err := checkRequiredRedact(&spec, data, unknown); err != nil {
 		return nil, fmt.Errorf("refusing to load dadl: %w", err)
 	}
 	// Normalize CRLF to LF so the same file produces the same hash on Windows and Linux.
@@ -133,6 +140,10 @@ func ParseBytes(data []byte) (*Spec, error) {
 // yamlFieldErrRe matches the unknown-field messages gopkg.in/yaml.v3 emits
 // under Decoder.KnownFields(true): "line N: field F not found in type T".
 var yamlFieldErrRe = regexp.MustCompile(`^line (\d+): field (\S+) not found in type (\S+)$`)
+
+// typeResponseConfig is the name yaml.v3 gives [ResponseConfig] in its
+// unknown-field messages.
+const typeResponseConfig = "dadl.ResponseConfig"
 
 // yamlTypeContext maps the Go struct names appearing in yaml.v3 unknown-field
 // messages to the DADL document location they represent, so warnings speak
@@ -152,8 +163,9 @@ var yamlTypeContext = map[string]string{
 	"dadl.ErrorConfig":         "errors",
 	"dadl.RateLimitConfig":     "errors.rate_limit",
 	"dadl.RetryStrategyConfig": "errors.retry_strategy",
-	"dadl.ResponseConfig":      "response",
+	typeResponseConfig:         "response",
 	"dadl.ToolDef":             "tool definition",
+	"dadl.IdempotencyConfig":   "idempotency",
 	"dadl.ParamDef":            "parameter definition",
 	"dadl.BodyDef":             "body",
 	"dadl.CompositeDef":        "composite definition",
@@ -164,68 +176,88 @@ var yamlTypeContext = map[string]string{
 	"dadl.UploadConfig":        "upload",
 }
 
-// unknownKeyWarnings re-decodes data strictly and reports every key this
-// runtime does not know, implementing the spec §15.3 runtime policy: warn
-// and ignore, so a file using only additive newer features keeps working —
-// degraded but visibly. Underscore-prefixed keys are the spec's YAML anchor
-// workspace and stay silent.
+// unknownKey is a key that this runtime does not know, at one place of a
+// DADL document.
+type unknownKey struct {
+	field  string
+	goType string // the struct the key was met in, as yaml.v3 names it
+	line   int
+}
+
+// context names the document location of the key in spec language.
+func (k unknownKey) context() string {
+	if context, ok := yamlTypeContext[k.goType]; ok {
+		return context
+	}
+	return strings.TrimPrefix(k.goType, "dadl.")
+}
+
+// unknownKeys re-decodes data strictly and returns every key this runtime
+// does not know, in document order. Underscore-prefixed keys are the spec's
+// YAML anchor workspace and are left out. A message of the decoder that is
+// not about an unknown field is returned in others as it is.
 //
 // It relies on the lenient decode in ParseBytes having succeeded: the only
 // errors the strict re-decode can add are unknown-field errors.
-func unknownKeyWarnings(data []byte) []string {
+func unknownKeys(data []byte) (keys []unknownKey, others []string) {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	var strict Spec
 	err := dec.Decode(&strict)
 	if err == nil {
-		return nil
+		return nil, nil
 	}
 	var typeErr *yaml.TypeError
 	if !errors.As(err, &typeErr) {
 		// Unexpected given the lenient decode succeeded — surface rather than drop.
-		return []string{fmt.Sprintf("strict re-parse failed: %v", err)}
+		return nil, []string{fmt.Sprintf("strict re-parse failed: %v", err)}
 	}
-	// Aggregate per key and location kind: a key repeated across many tools
-	// (e.g. max_body_size on every upload tool) yields one warning with a
-	// count, not one per occurrence.
-	type unknownKey struct {
-		field, context, firstLine string
-		count                     int
-	}
-	var warnings []string
-	var order []*unknownKey
-	seen := make(map[string]*unknownKey)
 	for _, msg := range typeErr.Errors {
 		m := yamlFieldErrRe.FindStringSubmatch(msg)
 		if m == nil {
-			warnings = append(warnings, msg)
+			others = append(others, msg)
 			continue
 		}
-		line, field, goType := m[1], m[2], m[3]
-		if strings.HasPrefix(field, "_") {
+		line, convErr := strconv.Atoi(m[1])
+		if convErr != nil {
+			others = append(others, msg)
 			continue
 		}
-		dedupeKey := field + "\x00" + goType
-		if entry, ok := seen[dedupeKey]; ok {
-			entry.count++
+		if strings.HasPrefix(m[2], "_") {
 			continue
 		}
-		context, ok := yamlTypeContext[goType]
-		if !ok {
-			context = strings.TrimPrefix(goType, "dadl.")
-		}
-		entry := &unknownKey{field: field, context: context, firstLine: line, count: 1}
-		seen[dedupeKey] = entry
-		order = append(order, entry)
+		keys = append(keys, unknownKey{field: m[2], goType: m[3], line: line})
 	}
-	for _, e := range order {
-		location := fmt.Sprintf("line %s", e.firstLine)
-		if e.count > 1 {
-			location = fmt.Sprintf("%d occurrences, first at line %s", e.count, e.firstLine)
+	return keys, others
+}
+
+// unknownKeyWarnings words the spec §15.3 runtime policy for keys: warn and
+// ignore, so a file using only additive newer features keeps working —
+// degraded but visibly.
+//
+// It aggregates per key and location kind: a key repeated across many tools
+// (e.g. max_body_size on every upload tool) yields one warning with a
+// count, not one per occurrence.
+func unknownKeyWarnings(keys []unknownKey) []string {
+	type kind struct{ field, goType string }
+	counts := make(map[kind]int)
+	var order []unknownKey
+	for _, k := range keys {
+		id := kind{k.field, k.goType}
+		if counts[id] == 0 {
+			order = append(order, k)
+		}
+		counts[id]++
+	}
+	warnings := make([]string, 0, len(order))
+	for _, k := range order {
+		location := fmt.Sprintf("line %d", k.line)
+		if n := counts[kind{k.field, k.goType}]; n > 1 {
+			location = fmt.Sprintf("%d occurrences, first at line %d", n, k.line)
 		}
 		warnings = append(warnings, fmt.Sprintf(
 			"%s%q in %s (%s): not implemented by this ToolMesh version, ignored (DADL spec 15.3)",
-			unknownKeyWarningPrefix, e.field, e.context, location))
+			unknownKeyWarningPrefix, k.field, k.context(), location))
 	}
 	return warnings
 }

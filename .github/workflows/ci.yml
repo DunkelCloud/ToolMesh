@@ -53,7 +53,18 @@ jobs:
         run: go vet ./...
 
       - name: Test
-        run: go test -v ./...
+        run: go test -v -coverprofile=coverage.out ./...
+
+      # The README states "coverage >= 80 %" and links here. The job summary
+      # shows the measured total; the step fails when it drops below 80 %.
+      - name: Coverage
+        run: |
+          total=$(go tool cover -func=coverage.out | awk '/^total:/ {sub(/%/, "", $3); print $3}')
+          echo "Total statement coverage: ${total} %" | tee -a "$GITHUB_STEP_SUMMARY"
+          awk -v t="$total" 'BEGIN { exit (t >= 80) ? 0 : 1 }' || {
+            echo "::error::Coverage ${total} % is below 80 %"
+            exit 1
+          }
 
       # The DADL files shipped in this repository were never checked by CI.
       # Registry CI covers only what is published to the registry, so a file

@@ -17,12 +17,12 @@ package dadl
 import (
 	"fmt"
 	"maps"
-	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/DunkelCloud/ToolMesh/internal/version"
 )
 
 // implementedFeatures lists the DADL feature identifiers (spec §15.3) this
@@ -283,7 +283,7 @@ func checkRequires(spec *Spec, runtimeVersion string) error {
 	if err != nil {
 		return fmt.Errorf("requires.toolmesh: %w", err)
 	}
-	current, ok := parseVersion(runtimeVersion)
+	current, ok := version.Parse(runtimeVersion)
 	if !ok {
 		spec.Warnings = append(spec.Warnings, fmt.Sprintf(
 			"requires.toolmesh %q not checked: running version %q is not a semver literal",
@@ -298,54 +298,15 @@ func checkRequires(spec *Spec, runtimeVersion string) error {
 	return nil
 }
 
-// versionLiteralRe matches a version literal: optional v prefix,
-// MAJOR.MINOR with optional .PATCH.
-var versionLiteralRe = regexp.MustCompile(`^v?(\d+)\.(\d+)(?:\.(\d+))?$`)
-
-// parseVersion parses a semver literal into a comparable [major, minor,
-// patch] triple. A missing patch component defaults to 0. Prerelease and
-// build suffixes are not supported and report ok=false.
-func parseVersion(s string) (v [3]int, ok bool) {
-	m := versionLiteralRe.FindStringSubmatch(strings.TrimSpace(s))
-	if m == nil {
-		return v, false
-	}
-	for i, part := range m[1:] {
-		if part == "" {
-			continue // optional patch
-		}
-		n, err := strconv.Atoi(part)
-		if err != nil {
-			return v, false // digits only per regexp; guards absurd lengths
-		}
-		v[i] = n
-	}
-	return v, true
-}
-
-// compareVersions returns -1, 0, or 1 as a is less than, equal to, or
-// greater than b.
-func compareVersions(a, b [3]int) int {
-	for i := range a {
-		switch {
-		case a[i] < b[i]:
-			return -1
-		case a[i] > b[i]:
-			return 1
-		}
-	}
-	return 0
-}
-
 // versionClause is one comparison of a requires.toolmesh range.
 type versionClause struct {
 	op string // ">=", ">", "<=", "<", "="
-	v  [3]int
+	v  version.Number
 }
 
 // satisfiedBy reports whether version cur fulfills the clause.
-func (c versionClause) satisfiedBy(cur [3]int) bool {
-	cmp := compareVersions(cur, c.v)
+func (c versionClause) satisfiedBy(cur version.Number) bool {
+	cmp := cur.Compare(c.v)
 	switch c.op {
 	case ">=":
 		return cmp >= 0
@@ -384,7 +345,7 @@ func parseVersionRange(rangeExpr string) ([]versionClause, error) {
 				break
 			}
 		}
-		v, ok := parseVersion(rest)
+		v, ok := version.Parse(rest)
 		if !ok {
 			return nil, fmt.Errorf("invalid version %q in range %q (expected MAJOR.MINOR[.PATCH])", rest, rangeExpr)
 		}

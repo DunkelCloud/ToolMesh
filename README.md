@@ -86,7 +86,7 @@ The script runs in a sandbox (goja), in a process of its own with a memory and a
 
 ToolMesh is at version 0.x. A minor release can still change the configuration; the [changelog](CHANGELOG.md) lists under *Changed* and *Deprecated* what an operator has to adjust.
 
-`docker compose up` pulls the latest release (`ghcr.io/dunkelcloud/toolmesh:latest`, at present v0.7.0). This README describes `main`; when `main` is ahead of the latest release, this section names what the release does not have yet: `toolmesh check` ([Checking the configuration](#checking-the-configuration)), instructions and skills ([Instructions and Skills](docs/configuration.md#instructions-and-skills)), `toolmesh doctor` and the setup help ([Getting help](#getting-help)), and the error classes and the install source in the [telemetry](#telemetry).
+`docker compose up` pulls the latest release (`ghcr.io/dunkelcloud/toolmesh:latest`, at present v0.7.0). This README describes `main`; when `main` is ahead of the latest release, this section names what the release does not have yet: `toolmesh check` ([Checking the configuration](#checking-the-configuration)), instructions and skills ([Instructions and Skills](docs/configuration.md#instructions-and-skills)), `toolmesh doctor` and the setup help ([Getting help](#getting-help)), the check for new releases ([New versions](#new-versions)), and the error classes and the install source in the [telemetry](#telemetry).
 
 ## Getting started
 
@@ -261,7 +261,11 @@ It prints the version, every backend with the state of its credentials (set or n
 
 If you do not get on with it, open a [request for help](https://github.com/DunkelCloud/ToolMesh/issues/new?template=setup-help.yml). The report has a field of its own there; it names your backends, so read it before you paste it. The start log has a link that fills in your version, and so does the answer to a call of a backend that has not worked yet. What the report shows is described in [Diagnostics](docs/configuration.md#diagnostics-toolmesh-doctor).
 
-To hear about new versions, choose *Watch*, *Custom*, *Releases* on the [repository page](https://github.com/DunkelCloud/ToolMesh).
+## New versions
+
+ToolMesh asks GitHub for its latest release, a few minutes after a start and then once a day. When that is newer than the one you run, it writes a warning with a link to the release notes into the log; `toolmesh doctor` and the metric `toolmesh_update_available` show it too. ToolMesh does not update itself. The request says nothing about your installation, not even its version; GitHub sees the sender's IP address. `TOOLMESH_UPDATE_CHECK=false` in `.env` turns the check off, and the telemetry setting below does not affect it. More in [New Releases](docs/configuration.md#new-releases).
+
+To get an e-mail instead, choose *Watch*, *Custom*, *Releases* on the [repository page](https://github.com/DunkelCloud/ToolMesh).
 
 ## What it does not do
 

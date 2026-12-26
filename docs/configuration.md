@@ -3198,14 +3198,14 @@ It reads the configuration with the loaders the server uses and changes nothing.
 
 | Part | What it says |
 |------|--------------|
-| Head | Version, commit and platform; whether the server answers on this machine and its health; TLS, authorization mode, credential store, telemetry with the install source, credentials of users, number of units |
+| Head | Version, commit and platform; whether there is a [newer release](#new-releases); whether the server answers on this machine and its health; TLS, authorization mode, credential store, telemetry with the install source, credentials of users, number of units |
 | Per backend | Transport and DADL file name; whether the entry loads, and if not, what the loader says; each credential and whether it is set, by its variable when it is and by its setting when it is not; whether the host answers, or for a stdio backend whether the program is there; what the health check says when it fails; when a call last succeeded and last failed |
 | Latest failures | Time, class and backend of the ten latest failed calls |
 | Link | A request for help on GitHub with the version filled in |
 
 **What it leaves out.** Values of credentials, host names, URLs, paths and error texts. An error text can quote a setting or an address, so the report names the setting, the line or the class of the failure instead, and the server's log has the text. It does name your backends and the variables of their credentials: read it before you pass it on. A credential that is not set appears as its setting, such as `auth.credential in github.dadl` or `api_key_env in backends.yaml`, and not as the name that stands there: when somebody has written the key itself where the name of its variable belongs, that name is the key. For a REST backend, the start log names the variable that is missing.
 
-**What it does on the network.** It sends one `HEAD` request without credentials to the base URL of each REST backend and the URL of each MCP server, and opens a TCP connection to each SSH host. Any answer counts as "host answers", also 401 or 404. It does not log in anywhere, starts no stdio backend, and so does not find out whether a credential is right; the latest failures tell that. `-offline` leaves these requests out. With `CREDENTIAL_STORE=command` it runs the credential command once, as a start does.
+**What it does on the network.** It sends one `HEAD` request without credentials to the base URL of each REST backend and the URL of each MCP server, and opens a TCP connection to each SSH host. Any answer counts as "host answers", also 401 or 404. It does not log in anywhere, starts no stdio backend, and so does not find out whether a credential is right; the latest failures tell that. `-offline` leaves these requests out. It also asks GitHub for the [latest release](#new-releases), unless `TOOLMESH_UPDATE_CHECK` is `false`; `-offline` leaves that out too. With `CREDENTIAL_STORE=command` it runs the credential command once, as a start does.
 
 The exit code is 0 whatever the report says, and 2 for a wrong argument.
 
@@ -3252,6 +3252,26 @@ A report has one entry per loaded DADL with exactly these fields:
 Not sent: users, keys, parameters, URLs, host names, names of backends or tools, error texts, status codes, and the content of requests and answers. The receiving endpoint sees the sender's IP address, as with any HTTP request.
 
 To discard the site ID, stop ToolMesh and remove `site_id` from `toolmesh.json`; the next start creates a new one.
+
+## New Releases
+
+ToolMesh asks GitHub for its latest release, the first time one to five minutes after a start and then every 24 hours. When that release is newer than the version that runs, you see it in three places:
+
+- In the log, one `WARN` line per check, `a newer release of ToolMesh is available`, with both versions and the address of the release notes.
+- In the report of [`toolmesh doctor`](#diagnostics-toolmesh-doctor), under `latest release`. The report asks GitHub itself.
+- In the metric [`toolmesh_update_available`](metrics.md#toolmesh_update_available-gauge), for an alert.
+
+ToolMesh does not update itself. `/health` and the answers to clients do not mention the release: `/health` needs no login, and an outdated version is nothing to tell a stranger. The metrics need no login either, so keep [their listener](metrics.md#endpoint) off public interfaces.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `TOOLMESH_UPDATE_CHECK` | `true` | `false` turns the check off. A value that is no boolean fails startup |
+
+The check is one `GET` request to `https://api.github.com/repos/DunkelCloud/ToolMesh/releases/latest`. It carries no credentials and nothing about the installation, not even the version that runs; GitHub sees the sender's IP address, as with any HTTP request. A redirect is followed only on that host. The check is separate from the [telemetry](#telemetry), so `DO_NOT_SEND_ANONYMOUS_STATISTICS=yes` leaves it on.
+
+A check without a usable answer, for example because the network does not let the request out, changes nothing else: ToolMesh writes an `INFO` line and tries again a day later.
+
+Only a release has a version to compare. The image `dev` and other builds from between two releases send no request and say so in one `INFO` line after the start.
 
 ## Docker Compose Databases
 

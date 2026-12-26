@@ -18,34 +18,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
-)
 
-func TestParseVersion(t *testing.T) {
-	tests := []struct {
-		in     string
-		want   [3]int
-		wantOK bool
-	}{
-		{"0.9.0", [3]int{0, 9, 0}, true},
-		{"1.2", [3]int{1, 2, 0}, true},
-		{"v1.2.3", [3]int{1, 2, 3}, true},
-		{" 1.0.0 ", [3]int{1, 0, 0}, true},
-		{testVersionDev, [3]int{}, false},
-		{"1.0.0-rc1", [3]int{}, false},
-		{"1", [3]int{}, false},
-		{"", [3]int{}, false},
-	}
-	for _, tt := range tests {
-		got, ok := parseVersion(tt.in)
-		if ok != tt.wantOK {
-			t.Errorf("parseVersion(%q) ok = %v, want %v", tt.in, ok, tt.wantOK)
-			continue
-		}
-		if ok && got != tt.want {
-			t.Errorf("parseVersion(%q) = %v, want %v", tt.in, got, tt.want)
-		}
-	}
-}
+	"github.com/DunkelCloud/ToolMesh/internal/version"
+)
 
 func TestVersionRange(t *testing.T) {
 	tests := []struct {
@@ -81,7 +56,7 @@ func TestVersionRange(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parseVersionRange(%q) unexpected error: %v", tt.rangeExpr, err)
 			}
-			current, ok := parseVersion(tt.current)
+			current, ok := version.Parse(tt.current)
 			if !ok {
 				t.Fatalf("bad test fixture version %q", tt.current)
 			}

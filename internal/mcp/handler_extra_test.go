@@ -260,7 +260,7 @@ func TestBuildBackendDescription(t *testing.T) {
 		},
 	}
 	h := NewHandler(nil, mb, nil, "", nil, newQuietMCPLogger(), false)
-	desc := h.buildBackendDescription()
+	desc := h.buildBackendDescription(maxToolDescription)
 	if !strings.Contains(desc, testBackendNameGitHub) || !strings.Contains(desc, "jira") {
 		t.Errorf("desc missing backend names: %s", desc)
 	}
@@ -272,7 +272,7 @@ func TestBuildBackendDescription(t *testing.T) {
 func TestBuildBackendDescription_NoSummarizer(t *testing.T) {
 	// mockTestBackend doesn't implement BackendSummarizer.
 	h := NewHandler(nil, &mockTestBackend{}, nil, "", nil, newQuietMCPLogger(), false)
-	if desc := h.buildBackendDescription(); desc != "" {
+	if desc := h.buildBackendDescription(maxToolDescription); desc != "" {
 		t.Errorf("expected empty, got %q", desc)
 	}
 }
@@ -382,7 +382,7 @@ func TestBuildGroupedHints(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := buildGroupedHints(tc.infos)
+			got := buildGroupedHints(tc.infos, maxToolDescription)
 			if got != tc.want {
 				t.Errorf("buildGroupedHints() = %q\nwant %q", got, tc.want)
 			}
@@ -403,7 +403,7 @@ func TestBuildBackendDescription_GroupsSharedSpecs(t *testing.T) {
 		},
 	}
 	h := NewHandler(nil, mb, nil, "", nil, newQuietMCPLogger(), false)
-	desc := h.buildBackendDescription()
+	desc := h.buildBackendDescription(maxToolDescription)
 
 	// Every instance name must appear in the "Available backends" line.
 	for _, name := range []string{testHostDokuWikiCloud, testHostnameDokuWiki, testBackendMemorizer} {

@@ -2482,6 +2482,8 @@ backends:
 
 Without `hint_required_for` the hint is advice. ToolMesh attaches it to the first tool call each user makes into the backend and forgets on restart whom it has told. It cannot tell one conversation from the next, because an MCP request carries no session, so a second conversation of the same user gets no hint.
 
+A backend without a description of its own, such as an MCP server, also shows its hint in the description of `execute_code`, which a model sees before its first call. The hints of these backends stand there first, and the descriptions of the other backends follow. ToolMesh keeps the whole text within the 16,384 characters that Claude Code passes on. With many backends it shortens the longest descriptions, which then end in `…`; `discover_tools` finds the tools of every backend either way.
+
 With `hint_required_for` the hint is a precondition and reaches every conversation:
 
 - **Which tools.** The list names access classes, single tools, or both. A class (`read`, `write`, `admin`, `dangerous` or one a DADL defines) covers every tool of that class. A tool name covers that tool, written as the backend calls it (`create_page`) or with the backend prefix (`wiki_create_page`). `all` covers every tool of the backend, including tools without a class. An entry that covers no tool, such as a misspelled name, is reported in the log with a warning at startup.

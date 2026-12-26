@@ -56,6 +56,18 @@ for the full narrative and details.
 
 ### Added
 
+- A setup skill for coding agents, `plugins/toolmesh`: an agent such as
+  Claude Code or Codex installs ToolMesh for NetBox, Checkmk or Zammad, up to
+  the first successful read-only call, and connects the client. The user
+  enters the credentials; the skill tells the agent not to ask for them and
+  not to read them. It installs as a plugin
+  (`claude plugin marketplace add DunkelCloud/ToolMesh`, then
+  `claude plugin install toolmesh@toolmesh`), and other agents read the one
+  file `SKILL.md`. See
+  [Let an agent set it up](README.md#let-an-agent-set-it-up).
+- `test/agentinstall` runs coding agents with that skill in fresh containers
+  against test instances of the three products and reports for each how far it
+  got, how long it took and whether a credential reached its transcript.
 - `toolmesh doctor` prints a report about an installation: version,
   backends, whether their credentials are set and their hosts answer, and
   the class of the latest failures. It holds no credential values, host

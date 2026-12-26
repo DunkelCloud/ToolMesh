@@ -41,7 +41,8 @@ func TestLoadConfig(t *testing.T) {
 
 func TestEnvInt_Invalid(t *testing.T) {
 	t.Setenv("TEST_INVALID_INT", "not-a-number")
-	if got := envInt("TEST_INVALID_INT", 42); got != 42 {
+	var env envReader
+	if got := env.int("TEST_INVALID_INT", 42); got != 42 {
 		t.Errorf("got %d", got)
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/DunkelCloud/ToolMesh/internal/yamlfile"
 	"gopkg.in/yaml.v3"
 )
 
@@ -216,35 +217,58 @@ func LoadFile(path string) (*File, error) {
 	return ParseFile(data)
 }
 
+// Keys of the authz config file.
+const (
+	keyPreset    = "preset"
+	keyGrants    = "grants"
+	keyDenies    = "denies"
+	keyKits      = "kits"
+	keyApprovers = "approvers"
+)
+
 // ParseFile parses and validates the content of an authz config file.
 func ParseFile(data []byte) (*File, error) {
+	f, problems := CheckFile(data)
+	if len(problems) > 0 {
+		return nil, yamlfile.First(problems)
+	}
+	return f, nil
+}
+
+// CheckFile parses the content of an authz config file and returns everything
+// that is wrong with it, with the lines. ParseFile refuses the file for the
+// first of these. The file returned holds what could be read, for a report
+// that goes on after a problem; it is in force nowhere.
+func CheckFile(data []byte) (*File, []yamlfile.Problem) {
 	var f File
+	var problems []yamlfile.Problem
+	index := yamlfile.NewIndex(data)
+	add := func(err error, path ...any) {
+		problems = append(problems, yamlfile.Problem{Line: index.Line(path...), Err: fmt.Errorf("authz config: %w", err)})
+	}
+
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	if err := dec.Decode(&f); err != nil && !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("parse authz config: %w", err)
+		problems = append(problems, yamlfile.Problem{Line: yamlfile.LineOf(err), Err: fmt.Errorf("parse authz config: %w", err)})
 	}
 	if f.Preset != "" && !ValidPreset(f.Preset) {
-		return nil, fmt.Errorf("authz config: unknown preset %q (must be %q, %q or %q)", f.Preset, PresetSingleUser, PresetTeam, PresetOpen)
+		add(fmt.Errorf("unknown preset %q (must be %q, %q or %q)", f.Preset, PresetSingleUser, PresetTeam, PresetOpen), keyPreset)
 	}
 	for i, g := range f.Grants {
 		if err := g.Validate(); err != nil {
-			return nil, fmt.Errorf("authz config: grant %d: %w", i+1, err)
+			add(fmt.Errorf("grant %d: %w", i+1, err), keyGrants, i)
 		}
 	}
 	for i, g := range f.Denies {
 		if err := g.Validate(); err != nil {
-			return nil, fmt.Errorf("authz config: deny %d: %w", i+1, err)
+			add(fmt.Errorf("deny %d: %w", i+1, err), keyDenies, i)
 		}
 	}
 	kits := kitsFromFile(f.Kits)
-	if err := validateKits(kits); err != nil {
-		return nil, fmt.Errorf("authz config: %w", err)
-	}
-	if err := validateApprovers(f.Approvers, kits); err != nil {
-		return nil, fmt.Errorf("authz config: %w", err)
-	}
-	return &f, nil
+	checkKits(kits, func(name string, err error) { add(err, keyKits, name) })
+	checkApprovers(f.Approvers, kits, func(i int, err error) { add(err, keyApprovers, i) })
+	return &f, problems
 }
 
 // Validate checks that the grant names exactly one subject and at least one

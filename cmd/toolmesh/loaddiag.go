@@ -86,19 +86,25 @@ const (
 func warnMissingCredentials(logger *slog.Logger, entry backend.BackendEntry, adapter *backend.RESTAdapter) {
 	ctx, cancel := context.WithTimeout(context.Background(), missingCredentialsTimeout)
 	defer cancel()
-	msg := unsetWarning
-	switch {
-	case adapter.HasSessionLogin():
-		msg = unsetLoginWarning
-	case adapter.AuthenticatesAsUser():
-		msg = unsetUserWarning
-	}
+	msg := unsetCredentialWarning(adapter)
 	for _, name := range adapter.MissingCredentials(ctx) {
 		logger.Warn(msg,
 			"name", entry.Name,
 			"credential", name,
 			"variable", credentialVariable(name, entry.Env))
 	}
+}
+
+// unsetCredentialWarning returns the warning about a credential of a REST
+// backend that is not set.
+func unsetCredentialWarning(adapter *backend.RESTAdapter) string {
+	switch {
+	case adapter.HasSessionLogin():
+		return unsetLoginWarning
+	case adapter.AuthenticatesAsUser():
+		return unsetUserWarning
+	}
+	return unsetWarning
 }
 
 // credentialVariable returns the variable the credential name is read

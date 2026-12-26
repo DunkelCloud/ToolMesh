@@ -58,7 +58,27 @@ type UserStore struct {
 
 	// problems lists what in the file is most likely a mistake, although it
 	// loads (see Problems).
-	problems []string
+	problems []EntryProblem
+}
+
+// EntryProblem is a doubtful or refused entry of users.yaml or apikeys.yaml.
+type EntryProblem struct {
+	// Index is the position of the entry in its list, -1 when the problem is
+	// about the whole file.
+	Index int
+	Text  string
+}
+
+// problemTexts returns what the problems say.
+func problemTexts(problems []EntryProblem) []string {
+	if len(problems) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(problems))
+	for _, p := range problems {
+		out = append(out, p.Text)
+	}
+	return out
 }
 
 // NewUserStore loads users from a YAML file. Returns nil if the file doesn't
@@ -91,9 +111,9 @@ func ParseUserStore(data []byte, limiter *CompareLimiter) (*UserStore, error) {
 		return nil, fmt.Errorf("parse users config: %w", err)
 	}
 	var users []UserEntry
-	var problems []string
+	var problems []EntryProblem
 	if file.Users == nil {
-		problems = append(problems, "the file has no users list")
+		problems = append(problems, EntryProblem{Index: -1, Text: "the file has no users list"})
 	} else {
 		users = *file.Users
 	}
@@ -113,9 +133,9 @@ func ParseUserStore(data []byte, limiter *CompareLimiter) (*UserStore, error) {
 		name := users[i].Username
 		switch {
 		case name == "":
-			problems = append(problems, fmt.Sprintf("user %d has no username", i+1))
+			problems = append(problems, EntryProblem{Index: i, Text: fmt.Sprintf("user %d has no username", i+1)})
 		case store.users[name] != nil:
-			problems = append(problems, fmt.Sprintf("username %q is listed more than once", name))
+			problems = append(problems, EntryProblem{Index: i, Text: fmt.Sprintf("username %q is listed more than once", name)})
 		}
 		store.users[name] = &users[i]
 	}
@@ -129,6 +149,11 @@ func ParseUserStore(data []byte, limiter *CompareLimiter) (*UserStore, error) {
 // ToolMesh runs refuses such a file and keeps the users in force; at startup
 // they are logged.
 func (s *UserStore) Problems() []string {
+	return problemTexts(s.EntryProblems())
+}
+
+// EntryProblems returns the Problems with the entries they are about.
+func (s *UserStore) EntryProblems() []EntryProblem {
 	if s == nil {
 		return nil
 	}

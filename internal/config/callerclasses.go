@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/DunkelCloud/ToolMesh/internal/yamlfile"
 	"gopkg.in/yaml.v3"
 )
 
@@ -41,30 +42,40 @@ func LoadCallerClasses(path string) (*CallerClasses, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read caller-classes config: %w", err)
 	}
-
-	var cc CallerClasses
-	if err := yaml.Unmarshal(data, &cc); err != nil {
-		return nil, fmt.Errorf("parse caller-classes config: %w", err)
+	cc, problems, err := CheckCallerClasses(data)
+	if err != nil {
+		return nil, err
 	}
-	if err := cc.check(); err != nil {
-		return nil, fmt.Errorf("caller-classes config %s: %w", path, err)
+	if len(problems) > 0 {
+		return nil, fmt.Errorf("caller-classes config %s: %w", path, yamlfile.First(problems))
 	}
-	return &cc, nil
+	return cc, nil
 }
 
-// check refuses a pattern that two classes list: which class it stands for
-// would be left to chance.
-func (cc *CallerClasses) check() error {
+// CheckCallerClasses parses the content of a caller-classes.yaml. It returns
+// every pattern that two classes list, with its line: which class the
+// pattern stands for would be left to chance.
+func CheckCallerClasses(data []byte) (*CallerClasses, []yamlfile.Problem, error) {
+	var cc CallerClasses
+	if err := yaml.Unmarshal(data, &cc); err != nil {
+		return nil, nil, fmt.Errorf("parse caller-classes config: %w", err)
+	}
+	var problems []yamlfile.Problem
+	index := yamlfile.NewIndex(data)
 	of := map[string]string{}
 	for _, class := range slices.Sorted(maps.Keys(cc.Classes)) {
-		for _, pattern := range cc.Classes[class] {
+		for i, pattern := range cc.Classes[class] {
 			if other, listed := of[pattern]; listed && other != class {
-				return fmt.Errorf("the pattern %q is listed under two classes, %s and %s; keep it under one", pattern, other, class)
+				problems = append(problems, yamlfile.Problem{
+					Line: index.Line("classes", class, i),
+					Err:  fmt.Errorf("the pattern %q is listed under two classes, %s and %s; keep it under one", pattern, other, class),
+				})
+				continue
 			}
 			of[pattern] = class
 		}
 	}
-	return nil
+	return &cc, problems, nil
 }
 
 // Resolve finds the CallerClass for a given CallerID.

@@ -107,6 +107,17 @@ func loadAPIKeysFile(path string, limiter *auth.CompareLimiter) (authFileState, 
 	return st, keys, err
 }
 
+// What is logged about a users.yaml or an apikeys.yaml that loads.
+const (
+	usersFileDoubtful   = "users config: check the file, a reload while ToolMesh runs refuses a file like this"
+	usersHashUnusable   = "users config: password_hash is not a usable bcrypt hash, these users cannot log in"
+	usersCostsDiffer    = "users config: password hashes use different bcrypt costs, so response time can tell some configured users from unknown ones; re-hash all passwords at one cost"
+	usersFileEmpty      = "users config lists no users: nobody can sign in with a password"
+	apiKeysFileDoubtful = "apikeys config: check the file, a reload while ToolMesh runs refuses a file like this"                                                                                                                                                                  //nolint:gosec // G101: a message, not a credential
+	apiKeysUnusable     = "apikeys config: entries have neither a key_sha256 nor a usable bcrypt key_hash, no key matches them"                                                                                                                                                    //nolint:gosec // G101: a message, not a credential
+	apiKeysBcryptOnly   = "apikeys config: entries without key_sha256 are compared with bcrypt until their key has been used once since it was loaded; an unknown bearer credential costs one comparison per such entry until then. Add key_sha256 to look them up without bcrypt" //nolint:gosec // G101: a message, not a credential
+)
+
 // logUsersLoaded logs what in a loaded users.yaml weakens or limits the
 // login, at startup and after every reload.
 func logUsersLoaded(logger *slog.Logger, path string, users *auth.UserStore) {
@@ -114,17 +125,17 @@ func logUsersLoaded(logger *slog.Logger, path string, users *auth.UserStore) {
 		return
 	}
 	if problems := users.Problems(); len(problems) > 0 {
-		logger.Warn("users config: check the file, a reload while ToolMesh runs refuses a file like this", "file", path, "problems", problems)
+		logger.Warn(usersFileDoubtful, "file", path, "problems", problems)
 	}
 	unusable, costs := users.HashProblems()
 	if len(unusable) > 0 {
-		logger.Warn("users config: password_hash is not a usable bcrypt hash, these users cannot log in", "users", unusable)
+		logger.Warn(usersHashUnusable, "users", unusable)
 	}
 	if len(costs) > 0 {
-		logger.Warn("users config: password hashes use different bcrypt costs, so response time can tell some configured users from unknown ones; re-hash all passwords at one cost", "costs", costs)
+		logger.Warn(usersCostsDiffer, "costs", costs)
 	}
 	if users.Count() == 0 {
-		logger.Warn("users config lists no users: nobody can sign in with a password", "file", path)
+		logger.Warn(usersFileEmpty, "file", path)
 	}
 }
 
@@ -135,14 +146,14 @@ func logAPIKeysLoaded(logger *slog.Logger, path string, keys *auth.APIKeyStore) 
 		return
 	}
 	if problems := keys.Problems(); len(problems) > 0 {
-		logger.Warn("apikeys config: check the file, a reload while ToolMesh runs refuses a file like this", "file", path, "problems", problems)
+		logger.Warn(apiKeysFileDoubtful, "file", path, "problems", problems)
 	}
 	summary := keys.Summary()
 	if len(summary.Unusable) > 0 {
-		logger.Warn("apikeys config: entries have neither a key_sha256 nor a usable bcrypt key_hash, no key matches them", "user_ids", summary.Unusable)
+		logger.Warn(apiKeysUnusable, "user_ids", summary.Unusable)
 	}
 	if summary.BcryptOnly > 0 {
-		logger.Warn("apikeys config: entries without key_sha256 are compared with bcrypt until their key has been used once since it was loaded; an unknown bearer credential costs one comparison per such entry until then. Add key_sha256 to look them up without bcrypt",
+		logger.Warn(apiKeysBcryptOnly,
 			"entries", summary.BcryptOnly)
 	}
 }

@@ -15,6 +15,7 @@
 package authz
 
 import (
+	"cmp"
 	"encoding/hex"
 	"fmt"
 	"regexp"
@@ -93,41 +94,48 @@ func (a Approver) SigningAddress() (bip322.Address, bool) {
 	return addr, err == nil
 }
 
-// validateApprovers validates each approver, that no two share a name, a
-// key or an address, and that the kits an approver is limited to are among
-// kits.
+// validateApprovers returns the first thing checkApprovers finds.
 func validateApprovers(approvers []Approver, kits []Kit) error {
+	var first error
+	checkApprovers(approvers, kits, func(_ int, err error) { first = cmp.Or(first, err) })
+	return first
+}
+
+// checkApprovers validates each approver, that no two share a name, a
+// key or an address, and that the kits an approver is limited to are among
+// kits. It passes what is wrong with an approver to report, with the
+// approver's position in the list.
+func checkApprovers(approvers []Approver, kits []Kit, report func(i int, err error)) {
 	names := make(map[string]bool, len(approvers))
 	keys := make(map[string]string, len(approvers))
 	addresses := make(map[string]string, len(approvers))
-	for _, a := range approvers {
+	for i, a := range approvers {
 		if err := a.Validate(); err != nil {
-			return err
+			report(i, err)
 		}
-		if names[a.Name] {
-			return fmt.Errorf("approver %q is defined twice", a.Name)
+		if a.Name != "" && names[a.Name] {
+			report(i, fmt.Errorf("approver %q is defined twice", a.Name))
 		}
 		names[a.Name] = true
 		for _, name := range a.Kits {
-			if !slices.ContainsFunc(kits, func(k Kit) bool { return k.Name == name }) {
-				return fmt.Errorf("approver %q: there is no kit %q to limit it to", a.Name, name)
+			if strings.TrimSpace(name) != "" && !slices.ContainsFunc(kits, func(k Kit) bool { return k.Name == name }) {
+				report(i, fmt.Errorf("approver %q: there is no kit %q to limit it to", a.Name, name))
 			}
 		}
 		if a.KeySHA256 != "" {
 			sum := strings.ToLower(a.KeySHA256)
 			if other, dup := keys[sum]; dup {
-				return fmt.Errorf("approvers %q and %q have the same key", other, a.Name)
+				report(i, fmt.Errorf("approvers %q and %q have the same key", other, a.Name))
 			}
 			keys[sum] = a.Name
 		}
 		if addr, ok := a.SigningAddress(); ok {
 			if other, dup := addresses[addr.String()]; dup {
-				return fmt.Errorf("approvers %q and %q have the same address", other, a.Name)
+				report(i, fmt.Errorf("approvers %q and %q have the same address", other, a.Name))
 			}
 			addresses[addr.String()] = a.Name
 		}
 	}
-	return nil
 }
 
 // CheckApproverKeys refuses approvers whose key is a credential that callers

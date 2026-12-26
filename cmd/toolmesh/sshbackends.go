@@ -106,7 +106,7 @@ func newSSHBackend(entry backend.BackendEntry, baseDir string, creds credentials
 
 	spec, err := sshcmd.Parse(resolvePath(baseDir, entry.Commands))
 	if err != nil {
-		return nil, fmt.Errorf("command file %s: %w", entry.Commands, err)
+		return nil, &commandFileError{name: entry.Commands, path: resolvePath(baseDir, entry.Commands), err: err}
 	}
 
 	sshCfg := *entry.SSH
@@ -139,3 +139,16 @@ func resolvePath(baseDir, path string) string {
 	}
 	return filepath.Join(baseDir, path)
 }
+
+// commandFileError says that a command file cannot be used, and which.
+type commandFileError struct {
+	name string // as the entry writes it
+	path string
+	err  error
+}
+
+// Error implements error.
+func (e *commandFileError) Error() string { return fmt.Sprintf("command file %s: %v", e.name, e.err) }
+
+// Unwrap returns the reason.
+func (e *commandFileError) Unwrap() error { return e.err }

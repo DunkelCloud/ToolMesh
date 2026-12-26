@@ -1,0 +1,830 @@
+// Copyright 2026 Dunkel Cloud GmbH
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
+)
+
+// The files of an installation in the tests of the check.
+const (
+	fileBackends = "backends.yaml"
+	fileAuthz    = "authz.yaml"
+	fileUsers    = authFileUsers
+	fileAPIKeys  = authFileAPIKeys
+	fileClasses  = "classes.yaml"
+	fileItems    = "dadl/items.dadl"
+	filePolicy   = "policies/gate.js"
+	fileUnit     = "units/dice/unit.yaml"
+
+	// aboutDeleteItem is part of the messages about this tool.
+	aboutDeleteItem = `tool "items_delete_item"`
+)
+
+const (
+	checkItemsDADL = `spec: "https://dadl.ai/spec/dadl-spec-v0.2.md"
+backend:
+  name: items
+  type: rest
+  base_url: https://api.example.com
+  auth:
+    type: bearer
+    credential: items_token
+  tools:
+    list_items:
+      method: GET
+      path: /items
+      access: read
+    delete_item:
+      method: DELETE
+      path: /items/{id}
+      access: dangerous
+      params:
+        id: {type: string, in: path, required: true}
+`
+	checkBackends = `backends:
+  - name: items
+    transport: rest
+    dadl: items.dadl
+  - name: wiki
+    transport: http
+    url: https://wiki.example.com/mcp
+  - name: hosts
+    transport: ssh
+    commands: ssh/host.yaml
+    ssh:
+      user: ops
+      hosts: [web1.example.com]
+      known_hosts: ssh/known_hosts
+      key_credential: hosts_ssh_key
+`
+	checkAuthzFile = `preset: single-user
+grants:
+  - user: alice
+    backends: [items, wiki, echo]
+  - role: support
+    tools: [items_list_items, hosts_uptime, upload_file]
+  - plan: free
+    access: [read, admin]
+denies:
+  - company: example
+    tools: [items_delete_item]
+  - everyone: true
+    tools: [hosts_service_restart]
+kits:
+  cleanup:
+    description: Delete items for a while
+    grants: ["items:dangerous", "*:write", "hosts"]
+    tools: [items_delete_item]
+approvers:
+  - name: bob
+    key_sha256: "` + "00000000000000000000000000000000000000000000000000000000000000aa" + `"
+    kits: [cleanup]
+`
+	//nolint:gosec // G101: a file made up for these tests
+	checkAPIKeysFile = `keys:
+  - user_id: agent
+    key_sha256: "00000000000000000000000000000000000000000000000000000000000000bb"
+    plan: free
+`
+)
+
+// checkUsersFile returns a users.yaml whose user can sign in.
+func checkUsersFile(t *testing.T) string {
+	t.Helper()
+	hash, err := bcrypt.GenerateFromPassword([]byte("a password"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("users:\n  - username: alice\n    password_hash: %q\n    company: example\n    plan: pro\n    roles: [support]\n", hash)
+}
+
+// newCheckInstallation is an installation with every kind of configuration
+// file and nothing wrong in it.
+func newCheckInstallation(t *testing.T) docInstallation {
+	t.Helper()
+	d := newDocInstallation(t)
+	t.Setenv("TOOLMESH_ISSUER", "https://toolmesh.example.com/")
+	t.Setenv("CREDENTIAL_ITEMS_TOKEN", "a value")
+	t.Setenv("CREDENTIAL_HOSTS_SSH_KEY", "a value")
+	d.write(t, fileBackends, checkBackends)
+	d.write(t, fileItems, checkItemsDADL)
+	d.write(t, "ssh/host.yaml", testSSHCommands)
+	d.write(t, "ssh/known_hosts", "")
+	d.write(t, fileUsers, checkUsersFile(t))
+	d.write(t, fileAPIKeys, checkAPIKeysFile)
+	d.write(t, fileAuthz, checkAuthzFile)
+	d.write(t, fileClasses, "classes:\n  trusted: [\"desktop\", \"cli-*\"]\n")
+	d.write(t, filePolicy, "if (ctx.tool === \"items_delete_item\") {\n  throw new Error(\"no\");\n}\n")
+	return d
+}
+
+// check runs the command and returns the report and the exit code.
+func check(t *testing.T) (checkReport, int) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	code := runCheck([]string{"--json"}, &out, &errOut)
+	if errOut.Len() != 0 {
+		t.Fatalf("stderr: %s", &errOut)
+	}
+	var rep checkReport
+	dec := json.NewDecoder(&out)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&rep); err != nil {
+		t.Fatalf("the report is no JSON: %v", err)
+	}
+	return rep, code
+}
+
+// want is a finding a test expects.
+type want struct {
+	severity severity
+	file     string // of the installation, "" for the environment
+	line     int
+	code     string
+	text     string // part of the message
+}
+
+// checkFindings compares the findings of a report with the expected ones, in
+// any order: nothing else may be reported.
+func checkFindings(t *testing.T, d docInstallation, rep checkReport, wants []want) {
+	t.Helper()
+	left := slices.Clone(rep.Findings)
+	for _, w := range wants {
+		file := ""
+		if w.file != "" {
+			file = filepath.Join(d.dir, filepath.FromSlash(w.file))
+		}
+		at := slices.IndexFunc(left, func(f finding) bool {
+			return f.Severity == w.severity && f.File == file && f.Line == w.line && f.Code == w.code && strings.Contains(f.Message, w.text)
+		})
+		if at < 0 {
+			t.Errorf("missing: %s:%d: %s [%s] ...%s...", w.file, w.line, w.severity, w.code, w.text)
+			continue
+		}
+		left = slices.Delete(left, at, at+1)
+	}
+	for _, f := range left {
+		t.Errorf("not expected: %+v", f)
+	}
+}
+
+// A configuration without a mistake ends with 0 and has nothing to report but
+// what cannot be known without a connection.
+func TestCheck_ValidConfiguration(t *testing.T) {
+	d := newCheckInstallation(t)
+	rep, code := check(t)
+	if code != checkOK {
+		t.Errorf("exit code %d, want %d", code, checkOK)
+	}
+	checkFindings(t, d, rep, nil)
+	for _, name := range []string{fileBackends, fileItems, "ssh/host.yaml", fileUsers, fileAPIKeys, fileAuthz, fileClasses, filePolicy} {
+		if !slices.Contains(rep.Files, filepath.Join(d.dir, filepath.FromSlash(name))) {
+			t.Errorf("%s is not among the files read: %q", name, rep.Files)
+		}
+	}
+}
+
+func TestCheck_Findings(t *testing.T) {
+	set := func(name, value string) func(*testing.T, docInstallation) {
+		return func(t *testing.T, _ docInstallation) { t.Helper(); t.Setenv(name, value) }
+	}
+	file := func(name, content string) func(*testing.T, docInstallation) {
+		return func(t *testing.T, d docInstallation) { t.Helper(); d.write(t, name, content) }
+	}
+	backends := func(entries string) func(*testing.T, docInstallation) {
+		return file(fileBackends, checkBackends+entries)
+	}
+	const tools = "the tools of an MCP server are known only"
+
+	tests := []struct {
+		name  string
+		setup func(t *testing.T, d docInstallation)
+		want  []want
+	}{
+		// backends.yaml, DADL and command files.
+		{"no YAML", file(fileBackends, "backends:\n  - name: a\n   transport: rest\n"), []want{
+			{severityError, fileBackends, 1, codeYAMLInvalid, "the file is not valid YAML, on this line or after it: did not find expected '-' indicator"},
+			{severityInfo, fileAuthz, 4, codeNotChecked, `backend "items"`},
+			{severityInfo, fileAuthz, 4, codeNotChecked, `backend "wiki"`},
+			{severityInfo, fileAuthz, 6, codeNotChecked, `tool "items_list_items"`},
+			{severityInfo, fileAuthz, 6, codeNotChecked, `tool "hosts_uptime"`},
+			{severityInfo, fileAuthz, 11, codeNotChecked, aboutDeleteItem},
+			{severityInfo, fileAuthz, 13, codeNotChecked, `tool "hosts_service_restart"`},
+			{severityInfo, fileAuthz, 17, codeNotChecked, `backend "items"`},
+			{severityInfo, fileAuthz, 17, codeNotChecked, `backend "hosts"`},
+			{severityInfo, fileAuthz, 18, codeNotChecked, aboutDeleteItem},
+			{severityInfo, filePolicy, 1, codeNotChecked, aboutDeleteItem},
+		}},
+		{"unknown keys and wrong values", backends("  - name: more\n    transport: http\n    url: https://more.example.com/mcp\n    tls_skip_verfy: true\n    args: true\n"), []want{
+			{severityError, fileBackends, 19, codeKeyUnknown, `unknown key "tls_skip_verfy"`},
+			{severityError, fileBackends, 20, codeYAMLInvalid, "the value is true or false, expected is a list"},
+		}},
+		{"names", backends("  - name: items\n    transport: http\n    url: https://more.example.com/mcp\n  - transport: http\n  - name: echo\n    transport: http\n"), []want{
+			{severityError, fileBackends, 16, codeNameDuplicate, `"items" in lines 2 and 16`},
+			{severityError, fileBackends, 19, codeBackendRefused, "entry 5 has no name"},
+			{severityError, fileBackends, 20, codeNameDuplicate, `"echo" is the name of ToolMesh's own backend`},
+		}},
+		{"entries that do not load", backends("  - name: lost\n    transport: rest\n    dadl: lost.dadl\n  - name: odd\n    transport: rset\n  - name: nowhere\n    transport: http\n  - name: idle\n    transport: stdio\n"), []want{
+			{severityError, fileBackends, 18, codeBackendRefused, `backend "lost": not loaded: the file`},
+			{severityError, fileBackends, 20, codeBackendRefused, "transport is missing or unknown"},
+			{severityError, fileBackends, 22, codeEntryInvalid, "transport http needs url"},
+			{severityError, fileBackends, 24, codeEntryInvalid, "transport stdio needs command"},
+		}},
+		{"options and tool lists", backends("  - name: more\n    transport: rest\n    dadl: items.dadl\n    credentials: [items_token]\n    options:\n      timeout: soon\n    expose_tools:\n      - list_items\n      - list_itms\n  - name: docs\n    transport: http\n    url: https://docs.example.com/mcp\n    include_tools: [search]\n"), []want{
+			{severityWarning, fileBackends, 21, codeEntryDoubtful, "invalid timeout option"},
+			{severityWarning, fileBackends, 24, codeToolUnknown, `"list_itms"`},
+			{severityInfo, fileBackends, 28, codeNotChecked, "the names under include_tools are not checked: " + tools},
+		}},
+		{"a DADL outside its credentials", backends("  - name: more\n    transport: rest\n    dadl: items.dadl\n"), []want{
+			{severityError, fileBackends, 18, codeBackendRefused, `backend "more": not loaded`},
+		}},
+		{"a DADL that is no YAML", file(fileItems, "backend:\n  tools: [\n"), []want{
+			{severityError, fileItems, 2, codeYAMLInvalid, "did not find expected"},
+			{severityInfo, fileAuthz, 6, codeNotChecked, `tool "items_list_items" is not checked: the backend does not load`},
+			{severityInfo, fileAuthz, 11, codeNotChecked, aboutDeleteItem},
+			{severityInfo, fileAuthz, 17, codeNotChecked, `access classification "dangerous"`},
+			{severityInfo, fileAuthz, 18, codeNotChecked, aboutDeleteItem},
+			{severityInfo, filePolicy, 1, codeNotChecked, aboutDeleteItem},
+		}},
+		{"a DADL with an invalid tool and one with an unknown key", func(t *testing.T, d docInstallation) {
+			t.Helper()
+			d.write(t, fileItems, checkItemsDADL+"  color: red\n")
+			d.write(t, "dadl/bad.dadl", strings.Replace(checkItemsDADL, "method: DELETE", "method: ERASE", 1))
+			d.write(t, fileBackends, checkBackends+"  - name: bad\n    transport: rest\n    dadl: bad.dadl\n")
+		}, []want{
+			{severityWarning, fileItems, 20, codeKeyUnknown, `unknown key "color"`},
+			{severityError, "dadl/bad.dadl", 14, codeSpecInvalid, `tool "delete_item"`},
+		}},
+		{"a command file", file("ssh/host.yaml", testSSHCommands+"    reboot:\n      description: Restart the host\n      argv: [reboot]\n"), []want{
+			{severityError, "ssh/host.yaml", 15, codeSpecInvalid, "access"},
+			{severityInfo, fileAuthz, 6, codeNotChecked, `tool "hosts_uptime"`},
+			{severityInfo, fileAuthz, 13, codeNotChecked, `tool "hosts_service_restart"`},
+		}},
+		{"credentials that are not set", func(t *testing.T, d docInstallation) {
+			t.Helper()
+			t.Setenv("CREDENTIAL_ITEMS_TOKEN", "")
+			t.Setenv("CREDENTIAL_HOSTS_SSH_KEY", "")
+			d.write(t, fileBackends, checkBackends+"  - name: more\n    transport: http\n    url: https://more.example.com/mcp\n    api_key_env: MORE_KEY\n  - name: child\n    transport: stdio\n    command: server\n    credential_env:\n      TOKEN: CHILD_TOKEN\n")
+		}, []want{
+			{severityWarning, fileItems, 8, codeCredentialNotSet, `backend "items": credential not set`},
+			{severityWarning, fileBackends, 15, codeCredentialNotSet, `backend "hosts": credential not set`},
+			{severityWarning, fileBackends, 19, codeCredentialNotSet, `backend "more": credential not set`},
+			{severityWarning, fileBackends, 24, codeCredentialNotSet, `backend "child": credential not set`},
+		}},
+		{"a tool that calls do not reach", func(t *testing.T, d docInstallation) {
+			t.Helper()
+			d.write(t, "dadl/other.dadl", strings.ReplaceAll(checkItemsDADL, "items_token", "items_list_token"))
+			d.write(t, fileBackends, checkBackends+"  - name: items_list\n    transport: rest\n    dadl: other.dadl\n")
+			t.Setenv("CREDENTIAL_ITEMS_LIST_TOKEN", "a value")
+		}, []want{
+			{severityWarning, fileBackends, 2, codeEntryDoubtful, `backend "items": tool is not reachable`},
+			{severityError, fileAuthz, 6, codeToolUnknown, `"items_list_items"`},
+		}},
+		{"no backends.yaml", func(t *testing.T, d docInstallation) {
+			t.Helper()
+			for _, name := range []string{fileBackends, fileAuthz, filePolicy} {
+				if err := os.Remove(filepath.Join(d.dir, filepath.FromSlash(name))); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}, []want{{severityWarning, fileBackends, 0, codeFileMissing, "does not exist"}}},
+
+		// Units.
+		{"units", func(t *testing.T, d docInstallation) {
+			t.Helper()
+			d.write(t, fileUnit, "unit: dice\nimplementation: ./dice.js\n")
+			d.write(t, "units/dice/dice.js", minimalUnitJS)
+			d.write(t, "units/lost/unit.yaml", "unit: lost\nimplementation: ./lost.js\n")
+			d.write(t, "units/twin/unit.yaml", "implementation: ./twin.js\nunit: items\n")
+			d.write(t, "units/twin/twin.js", minimalUnitJS)
+			d.write(t, fileAuthz, "grants:\n  - user: alice\n    backends: [dice, lost]\n    tools: [dice_roll]\n")
+		}, []want{
+			{severityInfo, fileUnit, 0, codeNotChecked, `the backends and the script of the unit "dice" are not checked`},
+			{severityError, "units/lost/unit.yaml", 0, codeBackendRefused, "lost.js"},
+			{severityError, "units/twin/unit.yaml", 2, codeNameDuplicate, `the name "items"`},
+			{severityInfo, fileAuthz, 4, codeNotChecked, `tool "dice_roll" is not checked: the tools of a unit`},
+		}},
+
+		// Callers.
+		{"users.yaml", file(fileUsers, "users:\n  - username: alice\n    password_hash: changeme\n    company: example\n    role: support\n  - password_hash: \"\"\n"), []want{
+			{severityWarning, fileUsers, 3, codeEntryDoubtful, `these users cannot log in (user "alice")`},
+			{severityWarning, fileUsers, 5, codeKeyUnknown, `unknown key "role", ToolMesh ignores it`},
+			{severityWarning, fileUsers, 6, codeEntryDoubtful, "user 2 has no username"},
+			{severityWarning, fileUsers, 6, codeEntryDoubtful, `these users cannot log in (user "")`},
+			{severityWarning, fileAuthz, 5, codeGroupUnknown, `no configured caller has the role "support"`},
+		}},
+		{"users.yaml that is no YAML", file(fileUsers, "users: [\n"), []want{
+			{severityError, fileUsers, 1, codeYAMLInvalid, "did not find expected"},
+			{severityInfo, fileAuthz, 3, codeNotChecked, `user "alice"`},
+			{severityInfo, fileAuthz, 5, codeNotChecked, `role "support"`},
+			{severityInfo, fileAuthz, 10, codeNotChecked, `company "example"`},
+		}},
+		{"apikeys.yaml", file(fileAPIKeys, "keys:\n  - user_id: a\n    key_sha256: abc\n  - user_id: b\n    key_sha256: xyz\n    plan: free\n  - user_id: c\n"), []want{
+			{severityError, fileAPIKeys, 3, codeEntryInvalid, `key 1 (user_id "a")`},
+			{severityError, fileAPIKeys, 5, codeEntryInvalid, `key 2 (user_id "b")`},
+			{severityWarning, fileAPIKeys, 7, codeEntryDoubtful, `(key 3, user_id "c")`},
+		}},
+		{"nobody can sign in", func(t *testing.T, d docInstallation) {
+			t.Helper()
+			for _, name := range []string{fileUsers, fileAPIKeys, fileAuthz} {
+				if err := os.Remove(filepath.Join(d.dir, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}, []want{{severityWarning, "", 0, codeLoginNotSet, "every request is rejected"}}},
+		{"caller classes", file(fileClasses, "classes:\n  partner: [\"cli-*\"]\n  trusted:\n    - desktop\n    - cli-*\n"), []want{
+			{severityError, fileClasses, 5, codeEntryInvalid, `the pattern "cli-*" is listed under two classes`},
+		}},
+
+		// authz.yaml.
+		{"rules about names nothing has", file(fileAuthz, `grants:
+  - user: alicia
+    backends: [itms]
+  - role: suppport
+    tools: [items_list_item, nothing_at_all]
+  - everyone: true
+    access: [raed]
+denies:
+  - plan: gratis
+    backends:
+      - items
+      - gone
+  - company: exmple
+    tools: [wiki_edit]
+kits:
+  cleanup:
+    description: Delete items for a while
+    grants: ["items:write", "itms:read"]
+    tools: [items_delete_items]
+approvers:
+  - name: bob
+    key_sha256: "00000000000000000000000000000000000000000000000000000000000000aa"
+    kits: [celanup]
+`), []want{
+			{severityError, fileAuthz, 2, codeUserUnknown, `grant 1: there is no user "alicia" (similar: alice)`},
+			{severityError, fileAuthz, 3, codeBackendUnknown, `grant 1: there is no backend "itms" (similar: items)`},
+			{severityWarning, fileAuthz, 4, codeGroupUnknown, `no configured caller has the role "suppport" (similar: support)`},
+			{severityError, fileAuthz, 5, codeToolUnknown, `"items_list_item" (similar: items_list_items)`},
+			{severityError, fileAuthz, 5, codeToolUnknown, `"nothing_at_all"`},
+			{severityWarning, fileAuthz, 7, codeAccessUnknown, `no tool has the access classification "raed"`},
+			{severityWarning, fileAuthz, 9, codeGroupUnknown, `plan "gratis"`},
+			{severityError, fileAuthz, 12, codeBackendUnknown, `deny 1: there is no backend "gone"`},
+			{severityWarning, fileAuthz, 13, codeGroupUnknown, `company "exmple" (similar: example)`},
+			{severityInfo, fileAuthz, 14, codeNotChecked, `deny 2: the tool "wiki_edit" is not checked: ` + tools},
+			{severityWarning, fileAuthz, 18, codeAccessUnknown, `no tool of the backend "items" has the access classification "write"`},
+			{severityError, fileAuthz, 18, codeBackendUnknown, `kit "cleanup": there is no backend "itms"`},
+			{severityError, fileAuthz, 19, codeToolUnknown, `kit "cleanup": there is no tool "items_delete_items"`},
+			{severityError, fileAuthz, 21, codeEntryInvalid, `there is no kit "celanup"`},
+		}},
+		{"rules that are not valid", file(fileAuthz, "preset: teem\ngrants:\n  - user: alice\n    role: support\n    all_tools: true\n  - user: alice\n    tool: [items_list_items]\nkits:\n  \"a b\":\n    description: x\n    grants: [\"*\"]\n"), []want{
+			{severityError, fileAuthz, 1, codeEntryInvalid, `unknown preset "teem"`},
+			{severityError, fileAuthz, 3, codeEntryInvalid, "grant 1: name exactly one of"},
+			{severityError, fileAuthz, 6, codeEntryInvalid, "grant 2: name at least one of"},
+			{severityError, fileAuthz, 7, codeKeyUnknown, `unknown key "tool"`},
+			{severityError, fileAuthz, 9, codeEntryInvalid, `"a b"`},
+			{severityWarning, fileAuthz, 8, codeEntryDoubtful, "defines kits but no approvers"},
+		}},
+		{"an approver with the key of a caller", func(t *testing.T, d docInstallation) {
+			t.Helper()
+			d.write(t, fileAuthz, strings.Replace(checkAuthzFile, "00aa", "00bb", 1))
+		}, []want{{severityError, fileAuthz, 21, codeEntryInvalid, "its key is also a credential callers connect with"}}},
+		{"authz.yaml that is not in effect", set("TOOLMESH_AUTHZ_MODE", "disabled"), []want{
+			{severityWarning, fileAuthz, 0, codeSettingIgnored, `TOOLMESH_AUTHZ_MODE is "disabled"`},
+		}},
+
+		// Policies.
+		{"policies", func(t *testing.T, d docInstallation) {
+			t.Helper()
+			d.write(t, "policies/a.js", "// first line\nif (ctx.tool === \"items_delete\") {\n  x(;\n}\n")
+			d.write(t, "policies/b.js", "if (ctx.tool === \"wiki_edit\") {}\n")
+		}, []want{
+			{severityError, "policies/a.js", 3, codePolicyInvalid, "policy does not compile"},
+			{severityWarning, "policies/a.js", 2, codeToolUnknown, `"items_delete", which does not exist (similar: items_delete_item)`},
+			{severityInfo, "policies/b.js", 1, codeNotChecked, `the tool "wiki_edit" is not checked`},
+		}},
+		{"evaluators", set("GATE_EVALUATORS", "goja, gojja"), []want{
+			{severityError, "", 0, codeSettingInvalid, `no evaluator "gojja"`},
+		}},
+
+		// The environment.
+		{"settings", func(t *testing.T, _ docInstallation) {
+			t.Helper()
+			t.Setenv("TOOLMESH_TRANSPORT", "carrier pigeon")
+			t.Setenv("TOOLMESH_CODE_MEMORY_LIMIT", "lots")
+			t.Setenv("TOOLMESH_EXEC_TIMEOUT", "long")
+			t.Setenv("TOOLMESH_AUTHZ_PRESET", "team")
+			t.Setenv("TOOLMESH_MEM_LIMIT_BYTES", "1g")
+			t.Setenv("REDIS_URL", "http://redis.example.com")
+			t.Setenv("OPENFGA_MODE", "bypass")
+		}, []want{
+			{severityError, "", 0, codeSettingInvalid, "TOOLMESH_TRANSPORT"},
+			{severityError, "", 0, codeSettingInvalid, "TOOLMESH_CODE_MEMORY_LIMIT"},
+			{severityWarning, "", 0, codeSettingIgnored, "TOOLMESH_EXEC_TIMEOUT"},
+			{severityWarning, "", 0, codeSettingIgnored, "TOOLMESH_AUTHZ_PRESET is ignored"},
+			{severityWarning, "", 0, codeSettingIgnored, "TOOLMESH_MEM_LIMIT_BYTES"},
+			{severityWarning, "", 0, codeSettingIgnored, "REDIS_URL"},
+			{severityWarning, "", 0, codeSettingDeprecated, "OPENFGA_MODE"},
+		}},
+		{"the issuer of the example file", set("TOOLMESH_ISSUER", ""), []want{
+			{severityWarning, "", 0, codeSettingDoubtful, "TOOLMESH_ISSUER is still the placeholder"},
+		}},
+		{"certificates", func(t *testing.T, d docInstallation) {
+			t.Helper()
+			t.Setenv("TOOLMESH_TLS_CERT", filepath.Join(d.dir, "cert.pem"))
+			t.Setenv("TOOLMESH_TLS_KEY", filepath.Join(d.dir, "key.pem"))
+		}, []want{{severityError, "", 0, codeSettingInvalid, "cert.pem"}}},
+		{"a credential store that cannot be used", func(t *testing.T, d docInstallation) {
+			t.Helper()
+			t.Setenv("CREDENTIAL_STORE", "command")
+			t.Setenv("TOOLMESH_CREDENTIAL_COMMAND", "toolmesh-no-such-program")
+			d.write(t, fileAuthz, "grants:\n  - user: owner\n    backends: [items]\n")
+		}, []want{
+			{severityError, "", 0, codeCredentialStore, "ToolMesh does not start without it"},
+			{severityInfo, fileAuthz, 2, codeNotChecked, `user "owner" is not checked: the credential store cannot be used`},
+		}},
+		{"a key for credentials of users that is none", set("TOOLMESH_USER_CREDENTIALS_KEY", "abc"), []want{
+			{severityError, "", 0, codeCredentialStore, "TOOLMESH_USER_CREDENTIALS_KEY"},
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newCheckInstallation(t)
+			tc.setup(t, d)
+			rep, code := check(t)
+			checkFindings(t, d, rep, tc.want)
+
+			var counts [3]int
+			for _, f := range rep.Findings {
+				counts[slices.Index([]severity{severityError, severityWarning, severityInfo}, f.Severity)]++
+			}
+			if counts != [3]int{rep.Errors, rep.Warnings, rep.Infos} {
+				t.Errorf("the report counts %d, %d, %d, there are %d", rep.Errors, rep.Warnings, rep.Infos, counts)
+			}
+			wantCode := checkOK
+			if counts[0] > 0 {
+				wantCode = checkFailed
+			}
+			if code != wantCode {
+				t.Errorf("exit code %d, want %d", code, wantCode)
+			}
+		})
+	}
+}
+
+// Errors in several files show in one run, with file and line in the text as
+// well, and the environment comes first.
+func TestCheck_SeveralFilesAsText(t *testing.T) {
+	d := newCheckInstallation(t)
+	t.Setenv("TOOLMESH_TRANSPORT", "carrier pigeon")
+	d.write(t, fileBackends, checkBackends+"  - name: odd\n    transport: rset\n")
+	d.write(t, fileAPIKeys, "keys:\n  - user_id: a\n    key_sha256: abc\n    plan: free\n")
+	d.write(t, fileAuthz, "grants:\n  - user: alice\n    backends: [gone]\ndenies:\n  - user: alice\n    backends: [gone]\n")
+	d.write(t, filePolicy, "x(;\n")
+
+	var out, errOut bytes.Buffer
+	if code := runCheck(nil, &out, &errOut); code != checkFailed || errOut.Len() != 0 {
+		t.Errorf("exit code %d, want %d; stderr %q", code, checkFailed, &errOut)
+	}
+	rest := out.String()
+	for _, start := range []string{
+		"environment: error: ",
+		filepath.Join(d.dir, fileBackends) + ":17: error: ",
+		filepath.Join(d.dir, fileAPIKeys) + ":3: error: ",
+		filepath.Join(d.dir, fileAuthz) + `:3: error: grant 1: there is no backend "gone" [backend_unknown]` + "\n",
+		filepath.Join(d.dir, fileAuthz) + `:6: error: deny 1: there is no backend "gone" [backend_unknown]` + "\n",
+		filepath.Join(d.dir, "policies", "gate.js") + ":1: error: ",
+		"\nRead: ",
+		"\n6 errors, 0 warnings, 0 not checked\n",
+	} {
+		_, after, found := strings.Cut(rest, start)
+		if !found {
+			t.Fatalf("the report lacks, in this order, %q:\n%s", start, &out)
+		}
+		rest = after
+	}
+}
+
+// The names and types of the fields are what programs read.
+func TestCheck_JSON(t *testing.T) {
+	d := newCheckInstallation(t)
+	d.write(t, fileAuthz, "grants:\n  - user: alice\n    backends: [a<b]\n")
+	var out, errOut bytes.Buffer
+	if code := runCheck([]string{"-json"}, &out, &errOut); code != checkFailed {
+		t.Errorf("exit code %d, want %d", code, checkFailed)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	files, _ := got["files"].([]any)
+	if len(files) == 0 {
+		t.Errorf("files = %v", got["files"])
+	}
+	delete(got, "files")
+	want := map[string]any{
+		"errors": 1.0, "warnings": 0.0, "infos": 0.0,
+		"findings": []any{map[string]any{
+			"severity": "error", "file": filepath.Join(d.dir, fileAuthz), "line": 3.0,
+			"code": "backend_unknown", "message": `grant 1: there is no backend "a<b"`,
+		}},
+	}
+	if g, w := fmt.Sprint(got), fmt.Sprint(want); g != w {
+		t.Errorf("report:\n%s\nwant:\n%s", g, w)
+	}
+
+	// Without a finding the lists are there and empty.
+	report := newCheckReport(nil, nil)
+	out.Reset()
+	if err := report.writeJSON(&out); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{`"files": []`, `"findings": []`} {
+		if !strings.Contains(out.String(), field) {
+			t.Errorf("the report lacks %s:\n%s", field, &out)
+		}
+	}
+}
+
+func TestRunCheck_Usage(t *testing.T) {
+	newCheckInstallation(t)
+	for _, tc := range []struct {
+		args []string
+		want int
+	}{
+		{nil, checkOK},
+		{[]string{"-h"}, checkOK},
+		{[]string{"--yaml"}, checkUsage},
+		{[]string{"--json=perhaps"}, checkUsage},
+		{[]string{"config/backends.yaml"}, checkUsage},
+	} {
+		var out, errOut bytes.Buffer
+		if got := runCheck(tc.args, &out, &errOut); got != tc.want {
+			t.Errorf("%q: exit code %d, want %d", tc.args, got, tc.want)
+		}
+		if usage := strings.Contains(errOut.String(), "Usage: toolmesh check"); usage != (tc.args != nil) {
+			t.Errorf("%q: usage shown = %v: %s", tc.args, usage, &errOut)
+		}
+		if (out.Len() == 0) != (tc.args != nil) {
+			t.Errorf("%q: report %q", tc.args, &out)
+		}
+	}
+
+	// A report nobody could read is no success.
+	if got := runCheck(nil, failingWriter{}, io.Discard); got != checkFailed {
+		t.Errorf("without a place for the report: exit code %d, want %d", got, checkFailed)
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("no space left") }
+
+// childMarkerEnv names the file TestCheck_Child creates.
+const childMarkerEnv = "TOOLMESH_TEST_CHECK_CHILD"
+
+// TestCheck_Child is the MCP server of TestCheck_ChangesNothing: it leaves a
+// file behind when it is started.
+func TestCheck_Child(t *testing.T) {
+	path := os.Getenv(childMarkerEnv)
+	if path == "" {
+		t.Skip("started by TestCheck_ChangesNothing only")
+	}
+	if err := os.WriteFile(path, nil, 0o600); err != nil { //nolint:gosec // path from the test that starts this
+		t.Fatal(err)
+	}
+}
+
+// The check writes nothing, also not to the data directory, connects to no
+// backend and starts no MCP server.
+func TestCheck_ChangesNothing(t *testing.T) {
+	d := newCheckInstallation(t)
+	var connections atomic.Int32
+	srv := httptest.NewUnstartedServer(http.NotFoundHandler())
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	key := func(s string) string { return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte(s), 16)) }
+	t.Setenv("TOOLMESH_USER_CREDENTIALS_KEY", key("k7"))
+	t.Setenv("TOOLMESH_USER_CREDENTIALS_KEY_NEXT", key("n8"))
+	t.Setenv("REDIS_URL", "redis://"+strings.TrimPrefix(srv.URL, "http://"))
+	t.Setenv("AUDIT_STORE", "sqlite")
+	marker := filepath.Join(t.TempDir(), "started")
+	t.Setenv("CHILD_MARKER", marker)
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const only = "-test.run=^TestCheck_Child$"
+	child := fmt.Sprintf("command: %q\n    args: [%q]\n    credential_env: {%s: CHILD_MARKER}\n", program, only, childMarkerEnv)
+
+	items := strings.Replace(checkItemsDADL, "https://api.example.com", srv.URL, 1)
+	d.write(t, fileItems, items+"  health:\n    tool: list_items\n")
+	d.write(t, fileBackends, checkBackends+
+		"  - name: near\n    transport: http\n    url: "+srv.URL+"/mcp\n"+
+		"  - name: child\n    transport: stdio\n    "+child)
+	d.write(t, fileUnit, "unit: dice\nimplementation: ./dice.js\nbackends:\n"+
+		"  - name: near\n    transport: http\n    url: "+srv.URL+"/mcp\n"+
+		"  - name: child\n    transport: stdio\n    "+child)
+	d.write(t, "units/dice/dice.js", minimalUnitJS)
+
+	before := d.files(t)
+	rep, code := check(t)
+	checkFindings(t, d, rep, []want{
+		{severityWarning, fileBackends, 2, codeEntryDoubtful, "credentials go out over plain http"},
+		{severityInfo, fileUnit, 0, codeNotChecked, "are not checked"},
+	})
+	if code != checkOK {
+		t.Errorf("exit code %d, want %d", code, checkOK)
+	}
+	started := func() bool { _, err := os.Stat(marker); return err == nil }
+	for range 10 {
+		if started() {
+			t.Fatal("the check started the MCP server")
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if after := d.files(t); !slices.Equal(before, after) {
+		t.Errorf("files before:\n%q\nafter:\n%q", before, after)
+	}
+	if n := connections.Load(); n != 0 {
+		t.Errorf("the check opened %d connections", n)
+	}
+
+	// The marker would have shown a start.
+	run := exec.CommandContext(t.Context(), program, only) //nolint:gosec // this test binary
+	run.Env = append(os.Environ(), childMarkerEnv+"="+marker)
+	if out, err := run.CombinedOutput(); err != nil || !started() {
+		t.Errorf("the MCP server leaves no marker: %v: %s", err, out)
+	}
+}
+
+// None of the values an installation keeps secret, in the places meant for
+// them and in others, shows in the report, as text or as JSON.
+func TestCheck_NoCredentialValues(t *testing.T) {
+	d := newSecretInstallation(t)
+	secret := func(place string) string {
+		d.secrets[place] = "S3cret-check-" + strings.ReplaceAll(place, " ", "-")
+		return d.secrets[place]
+	}
+	d.write(t, fileUsers, fmt.Sprintf("users:\n  - username: alice\n    password_hash: %q\n    roles: %q\n    password: %q\n",
+		secret("password instead of its hash"), secret("value in the place of a list"), secret("password in users"))) //nolint:gosec // a test value
+	d.write(t, fileAPIKeys, fmt.Sprintf("keys:\n  - user_id: a\n    key_sha256: %q\n  - user_id: b\n    key_hash: %q\n",
+		secret("API key instead of its sum"), secret("API key instead of its hash")))
+	d.write(t, fileAuthz, fmt.Sprintf("grants: %q\napprovers:\n  - name: bob\n    key_sha256: %q\n    address: %q\n",
+		secret("value in the place of the grants"), secret("key of an approver"), secret("private key of an approver")))
+	d.write(t, fileUnit, fmt.Sprintf("unit: dice\nbackends:\n  - {name: a, transport: http, url: \"http://u:%s@example.com\", api_key_env: %q}\n  - %q\n",
+		secret("password in the URL of a unit"), secret("key in a unit"), secret("value in the place of a backend")))
+	backends, err := os.ReadFile(filepath.Join(d.dir, fileBackends))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.write(t, fileBackends, string(backends)+fmt.Sprintf(`
+  - {name: port, transport: http, url: "http://user:%s/@example.com/mcp"}
+  - {name: restport, transport: rest, dadl: works.dadl, url: "http://user:%s:x@example.com"}
+  - {name: list, transport: http, args: %q}
+  - {name: alias, transport: http, url: *%s}
+`, secret("password with a slash"), secret("password with a colon"), secret("argument in the place of the list"), "x"))
+
+	for _, broken := range []bool{true, false} {
+		if !broken {
+			// Without the undefined alias the document parses and its
+			// entries are looked at one by one.
+			data, err := os.ReadFile(filepath.Join(d.dir, fileBackends))
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.write(t, fileBackends, strings.Replace(string(data), "  - {name: alias, transport: http, url: *x}\n", "", 1))
+		}
+		for _, args := range [][]string{nil, {"--json"}} {
+			var out, errOut bytes.Buffer
+			if code := runCheck(args, &out, &errOut); code != checkFailed || errOut.Len() != 0 {
+				t.Errorf("%q: exit code %d, want %d; stderr %q", args, code, checkFailed, &errOut)
+			}
+			d.searchSecrets(t, out.String())
+			for _, place := range []string{fileAuthz, fileUsers, filepath.Base(fileUnit)} {
+				if !strings.Contains(out.String(), place) {
+					t.Errorf("%q: nothing about %s", args, place)
+				}
+			}
+			if t.Failed() {
+				t.Fatalf("report:\n%s", &out)
+			}
+		}
+	}
+}
+
+// The example files that come with ToolMesh pass, except for what everybody
+// has to fill in: the example grants name backends backends.yaml.example does
+// not set up, and the example key is no key.
+func TestCheck_ExampleFiles(t *testing.T) {
+	examples := filepath.Join("..", "..", "config")
+	copyFile := func(t *testing.T, d docInstallation, from, to string) {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(examples, filepath.FromSlash(from))) //nolint:gosec // files of this repository
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.write(t, to, string(data))
+	}
+	d := newDocInstallation(t)
+	t.Setenv("TOOLMESH_ISSUER", "https://toolmesh.example.com/")
+	copyFile(t, d, "backends.yaml.example", fileBackends)
+	copyFile(t, d, "users.yaml.example", fileUsers)
+	copyFile(t, d, "caller-classes.yaml.example", fileClasses)
+	policies, err := filepath.Glob(filepath.Join(examples, "policies", "examples", "*.js"))
+	if err != nil || len(policies) == 0 {
+		t.Fatalf("no example policies: %v", err)
+	}
+	for _, path := range policies {
+		copyFile(t, d, "policies/examples/"+filepath.Base(path), "policies/"+filepath.Base(path))
+	}
+	copyFile(t, d, "units/examples/dice/unit.yaml", fileUnit)
+	copyFile(t, d, "units/examples/dice/dice.js", "units/dice/dice.js")
+	if rep, code := check(t); code != checkOK {
+		t.Errorf("exit code %d, want %d: %+v", code, checkOK, rep.Findings)
+	}
+
+	copyFile(t, d, "authz.yaml.example", fileAuthz)
+	copyFile(t, d, "apikeys.yaml.example", fileAPIKeys)
+	rep, code := check(t)
+	if code != checkFailed {
+		t.Errorf("with the example grants and keys: exit code %d, want %d", code, checkFailed)
+	}
+	for _, f := range rep.Findings {
+		known := f.Code == codeBackendUnknown || f.Code == codeToolUnknown
+		if filepath.Base(f.File) == fileAPIKeys {
+			known = f.Code == codeEntryInvalid && strings.Contains(f.Message, "key_sha256")
+		}
+		if f.Severity == severityError && !known {
+			t.Errorf("not expected: %+v", f)
+		}
+	}
+}
+
+// Every code is documented, and the documentation names no other.
+func TestCheck_CodesAreDocumented(t *testing.T) {
+	source, err := os.ReadFile("check.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defined := regexp.MustCompile(`(?m)^\tcode\w+\s+= "(\w+)"`).FindAllSubmatch(source, -1)
+	codes := make([]string, 0, len(defined))
+	for _, m := range defined {
+		codes = append(codes, string(m[1]))
+	}
+	docs, err := os.ReadFile(filepath.Join("..", "..", "docs", "configuration.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, found := strings.Cut(string(docs), "\n| Code | Severity |")
+	if !found {
+		t.Fatal("docs/configuration.md has no table of the codes")
+	}
+	section, _, _ = strings.Cut(section, "\n\n")
+	rows := regexp.MustCompile("(?m)^\\| `(\\w+)` \\|").FindAllStringSubmatch(section, -1)
+	documented := make([]string, 0, len(rows))
+	for _, m := range rows {
+		documented = append(documented, m[1])
+	}
+	slices.Sort(codes)
+	slices.Sort(documented)
+	if len(codes) == 0 || !slices.Equal(codes, documented) {
+		t.Errorf("codes in check.go:\n%q\nin the documentation:\n%q", codes, documented)
+	}
+}

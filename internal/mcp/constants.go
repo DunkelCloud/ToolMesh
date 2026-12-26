@@ -184,7 +184,6 @@ const (
 
 	// Anonymous user identifier and other common MCP literals.
 	userAnonymous  = "anonymous"
-	userDefault    = "default"
 	clientClaudeAI = "claudeai"
 
 	// URL schemes checked when validating redirect URIs, file-broker URLs,
@@ -199,3 +198,7 @@ const (
 	// for and served with.
 	mimeJSON = "application/json"
 )
+
+// OwnerCompany is the company of the caller TOOLMESH_AUTH_PASSWORD and
+// TOOLMESH_API_KEY stand for.
+const OwnerCompany = "default"

@@ -73,6 +73,13 @@ func main() {
 		slog.SetDefault(slog.New(slog.DiscardHandler))
 		os.Exit(runDoctor(os.Args[2:], os.Stdout, os.Stderr))
 	}
+	// "toolmesh check" checks the configuration a server would start with.
+	// It writes nothing and connects no backend; as for doctor, only its
+	// report goes to the terminal.
+	if len(os.Args) > 1 && os.Args[1] == "check" {
+		slog.SetDefault(slog.New(slog.DiscardHandler))
+		os.Exit(runCheck(os.Args[2:], os.Stdout, os.Stderr))
+	}
 
 	// Load configuration
 	cfg, err := config.Load()
@@ -138,12 +145,12 @@ func main() {
 	// limit; pair it with a container memory limit (docker-compose
 	// mem_limit / GOMEMLIMIT) so an overshoot terminates only a restartable
 	// container.
-	if v := os.Getenv("TOOLMESH_MEM_LIMIT_BYTES"); v != "" {
-		if n, parseErr := strconv.ParseInt(v, 10, 64); parseErr == nil && n > 0 {
+	if v := os.Getenv(softMemoryLimitEnv); v != "" {
+		if n, ok := parseSoftMemoryLimit(v); ok {
 			debug.SetMemoryLimit(n)
 			logger.Info("soft memory limit set", "bytes", n)
 		} else {
-			logger.Warn("ignoring invalid TOOLMESH_MEM_LIMIT_BYTES", "value", v)
+			logger.Warn("ignoring invalid "+softMemoryLimitEnv, "value", v)
 		}
 	}
 
@@ -220,16 +227,10 @@ func main() {
 	rawTS, _ := tsdef.LoadRawTS(cfg.ToolsDir)
 
 	// Create echo backend — use TS definitions if available, else fallback
-	var echoBackend backend.ToolBackend
+	echoBackend := newEchoBackend(toolDefs)
 	if len(toolDefs) > 0 {
-		echoDescs := make([]backend.ToolDescriptor, 0, len(toolDefs))
-		for _, td := range toolDefs {
-			echoDescs = append(echoDescs, td.ToToolDescriptor("builtin:echo"))
-		}
-		echoBackend = backend.NewEchoBackendWithDefs(echoDescs)
 		logger.Info("loaded tool definitions from TypeScript", "count", len(toolDefs), "dir", cfg.ToolsDir)
 	} else {
-		echoBackend = backend.NewEchoBackend()
 		logger.Info("using fallback tool definitions (no .ts files found)")
 	}
 
@@ -293,7 +294,7 @@ func main() {
 	// Compose all backends: built-in echo + external MCP + REST
 	compositeBackend := backend.NewCompositeBackend(res.named)
 	compositeBackend.SetLogger(logger)
-	compositeBackend.AddNamed("echo", echoBackend)
+	compositeBackend.AddNamed(echoBackendName, echoBackend)
 	for _, p := range res.passthroughs {
 		compositeBackend.AddPassthrough(p)
 	}
@@ -461,7 +462,7 @@ func main() {
 	if cfg.RedisURL != "" && cfg.RedisURL != "none" {
 		redisOpts, err := redis.ParseURL(cfg.RedisURL)
 		if err != nil {
-			logger.Warn("failed to parse Redis URL, using file-only token store", "error", redisURLError(err))
+			logger.Warn(redisURLUnusable, "error", redisURLError(err))
 		} else {
 			rdb := redis.NewClient(redisOpts)
 			defer func() { _ = rdb.Close() }()
@@ -752,7 +753,7 @@ func main() {
 	authConfigured := cfg.AuthPassword != "" || cfg.APIKey != "" || userStore != nil || apiKeyStore != nil
 	logSecurityPosture(cfg, authConfigured, authzEngine.openToEveryone(), res.refused, logger)
 	if authConfigured && cfg.IssuerIsPlaceholder() {
-		logger.Warn("TOOLMESH_ISSUER is still the placeholder from .env.example: the OAuth metadata, the 401 challenge of /mcp and file-broker URLs name that host instead of this instance, so clients that are not given a credential up front cannot sign in. Set it to the public URL clients use",
+		logger.Warn(issuerPlaceholder,
 			"issuer", cfg.Issuer)
 	}
 
@@ -785,6 +786,9 @@ func main() {
 	logger.Info("ToolMesh stopped")
 }
 
+// issuerPlaceholder is the warning about a TOOLMESH_ISSUER nobody set.
+const issuerPlaceholder = "TOOLMESH_ISSUER is still the placeholder from .env.example: the OAuth metadata, the 401 challenge of /mcp and file-broker URLs name that host instead of this instance, so clients that are not given a credential up front cannot sign in. Set it to the public URL clients use"
+
 // openCredentialStore opens the credential store the configuration names. A
 // store that keeps its values outside the environment also supplies
 // ToolMesh's own secrets, once at startup: cfg then has them, and applied
@@ -798,6 +802,31 @@ func openCredentialStore(cfg *config.Config) (store credentials.CredentialStore,
 		applied = cfg.ApplySecrets(src.LookupKey)
 	}
 	return store, applied, nil
+}
+
+// softMemoryLimitEnv sets the soft heap limit of the server process.
+const softMemoryLimitEnv = "TOOLMESH_MEM_LIMIT_BYTES"
+
+// parseSoftMemoryLimit reads the value of softMemoryLimitEnv.
+func parseSoftMemoryLimit(v string) (n int64, ok bool) {
+	n, err := strconv.ParseInt(v, 10, 64)
+	return n, err == nil && n > 0
+}
+
+// echoBackendName is the name of the backend that is always there.
+const echoBackendName = "echo"
+
+// newEchoBackend creates the built-in backend with the tools defined in
+// TypeScript, or with its own when there are none.
+func newEchoBackend(toolDefs []tsdef.ToolDef) backend.ToolBackend {
+	if len(toolDefs) == 0 {
+		return backend.NewEchoBackend()
+	}
+	descs := make([]backend.ToolDescriptor, 0, len(toolDefs))
+	for _, td := range toolDefs {
+		descs = append(descs, td.ToToolDescriptor("builtin:echo"))
+	}
+	return backend.NewEchoBackendWithDefs(descs)
 }
 
 // newBlobStore creates the blob store of the file broker with the configured
@@ -976,6 +1005,10 @@ func backendLogger(name string, globalLogger *slog.Logger, stdoutHandler slog.Ha
 	return globalLogger
 }
 
+// baseURLNotValidated is logged for every REST backend whose entry does not
+// set allow_private_url: false.
+const baseURLNotValidated = "SSRF base_url validation skipped (allow_private_url)"
+
 // loadRESTBackendsInto takes the transport: rest entries of the backends
 // config cfg, parses their DADL files, and populates the named map. It
 // returns the backends whose DADL declares a health check (spec §4.6) and
@@ -984,6 +1017,29 @@ func backendLogger(name string, globalLogger *slog.Logger, stdoutHandler slog.Ha
 // users is the store for credentials of users; nil when that store is off,
 // and a backend that declares user_credentials is then not loaded.
 func loadRESTBackendsInto(named map[string]backend.ToolBackend, cfg *backend.BackendConfig, dadlDir string, blobStore *blob.Store, creds credentials.CredentialStore, owners *dadl.CredentialOwners, tc *telemetry.Collector, logger *slog.Logger, stdoutHandler slog.Handler, debugFile *os.File, debugSet map[string]bool, users *userCredentialSetup) (healthTargets []health.Target, refused []string) {
+	return loadRESTEntriesInto(named, cfg, dadlDir, fetchSpecManifest(logger), blobStore, creds, owners, tc, logger, stdoutHandler, debugFile, debugSet, users)
+}
+
+// fetchSpecManifest fetches the list of the DADL spec versions, for the
+// warnings about a DADL written for a newer one: best effort, and nil when it
+// is not reached within 5s or when nobody would see the warnings.
+func fetchSpecManifest(logger *slog.Logger) *dadl.SpecManifest {
+	if !logger.Enabled(context.Background(), slog.LevelWarn) {
+		logger.Debug("DADL spec manifest not fetched")
+		return nil
+	}
+	m, err := dadl.FetchSpecManifest(context.Background())
+	if err != nil {
+		logger.Debug("could not fetch DADL spec manifest", "error", err)
+		return nil
+	}
+	logger.Debug("DADL spec manifest fetched", "latest", m.Latest, "supported", len(m.Supported))
+	return m
+}
+
+// loadRESTEntriesInto is loadRESTBackendsInto with the list of the DADL spec
+// versions given, nil for none. It sends no request.
+func loadRESTEntriesInto(named map[string]backend.ToolBackend, cfg *backend.BackendConfig, dadlDir string, specManifest *dadl.SpecManifest, blobStore *blob.Store, creds credentials.CredentialStore, owners *dadl.CredentialOwners, tc *telemetry.Collector, logger *slog.Logger, stdoutHandler slog.Handler, debugFile *os.File, debugSet map[string]bool, users *userCredentialSetup) (healthTargets []health.Target, refused []string) {
 	// Callers without units (tests) pass nil: the entries of this file then
 	// divide the credential names among themselves.
 	if owners == nil {
@@ -992,19 +1048,6 @@ func loadRESTBackendsInto(named map[string]backend.ToolBackend, cfg *backend.Bac
 
 	// refused names the backends not loaded because their DADL breaks the
 	// credential or host binding, or their entry has no name.
-
-	// Fetch remote spec manifest once (best-effort, non-blocking with 5s
-	// timeout). It only leads to warnings, so a caller that logs none, such
-	// as "toolmesh doctor", does without the request.
-	var specManifest *dadl.SpecManifest
-	if !logger.Enabled(context.Background(), slog.LevelWarn) {
-		logger.Debug("DADL spec manifest not fetched")
-	} else if m, fetchErr := dadl.FetchSpecManifest(context.Background()); fetchErr != nil {
-		logger.Debug("could not fetch DADL spec manifest", "error", fetchErr)
-	} else {
-		specManifest = m
-		logger.Debug("DADL spec manifest fetched", "latest", m.Latest, "supported", len(m.Supported))
-	}
 
 	for _, entry := range cfg.Backends {
 		// MCP entries are wired by the MCPAdapter, which applies
@@ -1084,7 +1127,7 @@ func loadRESTBackendsInto(named map[string]backend.ToolBackend, cfg *backend.Bac
 			allowPrivate = *entry.AllowPrivateURL
 		}
 		if allowPrivate {
-			logger.Warn("SSRF base_url validation skipped (allow_private_url)", "name", entry.Name)
+			logger.Warn(baseURLNotValidated, "name", entry.Name)
 		}
 		// allow_private_file_url is independent of allow_private_url and defaults
 		// to FALSE: caller-supplied file_url values must not reach internal

@@ -52,6 +52,24 @@ type Inspectable interface {
 	Reach(ctx context.Context) error
 }
 
+// CheckMCPTarget returns why ToolMesh can never connect to the MCP server of
+// an entry, whatever runs there: no command to start, or no address. The
+// error does not quote the url, which can hold a password.
+func CheckMCPTarget(entry BackendEntry) error {
+	switch entry.Transport {
+	case transportTypeSTDIO:
+		if entry.Command == "" {
+			return errors.New("transport stdio needs command: the program of the MCP server")
+		}
+	case transportTypeHTTP:
+		u, err := url.Parse(entry.URL)
+		if err != nil || u.Host == "" || (u.Scheme != urlSchemeHTTP && u.Scheme != urlSchemeHTTPS) {
+			return errors.New("transport http needs url: the http or https address of the MCP server")
+		}
+	}
+	return nil
+}
+
 // CredentialStates implements Inspectable.
 func (a *RESTAdapter) CredentialStates(ctx context.Context) []dadl.CredentialState {
 	if a.auth == nil {

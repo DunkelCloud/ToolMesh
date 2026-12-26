@@ -73,7 +73,7 @@ func newDocInstallation(t *testing.T) docInstallation {
 		"TOOLMESH_BACKENDS_CONFIG": "backends.yaml", "TOOLMESH_DADL_DIR": "dadl", "TOOLMESH_DATA_DIR": "data",
 		"TOOLMESH_POLICIES_DIR": "policies", "TOOLMESH_UNITS_DIR": "units", "TOOLMESH_TOOLS_DIR": "tools",
 		"TOOLMESH_AUTHZ_CONFIG": "authz.yaml", "TOOLMESH_USERS_CONFIG": "users.yaml",
-		"TOOLMESH_APIKEYS_CONFIG": "apikeys.yaml", "TOOLMESH_CALLER_CLASSES_CONFIG": "classes.yaml",
+		"TOOLMESH_APIKEYS_CONFIG": authFileAPIKeys, "TOOLMESH_CALLER_CLASSES_CONFIG": "classes.yaml",
 	} {
 		t.Setenv(name, filepath.Join(d.dir, file))
 	}
@@ -88,9 +88,35 @@ func (d docInstallation) write(t *testing.T, name, content string) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil { //nolint:gosec // G703: a path below t.TempDir()
 		t.Fatal(err)
 	}
+}
+
+// files lists what is in the installation, with the size and the time of the
+// last change of every file.
+func (d docInstallation) files(t *testing.T) []string {
+	t.Helper()
+	var found []string
+	err := filepath.WalkDir(d.dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			found = append(found, path)
+		} else {
+			found = append(found, fmt.Sprintf("%s %d %s", path, info.Size(), info.ModTime()))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return found
 }
 
 // doctor runs the command and returns the report.
@@ -140,10 +166,34 @@ backend:
 `, name, baseURL, credential)
 }
 
-// TestDoctor_NoCredentialValues puts a value into every place an
-// installation keeps credentials in, and into some where they end up by
-// mistake, and looks for each of them in the report.
-func TestDoctor_NoCredentialValues(t *testing.T) {
+// secretInstallation is an installation with a value in every place that one
+// keeps credentials in, and in some where they end up by mistake.
+type secretInstallation struct {
+	docInstallation
+	// secrets are the values, by the place each is in.
+	secrets map[string]string
+	// misplaced are the ones written where the name of their variable
+	// belongs.
+	misplaced []string
+}
+
+// searchSecrets fails the test for each of the values that a report holds, in
+// any case and in the forms a report could change it to.
+func (d secretInstallation) searchSecrets(t *testing.T, report string) {
+	t.Helper()
+	folded := strings.ToLower(report)
+	for place, secret := range d.secrets {
+		forms := []string{secret, url.QueryEscape(secret), strings.ReplaceAll(secret, "-", "_")}
+		for _, form := range forms {
+			if strings.Contains(folded, strings.ToLower(form)) {
+				t.Errorf("the report holds the %s (%q)", place, form)
+			}
+		}
+	}
+}
+
+func newSecretInstallation(t *testing.T) secretInstallation {
+	t.Helper()
 	srv := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(srv.Close)
 	userKey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("k7"), 16))
@@ -231,17 +281,15 @@ func TestDoctor_NoCredentialValues(t *testing.T) {
 		secrets["value instead of a transport"],
 		secrets["password in the URL"], host, secrets["key in the URL of a server"],
 		secrets["argument of a program"], host)+mistakes.String())
+	return secretInstallation{docInstallation: d, secrets: secrets, misplaced: misplaced}
+}
 
+// The report holds none of the values of a secretInstallation, and no
+// addresses and paths.
+func TestDoctor_NoCredentialValues(t *testing.T) {
+	d := newSecretInstallation(t)
 	report := doctor(t)
-	folded := strings.ToLower(report)
-	for place, secret := range secrets {
-		forms := []string{secret, url.QueryEscape(secret), strings.ReplaceAll(secret, "-", "_")}
-		for _, form := range forms {
-			if strings.Contains(folded, strings.ToLower(form)) {
-				t.Errorf("the report holds the %s (%q)", place, form)
-			}
-		}
-	}
+	d.searchSecrets(t, report)
 	for _, address := range []string{"127.0.0.1:", "example.com", d.dir, filepath.ToSlash(d.dir)} {
 		if strings.Contains(report, address) {
 			t.Errorf("the report holds the address or path %q", address)
@@ -277,7 +325,7 @@ func TestDoctor_NoCredentialValues(t *testing.T) {
 		}
 	}
 	for label, value := range map[string]string{
-		"backends": strconv.Itoa(7 + 5*len(misplaced)), docUsers: "on", "telemetry": "on, install source not valid and not reported",
+		"backends": strconv.Itoa(7 + 5*len(d.misplaced)), docUsers: "on", "telemetry": "on, install source not valid and not reported",
 	} {
 		if got := docField(report, label); got != value {
 			t.Errorf("%q = %q, want %q", label, got, value)
@@ -298,32 +346,10 @@ func TestDoctor_ChangesNothing(t *testing.T) {
 	t.Setenv("TOOLMESH_USER_CREDENTIALS_KEY_NEXT", next)
 	d.write(t, "dadl/works.dadl", docDADL(docWorks, "https://api.example.com", "works_token"))
 	d.write(t, "backends.yaml", "backends:\n  - {name: works, transport: rest, dadl: works.dadl}\n")
-	files := func() []string {
-		var found []string
-		err := filepath.WalkDir(d.dir, func(path string, entry fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			info, err := entry.Info()
-			if err != nil {
-				return err
-			}
-			if entry.IsDir() {
-				found = append(found, path)
-			} else {
-				found = append(found, fmt.Sprintf("%s %d %s", path, info.Size(), info.ModTime()))
-			}
-			return nil
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return found
-	}
 
-	before := files()
+	before := d.files(t)
 	report := doctor(t, "-offline")
-	if after := files(); !slices.Equal(before, after) {
+	if after := d.files(t); !slices.Equal(before, after) {
 		t.Errorf("files before:\n%q\nafter:\n%q", before, after)
 	}
 	if got := docField(report, docUsers); got != "on" {

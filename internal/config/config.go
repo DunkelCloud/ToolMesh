@@ -378,7 +378,23 @@ const (
 
 // Load reads configuration from environment variables with sensible defaults.
 func Load() (*Config, error) {
-	cfg := &Config{
+	cfg, errs, warnings := Check()
+	for _, w := range warnings {
+		fmt.Fprintln(os.Stderr, "WARNING: "+w)
+	}
+	if len(errs) > 0 {
+		return nil, errs[0]
+	}
+	return cfg, nil
+}
+
+// Check reads the configuration as Load does, and returns every setting that
+// refuses the start, not the first only, and the settings that are ignored
+// with a warning. The configuration returned holds what could be read, for a
+// report that goes on after an error; no server starts with it.
+func Check() (cfg *Config, errs []error, warnings []string) {
+	var env envReader
+	cfg = &Config{
 		Port:                    8080, // always listen on 8080 inside container; TOOLMESH_PORT controls host-side mapping only
 		Transport:               envStr("TOOLMESH_TRANSPORT", "http"),
 		AuthPassword:            envStr(envAuthPassword, ""),
@@ -386,10 +402,10 @@ func Load() (*Config, error) {
 		Issuer:                  envStr("TOOLMESH_ISSUER", placeholderIssuer+"/"),
 		RootRedirect:            envStr("TOOLMESH_ROOT_REDIRECT", ""),
 		AuditStore:              envStr("AUDIT_STORE", auditStoreLog),
-		AuditRetentionDays:      envInt("AUDIT_RETENTION_DAYS", 90),
-		AuditPolicySnapshots:    envBool("AUDIT_POLICY_SNAPSHOTS", false),
-		ExecTimeout:             envInt("TOOLMESH_EXEC_TIMEOUT", envInt("TOOLMESH_ACTIVITY_TIMEOUT", 120)),
-		CodeTimeout:             envInt("TOOLMESH_CODE_TIMEOUT", 120),
+		AuditRetentionDays:      env.int("AUDIT_RETENTION_DAYS", 90),
+		AuditPolicySnapshots:    env.bool("AUDIT_POLICY_SNAPSHOTS", false),
+		ExecTimeout:             env.int("TOOLMESH_EXEC_TIMEOUT", env.int("TOOLMESH_ACTIVITY_TIMEOUT", 120)),
+		CodeTimeout:             env.int("TOOLMESH_CODE_TIMEOUT", 120),
 		OpenFGAAPIURL:           envStr("OPENFGA_API_URL", "http://localhost:8080"),
 		OpenFGAStoreID:          envStr("OPENFGA_STORE_ID", ""),
 		AuthzPreset:             envStr("TOOLMESH_AUTHZ_PRESET", ""),
@@ -425,11 +441,11 @@ func Load() (*Config, error) {
 		CredentialFormat:        envStr("TOOLMESH_CREDENTIAL_FORMAT", ""),
 		CredentialJSONPath:      envStr("TOOLMESH_CREDENTIAL_JSON_PATH", ""),
 		GateEvaluators:          envStr("GATE_EVALUATORS", "goja"),
-		MetricsEnabled:          envBool("TOOLMESH_METRICS_ENABLED", true),
+		MetricsEnabled:          env.bool("TOOLMESH_METRICS_ENABLED", true),
 		MetricsBind:             envStr("TOOLMESH_METRICS_BIND", ":9090"),
-		MetricsLabelTool:        envBool("TOOLMESH_METRICS_LABEL_TOOL", true),
-		DebugTools:              envBool("TOOLMESH_DEBUG_TOOLS", false),
-		DevMode:                 envBool("TOOLMESH_DEV", false),
+		MetricsLabelTool:        env.bool("TOOLMESH_METRICS_LABEL_TOOL", true),
+		DebugTools:              env.bool("TOOLMESH_DEBUG_TOOLS", false),
+		DevMode:                 env.bool("TOOLMESH_DEV", false),
 	}
 
 	// Parse CORS origins
@@ -446,92 +462,92 @@ func Load() (*Config, error) {
 		}
 	}
 
-	if cfg.Transport != "http" && cfg.Transport != "stdio" {
-		return nil, fmt.Errorf("invalid TOOLMESH_TRANSPORT: %q (must be \"http\" or \"stdio\")", cfg.Transport)
+	for _, load := range []func() error{
+		cfg.checkTransport,
+		cfg.loadAuthzMode,
+		cfg.loadAuditStore,
+		cfg.loadLoginThrottle,
+		cfg.loadBcryptLimit,
+		cfg.loadFileBroker,
+		cfg.loadDCRClientTTL,
+		cfg.loadCIMD,
+		cfg.loadTrustedProxies,
+		cfg.checkCredentialsPage,
+		cfg.loadTLS,
+		cfg.loadCodeMaxConcurrent,
+		cfg.loadCodeMemoryLimit,
+		cfg.loadCodeOnError,
+		cfg.loadAccessAnnotations,
+		cfg.loadGrantAnchor,
+		cfg.checkRootRedirect,
+	} {
+		if err := load(); err != nil {
+			errs = append(errs, err)
+		}
 	}
+	return cfg, errs, env.warnings
+}
 
-	if err := cfg.loadAuthzMode(); err != nil {
-		return nil, err
+func (c *Config) checkTransport() error {
+	if c.Transport != "http" && c.Transport != "stdio" {
+		return fmt.Errorf("invalid TOOLMESH_TRANSPORT: %q (must be \"http\" or \"stdio\")", c.Transport)
 	}
+	return nil
+}
 
-	if err := cfg.loadAuditStore(); err != nil {
-		return nil, err
-	}
-
-	if err := cfg.loadLoginThrottle(); err != nil {
-		return nil, err
-	}
-	if err := cfg.loadBcryptLimit(); err != nil {
-		return nil, err
-	}
-	if err := cfg.loadFileBroker(); err != nil {
-		return nil, err
-	}
-	if err := cfg.loadDCRClientTTL(); err != nil {
-		return nil, err
-	}
-	if err := cfg.loadCIMD(); err != nil {
-		return nil, err
-	}
-	if err := cfg.loadTrustedProxies(); err != nil {
-		return nil, err
-	}
-	if err := cfg.checkCredentialsPage(); err != nil {
-		return nil, err
-	}
-	if err := cfg.loadTLS(); err != nil {
-		return nil, err
-	}
-	codeMax, err := envIntStrict("TOOLMESH_CODE_MAX_CONCURRENT", defaultCodeMaxConcurrent)
+func (c *Config) loadCodeMaxConcurrent() error {
+	n, err := envIntStrict("TOOLMESH_CODE_MAX_CONCURRENT", defaultCodeMaxConcurrent)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if codeMax < 0 {
-		return nil, fmt.Errorf("invalid TOOLMESH_CODE_MAX_CONCURRENT: %d (must be 0 for no limit, or positive)", codeMax)
+	if n < 0 {
+		return fmt.Errorf("invalid TOOLMESH_CODE_MAX_CONCURRENT: %d (must be 0 for no limit, or positive)", n)
 	}
-	cfg.CodeMaxConcurrent = codeMax
+	c.CodeMaxConcurrent = n
+	return nil
+}
 
-	codeMemory, err := envIntStrict("TOOLMESH_CODE_MEMORY_LIMIT", defaultCodeMemoryLimit)
+func (c *Config) loadCodeMemoryLimit() error {
+	n, err := envIntStrict("TOOLMESH_CODE_MEMORY_LIMIT", defaultCodeMemoryLimit)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if codeMemory < minCodeMemoryLimit {
-		return nil, fmt.Errorf("invalid TOOLMESH_CODE_MEMORY_LIMIT: %d (must be at least %d, in MB)", codeMemory, minCodeMemoryLimit)
+	if n < minCodeMemoryLimit {
+		return fmt.Errorf("invalid TOOLMESH_CODE_MEMORY_LIMIT: %d (must be at least %d, in MB)", n, minCodeMemoryLimit)
 	}
-	cfg.CodeMemoryLimit = codeMemory
+	c.CodeMemoryLimit = n
+	return nil
+}
 
-	// Fail fast on a typo: a value that is neither mode would otherwise
-	// leave the operator on the default while they believe they chose.
+// loadCodeOnError fails fast on a typo: a value that is neither mode would
+// otherwise leave the operator on the default while they believe they chose.
+func (c *Config) loadCodeOnError() error {
 	onError := strings.ToLower(strings.TrimSpace(envStr("TOOLMESH_CODE_ON_ERROR", CodeOnErrorThrow)))
 	if onError == "" {
 		onError = CodeOnErrorThrow
 	}
 	if onError != CodeOnErrorThrow && onError != CodeOnErrorReturn {
-		return nil, fmt.Errorf("invalid TOOLMESH_CODE_ON_ERROR: %q (must be %q or %q)", onError, CodeOnErrorThrow, CodeOnErrorReturn)
+		return fmt.Errorf("invalid TOOLMESH_CODE_ON_ERROR: %q (must be %q or %q)", onError, CodeOnErrorThrow, CodeOnErrorReturn)
 	}
-	cfg.CodeOnError = onError
+	c.CodeOnError = onError
+	return nil
+}
 
-	if err := cfg.loadAccessAnnotations(); err != nil {
-		return nil, err
+// checkRootRedirect fails fast on a typo: the value only ever surfaces as a
+// Location header on the site root, where a silently-ignored setting would
+// look exactly like the landing page working as intended.
+func (c *Config) checkRootRedirect() error {
+	if c.RootRedirect == "" {
+		return nil
 	}
-	if err := cfg.loadGrantAnchor(); err != nil {
-		return nil, err
+	u, err := url.Parse(c.RootRedirect)
+	if err != nil {
+		return fmt.Errorf("invalid TOOLMESH_ROOT_REDIRECT: %q is not a valid URL: %w", c.RootRedirect, err)
 	}
-
-	// Fail fast on a typo here: the value only ever surfaces as a Location
-	// header on the site root, where a silently-ignored setting would look
-	// exactly like the landing page working as intended.
-	if cfg.RootRedirect != "" {
-		u, err := url.Parse(cfg.RootRedirect)
-		if err != nil {
-			return nil, fmt.Errorf("invalid TOOLMESH_ROOT_REDIRECT: %q is not a valid URL: %w", cfg.RootRedirect, err)
-		}
-		if (u.Scheme != schemeHTTP && u.Scheme != schemeHTTPS) || u.Host == "" {
-			return nil, fmt.Errorf("invalid TOOLMESH_ROOT_REDIRECT: %q (must be an absolute http:// or https:// URL)", cfg.RootRedirect)
-		}
+	if (u.Scheme != schemeHTTP && u.Scheme != schemeHTTPS) || u.Host == "" {
+		return fmt.Errorf("invalid TOOLMESH_ROOT_REDIRECT: %q (must be an absolute http:// or https:// URL)", c.RootRedirect)
 	}
-
-	return cfg, nil
+	return nil
 }
 
 // loadAuthzMode sets AuthzMode from TOOLMESH_AUTHZ_MODE, or from the
@@ -1217,12 +1233,18 @@ func envStr(key, fallback string) string {
 	return fallback
 }
 
-func envInt(key string, fallback int) int {
+// envReader reads settings that fall back to a default when their value
+// cannot be read, and keeps a warning about each such value.
+type envReader struct {
+	warnings []string
+}
+
+func (e *envReader) int(key string, fallback int) int {
 	if v := os.Getenv(key); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil {
 			// L-9: Warn on invalid integer env vars instead of silently falling back.
-			fmt.Fprintf(os.Stderr, "WARNING: env %s=%q is not a valid integer, using default %d\n", key, v, fallback)
+			e.warnings = append(e.warnings, fmt.Sprintf("env %s=%q is not a valid integer, using default %d", key, v, fallback))
 			return fallback
 		}
 		return n
@@ -1230,7 +1252,7 @@ func envInt(key string, fallback int) int {
 	return fallback
 }
 
-// envIntStrict is envInt for settings where a silently applied default would
+// envIntStrict is envReader.int for settings where a silently applied default would
 // be worse than a refused start: a value that is not an integer is an error.
 func envIntStrict(key string, fallback int) (int, error) {
 	v := os.Getenv(key)
@@ -1258,7 +1280,7 @@ func envInt64Strict(key string, fallback int64) (int64, error) {
 	return n, nil
 }
 
-// envBoolStrict is envBool for switches where a silently applied default
+// envBoolStrict is envReader.bool for switches where a silently applied default
 // would be worse than a refused start.
 func envBoolStrict(key string, fallback bool) (bool, error) {
 	v := os.Getenv(key)
@@ -1272,14 +1294,14 @@ func envBoolStrict(key string, fallback bool) (bool, error) {
 	return b, nil
 }
 
-func envBool(key string, fallback bool) bool {
+func (e *envReader) bool(key string, fallback bool) bool {
 	v := os.Getenv(key)
 	if v == "" {
 		return fallback
 	}
 	b, err := strconv.ParseBool(v)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "WARNING: env %s=%q is not a valid bool, using default %t\n", key, v, fallback)
+		e.warnings = append(e.warnings, fmt.Sprintf("env %s=%q is not a valid bool, using default %t", key, v, fallback))
 		return fallback
 	}
 	return b

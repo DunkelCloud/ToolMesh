@@ -28,6 +28,12 @@ type relaxedControl struct {
 	remediation string // how to harden it
 }
 
+// What is said about an instance nobody can sign in to.
+const (
+	noLoginSummary = "authentication has no credential configured — every request is rejected until one is set"
+	noLoginRemedy  = "set TOOLMESH_AUTH_PASSWORD or TOOLMESH_API_KEY (or configure config/users.yaml / config/apikeys.yaml)"
+)
+
 // logSecurityPosture emits a single consolidated security-posture summary at
 // startup, replacing the scattered per-feature warnings with one place to look.
 //
@@ -51,8 +57,8 @@ func logSecurityPosture(cfg *config.Config, authConfigured, authzOpen bool, refu
 
 	if !authConfigured {
 		relaxed = append(relaxed, relaxedControl{
-			summary:     "authentication has no credential configured — every request is rejected until one is set",
-			remediation: "set TOOLMESH_AUTH_PASSWORD or TOOLMESH_API_KEY (or configure config/users.yaml / config/apikeys.yaml)",
+			summary:     noLoginSummary,
+			remediation: noLoginRemedy,
 		})
 	}
 	switch {

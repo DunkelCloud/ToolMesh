@@ -9,3 +9,4 @@
 
 # A made-up credential in internal/backend/echoedcreds_test.go.
 dd7227c72d59f542b1ffbec97864fd7a693faef4:internal/backend/echoedcreds_test.go:generic-api-key:36
+fa8ed1902e0898ed91ba185d6596b723838058a6:internal/backend/echoedcreds_test.go:generic-api-key:40

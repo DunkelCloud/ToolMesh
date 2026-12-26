@@ -278,11 +278,15 @@ func askServer(ctx context.Context, cfg *config.Config) (string, *health.Report)
 	if err != nil {
 		return notRunning, nil
 	}
-	client := &http.Client{Transport: &http.Transport{
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{
+		// With ACME the server has a certificate for this host name alone and
+		// refuses a client that names none, as one does that connects to an
+		// address. It is empty with certificate files, which need no name.
+		ServerName: cfg.TLSACMEHost,
 		// The certificate names the public host, not this address, and the
 		// question goes to the same machine and carries nothing.
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // see above
-	}}
+		InsecureSkipVerify: true, //nolint:gosec // see above
+	}}}
 	resp, err := client.Do(req)
 	if err != nil {
 		return notRunning, nil

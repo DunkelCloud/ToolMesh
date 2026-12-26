@@ -340,6 +340,10 @@ for the full narrative and details.
 
 ### Fixed
 
+- The description of `execute_code` stays within 16,384 characters. Claude Code
+  cuts off what is beyond that, so with many backends the last ones in the list
+  were missing for the model, also the hints of MCP servers. The hints now come
+  first, and the longest descriptions of backends are shortened to fit.
 - The first call to an MCP server that keeps sessions failed after the
   server had been restarted, because it no longer knew the session. When the
   server says so with status `404`, as MCP has it, the call is now sent over a

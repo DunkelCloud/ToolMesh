@@ -22,7 +22,6 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -827,12 +826,14 @@ func warnUnmatchedHintEntries(back backend.ToolBackend, tools []backend.ToolDesc
 // of context tokens for no information gain — the same content is reachable
 // by calling discover_tools itself.
 func (h *Handler) BuildToolList(ctx context.Context) ([]ToolDefinition, error) {
-	backendDesc := h.buildBackendDescription()
-
 	discoverToolsDesc := "Discovery tool for ToolMesh. Two search modes: `pattern` (case-insensitive regex matched against tool names and descriptions, e.g. \"github\" or \"^netbox_list\") and `query` (free text, BM25-ranked, returns the top 25 most relevant tools — preferred for exploratory searches like \"dns record management\"). Output detail auto-scales with result count: few matches return full TypeScript signatures, more matches return one-line summaries, then names only, then a per-backend overview; override with detail:\"full\"|\"summary\"|\"names\"|\"overview\" and cap results with limit:N. Every response ends with a footer stating matched/shown counts and refine hints. Call this as a SEPARATE MCP tool — inside execute_code use toolmesh.discover(query) and toolmesh.describe(name) instead."
 	executeCodeDesc := "Executes JavaScript that calls backend tools via toolmesh.<backend>_<function>(...). Tools are exposed as a flat snake_case namespace — `toolmesh.github_list_user_repos`, NOT `toolmesh.github.list_user_repos`. Example: `const repos = await toolmesh.github_list_user_repos({username: \"octocat\"}); return repos.slice(0, 5);`. The value you `return` is the response — project/filter inside the code and return only what you need; each tool call is then listed as a compact {tool, status, resultBytes} entry (failed calls keep their full error). " + executeCodeErrorNote(h.codeOnError()) + " Without an explicit `return`, the full results of all calls are returned in order; include_results:true forces full results alongside a return value. In-sandbox discovery: `toolmesh.discover(\"<free text>\", limit?)` returns ranked {name, description, backend} matches and `toolmesh.describe(\"<tool_name>\")` returns the full parameter schema — use them instead of guessing function names or parameters. Rights: `toolmesh.tell_me_my_rights({tools: [...]})` tells which tools you may call and which kits would add the rest, `toolmesh.request_grant({kit, reason})` asks for a kit; the same calls exist as separate MCP tools where listed.discover_tools is NOT a toolmesh.* member and must NOT be invoked from inside this `code` parameter"
-	if backendDesc != "" {
-		executeCodeDesc += ". " + backendDesc
+
+	// The catalog gets what the fixed text leaves of the length clients keep.
+	const sentenceEnd = ". "
+	room := maxToolDescription - textLen(executeCodeDesc+sentenceEnd)
+	if backendDesc := h.buildBackendDescription(room); backendDesc != "" {
+		executeCodeDesc += sentenceEnd + backendDesc
 	}
 
 	tools := []ToolDefinition{
@@ -1001,92 +1002,6 @@ func (h *Handler) promotedToolDefinitions(ctx context.Context) []ToolDefinition 
 		})
 	}
 	return out
-}
-
-// buildBackendDescription generates a summary of available backends and their hints
-// for inclusion in the execute_code tool description. Backends that share a
-// DADL spec (matched by BackendInfo.SpecID) are grouped into a single hint
-// line so multiple instances of one API do not bloat the description with
-// duplicate text.
-func (h *Handler) buildBackendDescription() string {
-	summarizer, ok := h.backend.(backend.BackendSummarizer)
-	if !ok {
-		return ""
-	}
-
-	infos := summarizer.BackendSummaries()
-	if len(infos) == 0 {
-		return ""
-	}
-
-	// "Available backends" line keeps every instance name — the grouping is
-	// only an optimization for the hints block. Listing every name here is
-	// what lets the LLM address each instance individually via execute_code.
-	names := make([]string, 0, len(infos))
-	for _, info := range infos {
-		names = append(names, info.Name)
-	}
-	desc := "Available backends: " + strings.Join(names, ", ") + ", and more — call discover_tools to discover all current backends and their tool signatures"
-
-	hints := buildGroupedHints(infos)
-	if hints != "" {
-		desc += ". Hints: " + hints
-	}
-
-	return desc
-}
-
-// buildGroupedHints renders a "name1: blurb; name2, name3: blurb; ..." line by
-// collapsing infos that share a non-empty SpecID into one entry. Backends with
-// an empty SpecID are rendered individually. Group ordering follows the
-// position of the first member in the input slice; instance names within a
-// group are sorted alphabetically. Infos with nothing to say are skipped.
-//
-// The blurb is the backend's Description — what the API is — falling back to
-// the operator Hint for backends that carry no description of their own
-// (upstream MCP servers). The first-use notice takes the opposite view and
-// delivers only Hint: this catalog line describes the shelf, the notice passes
-// on what the operator wants known before someone reaches for it.
-func buildGroupedHints(infos []backend.BackendInfo) string {
-	type hintGroup struct {
-		names []string
-		hint  string
-	}
-
-	groups := make([]*hintGroup, 0, len(infos))
-	groupBySpec := make(map[string]*hintGroup) // populated only for non-empty SpecID
-
-	for _, info := range infos {
-		blurb := info.Description
-		if blurb == "" {
-			blurb = info.Hint
-		}
-		if blurb == "" {
-			continue
-		}
-		if info.SpecID != "" {
-			if g, ok := groupBySpec[info.SpecID]; ok {
-				g.names = append(g.names, info.Name)
-				continue
-			}
-			g := &hintGroup{names: []string{info.Name}, hint: blurb}
-			groupBySpec[info.SpecID] = g
-			groups = append(groups, g)
-			continue
-		}
-		groups = append(groups, &hintGroup{names: []string{info.Name}, hint: blurb})
-	}
-
-	if len(groups) == 0 {
-		return ""
-	}
-
-	parts := make([]string, 0, len(groups))
-	for _, g := range groups {
-		sort.Strings(g.names)
-		parts = append(parts, strings.Join(g.names, ", ")+": "+g.hint)
-	}
-	return strings.Join(parts, "; ")
 }
 
 // ToolDefinition represents a tool exposed by the MCP server.

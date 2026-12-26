@@ -61,6 +61,8 @@ const (
 	docProgram  = "  program found"
 	docUsers    = "credentials of users"
 	docRelease  = "latest release"
+	docServer   = "server"
+	docHealth   = "  health"
 )
 
 // docInstallation is an installation in a directory of its own, described by
@@ -524,20 +526,9 @@ func TestRunDoctor_Usage(t *testing.T) {
 	}
 }
 
-func TestAskServer(t *testing.T) {
-	// configFor returns the configuration of a server on the port of srv.
-	configFor := func(t *testing.T, srv *httptest.Server) *config.Config {
-		t.Helper()
-		_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
-		if err != nil {
-			t.Fatal(err)
-		}
-		n, err := strconv.Atoi(port)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return &config.Config{Port: n}
-	}
+// docHealthHandler answers as a server does whose backend docWorks fails.
+func docHealthHandler(t *testing.T) http.Handler {
+	t.Helper()
 	answer, err := json.Marshal(health.Report{
 		Status:   health.StatusDegraded,
 		Backends: map[string]health.BackendStatus{docWorks: {Status: health.StatusDegraded, Reason: "HTTP 401"}},
@@ -545,13 +536,88 @@ func TestAskServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/health" {
 			http.NotFound(w, r)
 			return
 		}
 		_, _ = w.Write(answer)
 	})
+}
+
+// The report finds the running server however its main listener is served,
+// and names the backend that fails. With ACME the listener refuses a client
+// that does not name the host of the certificate.
+func TestDoctor_RunningServer(t *testing.T) {
+	for _, mode := range []string{tlsModeOff, tlsModeFiles, tlsModeACME} {
+		t.Run(mode, func(t *testing.T) {
+			d := newDocInstallation(t)
+			d.write(t, "dadl/works.dadl", docDADL(docWorks, "https://api.example.com", "works_token"))
+			d.write(t, "backends.yaml", "backends:\n  - {name: works, transport: rest, dadl: works.dadl}\n")
+			t.Setenv("TOOLMESH_ISSUER", tlsIssuer)
+			switch mode {
+			case tlsModeFiles:
+				certFile, keyFile, _ := listenCert(t, d.dir, "main")
+				t.Setenv("TOOLMESH_TLS_CERT", certFile)
+				t.Setenv("TOOLMESH_TLS_KEY", keyFile)
+			case tlsModeACME:
+				t.Setenv("TOOLMESH_TLS_ACME", "true")
+			}
+			cfg, err := config.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == tlsModeACME {
+				cfg.TLSACMEDirectory = newFakeCA(t).directoryURL()
+			}
+			mt, err := newMainTLS(cfg, quietLogger())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mt.mode != mode {
+				t.Fatalf("the listener is served in mode %q, want %q", mt.mode, mode)
+			}
+			if mode == tlsModeACME {
+				// The server has been running and holds its certificate.
+				if _, err := mt.certificate(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg.Port = portOf(t, tlsServeHandler(t, mt, docHealthHandler(t), quietLogger()))
+
+			var out bytes.Buffer
+			(&report{out: &out}).installation(t.Context(), cfg, false)
+			if got, want := docField(out.String(), docServer), "runs, health degraded"; got != want {
+				t.Errorf("server = %q, want %q", got, want)
+			}
+			if got, want := docField(section(t, out.String(), docWorks), docHealth), "degraded: HTTP 401"; got != want {
+				t.Errorf("health of the backend = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// portOf returns the port of a listener's address.
+func portOf(t *testing.T, addr string) int {
+	t.Helper()
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestAskServer(t *testing.T) {
+	// configFor returns the configuration of a server on the port of srv.
+	configFor := func(t *testing.T, srv *httptest.Server) *config.Config {
+		t.Helper()
+		return &config.Config{Port: portOf(t, srv.Listener.Addr().String())}
+	}
+	handler := docHealthHandler(t)
 
 	plain := httptest.NewServer(handler)
 	t.Cleanup(plain.Close)

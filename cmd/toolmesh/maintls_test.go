@@ -56,17 +56,23 @@ const (
 	tlsFinalize = "finalize"
 )
 
-// tlsServe serves the stand-in page on a loopback listener the way main
-// serves the main listener, and returns the listener's address. The server
-// is shut down with the test.
+// tlsServe serves the stand-in page the way tlsServeHandler does.
 func tlsServe(t *testing.T, mt *mainTLS, logger *slog.Logger) string {
+	t.Helper()
+	return tlsServeHandler(t, mt, listenPage(), logger)
+}
+
+// tlsServeHandler serves handler on a loopback listener the way main serves
+// the main listener, and returns the listener's address. The server is shut
+// down with the test.
+func tlsServeHandler(t *testing.T, mt *mainTLS, handler http.Handler, logger *slog.Logger) string {
 	t.Helper()
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", listenLoopback)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	srv := &http.Server{Handler: listenPage(), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
 	done := make(chan error, 1)
 	go func() { done <- mt.serve(ctx, srv, ln, logger) }()
 	t.Cleanup(func() {
@@ -230,7 +236,12 @@ func newFakeCA(t *testing.T) *fakeCA {
 // config is the configuration of an instance that takes its certificate
 // from this authority and keeps it below dataDir.
 func (ca *fakeCA) config(dataDir string) *config.Config {
-	return &config.Config{TLSACME: true, TLSACMEHost: tlsHost, TLSACMEDirectory: ca.srv.URL + "/dir", TLSACMEEmail: "admin@example.com", DataDir: dataDir, Issuer: tlsIssuer}
+	return &config.Config{TLSACME: true, TLSACMEHost: tlsHost, TLSACMEDirectory: ca.directoryURL(), TLSACMEEmail: "admin@example.com", DataDir: dataDir, Issuer: tlsIssuer}
+}
+
+// directoryURL is the address of this authority's directory.
+func (ca *fakeCA) directoryURL() string {
+	return ca.srv.URL + "/dir"
 }
 
 // finalizeURL is the address certificates of this authority's orders are

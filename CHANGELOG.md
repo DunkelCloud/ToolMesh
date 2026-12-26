@@ -262,7 +262,9 @@ for the full narrative and details.
   [Checking the Configuration](docs/configuration.md#checking-the-configuration-toolmesh-check).
 - `toolmesh doctor` prints a report about an installation: version,
   backends, whether their credentials are set and their hosts answer, and
-  the class of the latest failures. It holds no credential values, host
+  the class of the latest failures. It asks the running server for its
+  health, also when ToolMesh serves https itself, with certificate files or
+  with a certificate it obtains by ACME. It holds no credential values, host
   names or error texts and is sent nowhere; the operator reads it and passes
   it on by hand. For the latest failures ToolMesh keeps `diagnostics.json`
   in the data directory. See

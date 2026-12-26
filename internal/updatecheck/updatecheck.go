@@ -22,20 +22,16 @@ package updatecheck
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math/rand/v2"
-	"net"
 	"net/http"
-	"net/url"
-	"strconv"
-	"syscall"
 	"time"
 
+	"github.com/DunkelCloud/ToolMesh/internal/ownrequest"
 	"github.com/DunkelCloud/ToolMesh/internal/version"
 )
 
@@ -95,33 +91,9 @@ type Checker struct {
 func New(current string) *Checker {
 	return &Checker{
 		current:    current,
-		client:     &http.Client{Timeout: timeout, CheckRedirect: stayOnHost, Transport: newTransport()},
+		client:     &http.Client{Timeout: timeout, CheckRedirect: stayOnHost, Transport: ownrequest.NewTransport()},
 		startDelay: randomStartDelay,
 	}
-}
-
-// newTransport returns the transport of the check. It keeps no connection
-// for a request that comes a day later. On a kept one, net/http also writes
-// what the server sends after its answer into the log.
-func newTransport() *http.Transport {
-	return &http.Transport{
-		Proxy:             http.ProxyFromEnvironment,
-		DisableKeepAlives: true,
-		OnProxyConnectResponse: func(_ context.Context, _ *url.URL, _ *http.Request, res *http.Response) error {
-			if res.StatusCode != http.StatusOK {
-				return proxyRefusal(res.StatusCode)
-			}
-			return nil
-		},
-	}
-}
-
-// proxyRefusal is the status a proxy refuses the connection to GitHub with.
-type proxyRefusal int
-
-// Error implements error.
-func (r proxyRefusal) Error() string {
-	return "the proxy refuses the connection, HTTP status " + strconv.Itoa(int(r))
 }
 
 // stayOnHost follows a redirect only to the host that was asked, and only over
@@ -173,7 +145,7 @@ func (c *Checker) latestTag(ctx context.Context) (string, error) {
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return "", failure(err)
+		return "", ownrequest.Failure(err, timeout)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
@@ -186,44 +158,6 @@ func (c *Checker) latestTag(ctx context.Context) (string, error) {
 		return "", errors.New("the answer cannot be read")
 	}
 	return release.TagName, nil
-}
-
-// failure says in words of its own why a request got no answer. The text of
-// err can hold what a proxy or a server sent, such as the reason a proxy
-// gives for a refusal, of any length.
-func failure(err error) error {
-	var refusal proxyRefusal
-	if errors.As(err, &refusal) {
-		return refusal
-	}
-	reason := connectionFailure(err)
-	var op *net.OpError
-	if errors.As(err, &op) && op.Op == "proxyconnect" {
-		return fmt.Errorf("connection to the proxy: %w", reason)
-	}
-	return reason
-}
-
-// connectionFailure is failure without a word about who was asked. The name
-// lookup comes first: it can time out too, before the check does.
-func connectionFailure(err error) error {
-	var (
-		name        *net.DNSError
-		timedOut    net.Error
-		certificate *tls.CertificateVerificationError
-		system      syscall.Errno
-	)
-	switch {
-	case errors.As(err, &name):
-		return errors.New("a host name could not be resolved")
-	case errors.As(err, &timedOut) && timedOut.Timeout():
-		return fmt.Errorf("no answer within %s", timeout)
-	case errors.As(err, &certificate):
-		return errors.New("the TLS certificate is not accepted")
-	case errors.As(err, &system):
-		return system // a text of the operating system
-	}
-	return errors.New("the connection failed")
 }
 
 // Run checks a few minutes after the start and then once a day, until ctx is

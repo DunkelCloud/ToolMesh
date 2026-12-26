@@ -15,10 +15,13 @@
 package telemetry
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -27,6 +30,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -227,6 +231,91 @@ func TestSend_ServerError_KeepsCounters(t *testing.T) {
 	cp := c.counters["hash1"]
 	if cp == nil || cp.CallCount != 1 {
 		t.Error("counters should be preserved on server error")
+	}
+}
+
+// failingTransport fails every request with err.
+type failingTransport struct{ err error }
+
+// RoundTrip implements http.RoundTripper.
+func (f failingTransport) RoundTrip(*http.Request) (*http.Response, error) { return nil, f.err }
+
+// The reason a proxy gives for a refusal is its own text, of any length.
+func TestSend_FailureIsLoggedWithoutForeignText(t *testing.T) {
+	const sent = "run-this-command"
+	var out bytes.Buffer
+	c := New(t.TempDir(), "v1", slog.New(slog.NewTextHandler(&out, nil)))
+	c.client.Transport = failingTransport{&net.OpError{Op: "proxyconnect", Err: errors.New(strings.Repeat(sent, 100))}}
+	c.RegisterBackend("api", testHash(1))
+	c.RecordCall("api", true)
+
+	c.send(t.Context())
+
+	if got := out.String(); strings.Contains(got, sent) || !strings.Contains(got, `error="connection to the proxy: the connection failed" request=1 of=1`) {
+		t.Errorf("log = %.500s, want the reason in own words", got)
+	}
+	if c.counters[testHash(1)] == nil || !c.lastSent.IsZero() {
+		t.Error("the report counts as sent")
+	}
+}
+
+// silentTransport never answers.
+type silentTransport struct{}
+
+// RoundTrip implements http.RoundTripper.
+func (silentTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	<-r.Context().Done()
+	return nil, r.Context().Err()
+}
+
+// A server that never answers does not hold up the reports after this one.
+func TestSend_GivesUpWithoutAnAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var out bytes.Buffer
+		c := New(t.TempDir(), "v1", slog.New(slog.NewTextHandler(&out, nil)))
+		c.client.Transport = silentTransport{}
+		c.RegisterBackend("api", testHash(1))
+		start := time.Now()
+
+		c.send(t.Context())
+
+		if waited := time.Since(start); waited != httpTimeout || !strings.Contains(out.String(), `error="no answer within 10s"`) {
+			t.Errorf("gave up after %s, log = %s", waited, out.String())
+		}
+	})
+}
+
+// A report goes to the endpoint only. Its counters are kept when that
+// redirects.
+func TestSend_FollowsNoRedirect(t *testing.T) {
+	for _, status := range []int{http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		var asked []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			asked = append(asked, r.URL.Path)
+			if len(asked) == 1 {
+				w.Header().Set("Location", "https://example.com/elsewhere")
+				w.WriteHeader(status)
+			}
+		}))
+		c := New(t.TempDir(), "v1", quietLogger())
+		c.SetEndpoint(srv.URL)
+		c.RegisterBackend("api", testHash(1))
+		c.RecordCall("api", true)
+
+		c.send(t.Context())
+		srv.Close()
+
+		if len(asked) != 1 || c.counters[testHash(1)] == nil || !c.lastSent.IsZero() {
+			t.Errorf("redirect with %d: requests to %q, last sent %v, want one request that counts as failed", status, asked, c.lastSent)
+		}
+	}
+}
+
+// The connection is not kept: net/http logs what arrives on an idle one.
+func TestNew_KeepsNoConnection(t *testing.T) {
+	transport, ok := New(t.TempDir(), "v1", quietLogger()).client.Transport.(*http.Transport)
+	if !ok || !transport.DisableKeepAlives {
+		t.Errorf("transport = %+v, want one that keeps no connection", transport)
 	}
 }
 

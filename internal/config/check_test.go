@@ -92,3 +92,13 @@ func TestCheckCallerClasses_AllProblems(t *testing.T) {
 		t.Error("a file that does not decode is no error")
 	}
 }
+
+// A memory limit is refused when the server could not set it.
+func TestCheck_CodeMemoryLimit(t *testing.T) {
+	for value, ok := range map[string]bool{"32": true, "8796093022207": true, "31": false, "8796093022208": false} {
+		t.Setenv("TOOLMESH_CODE_MEMORY_LIMIT", value)
+		if _, errs, _ := Check(); (len(errs) == 0) != ok {
+			t.Errorf("%s MB: %v", value, errs)
+		}
+	}
+}

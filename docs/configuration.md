@@ -2387,7 +2387,7 @@ The second case is common when one DADL serves two backends. An entry that point
       CREDENTIAL_OPENAI_API_KEY: CREDENTIAL_MY_LLM_OPENAI_API_KEY
 ```
 
-**Upgrading.** After an upgrade, backends whose DADLs read credentials outside their entry's namespace, or use hosts outside the registrable domain of their `base_url`, are refused until these lines are added. `docker compose run --rm toolmesh check` with the new image lists them before the upgrade ([`toolmesh check`](#checking-the-configuration-toolmesh-check)). Or check the log for `backend refused` after the first start, add the lines it names under `add_to_backends_yaml_entry`, check the ones under `check_before_adding` before you add them, and the next reload of `backends.yaml` loads the backends. A DADL with a credential name other than letters, digits and `_`, or with a parameter default `credential:<name>`, is refused when it is parsed and needs a change to the DADL itself.
+**Upgrading.** After an upgrade, backends whose DADLs read credentials outside their entry's namespace, or use hosts outside the registrable domain of their `base_url`, are refused until these lines are added. `docker compose run --rm toolmesh check` with the new image lists them before the upgrade ([`toolmesh check`](#checking-the-configuration-toolmesh-check)); a credential that is not set, and whose name does not read like one, shows there as `(hidden)`. Or check the log for `backend refused` after the first start, add the lines it names under `add_to_backends_yaml_entry`, check the ones under `check_before_adding` before you add them, and the next reload of `backends.yaml` loads the backends. A DADL with a credential name other than letters, digits and `_`, or with a parameter default `credential:<name>`, is refused when it is parsed and needs a change to the DADL itself.
 
 ### Backend hints
 
@@ -3027,16 +3027,16 @@ docker compose run --rm toolmesh check
 docker compose up -d
 ```
 
-**What it checks.** The environment, `backends.yaml` with the DADLs and the SSH command files it names, the credentials the backends read (set or not set), `unit.yaml` of every unit, `users.yaml`, `apikeys.yaml`, `authz.yaml`, `caller-classes.yaml`, the policies, the TypeScript tool definitions and the certificate files, with the functions the server loads them with. After that it compares the files with each other: whether every backend, tool, user, role, plan, company and access classification that a grant, a deny or a kit in `authz.yaml` names exists, whether the kits of the approvers do, whether two backends have one name, and whether policies, `include_tools` and `expose_tools` name tools that exist.
+**What it checks.** The environment, `backends.yaml` with the DADLs and the SSH command files it names, the credentials the backends read (set or not set), `unit.yaml` of every unit, `users.yaml`, `apikeys.yaml`, `authz.yaml`, `caller-classes.yaml`, the policies, the TypeScript tool definitions and the certificate files, with the functions the server loads them with. After that it compares the files with each other: whether every backend, tool, user, role, plan, company and access classification that a grant, a deny or a kit in `authz.yaml` names exists, whether the kits of the approvers do, whether two backends have one name, and whether policies, `include_tools`, `expose_tools` and `hint_required_for` name tools that exist. For an SSH backend it also reads the `known_hosts` file and opens the private key.
 
-**What it leaves alone.** It writes nothing, also not to the data directory, and connects to no backend and not to Redis. It starts no stdio server, logs in nowhere and runs no policy and no script of a unit. There are two things it does as a start does: with `CREDENTIAL_STORE=command` it runs the credential command once, and for a REST backend with `allow_private_url: false` it looks up the host name of the API. Whether a host answers, [`toolmesh doctor`](#diagnostics-toolmesh-doctor) tells.
+**What it leaves alone.** It writes nothing, also not to the data directory, and connects to no backend and not to Redis. It starts no stdio server, logs in nowhere and runs no policy and no script of a unit. There are two things it does as a start does: with `CREDENTIAL_STORE=command` it runs the credential command once, with [its timeout](#command-store), and for a REST backend with `allow_private_url: false` it looks up the host name of the API. Whether a host answers, [`toolmesh doctor`](#diagnostics-toolmesh-doctor) tells.
 
-**What it cannot check.** Which tools an MCP server has is known only once ToolMesh is connected to it, and which tools a unit has only once its backends are connected and its script has run. The check reports the names of such tools as not checked, and for a unit also its backends and its script. A backend that does not load is an error of its own; the names of its tools are then not checked either. The security controls that are relaxed (`SECURITY POSTURE` in the start log) are not part of the report: they are choices, not mistakes in a file.
+**What it cannot check.** Which tools an MCP server has is known only once ToolMesh is connected to it, and which tools a unit has only once its backends are connected and its script has run. The check reports the names of such tools as not checked, and for a unit also its backends and its script. A backend that does not load is an error of its own; the names of its tools are then not checked either. The security controls that are relaxed (`SECURITY POSTURE` in the start log) are not part of the report: they are choices, not mistakes in a file. It does not say either whether the data directory can be written, whether a port is free, and whether an account that users stored credentials for still exists.
 
 **Findings.** Each has a severity, the file, the line, a code and a message:
 
 ```text
-/app/config/backends.yaml:7: warning: backend "github": invalid timeout option, using default (value "soon") [entry_doubtful]
+/app/config/backends.yaml:7: warning: backend "github": invalid timeout option, using default [entry_doubtful]
 /app/config/authz.yaml:4: error: grant 1: there is no backend "githb" (similar: github) [backend_unknown]
 /app/config/authz.yaml:9: info: grant 2: the tool "wiki_search" is not checked: the tools of an MCP server are known only once ToolMesh is connected to it [not_checked]
 
@@ -3046,8 +3046,8 @@ Read: /app/config/backends.yaml, /app/dadl/github.dadl, /app/config/authz.yaml
 
 | Severity | Meaning |
 |----------|---------|
-| `error` | ToolMesh does not start with it or does not load the entry, or a rule in `authz.yaml` names a backend, a tool or a user that does not exist |
-| `warning` | ToolMesh starts and works with it, but ignores something, logs a warning about it, or it is most likely a mistake. A credential that is not set is one, and a role that no configured caller has |
+| `error` | ToolMesh does not start with it or does not load the entry, a tool fails at every call because of its DADL, or a rule in `authz.yaml` names a backend, a tool or a user that does not exist |
+| `warning` | ToolMesh starts and works with it, but ignores something, logs a warning about it, or it is most likely a mistake. Credentials that are not set or cannot be used are warnings, and so is a role that no configured caller has |
 | `info` | The check cannot tell |
 
 **Exit codes.** `0` when no finding is an error, warnings or not; `1` when at least one is, or when the report cannot be written; `2` for a wrong argument.
@@ -3088,7 +3088,7 @@ Read: /app/config/backends.yaml, /app/dadl/github.dadl, /app/config/authz.yaml
 | `yaml_invalid` | error | The file is not valid YAML, or a value is of the wrong kind, such as a text instead of a list |
 | `key_unknown` | error, warning | A key ToolMesh does not know. An error in `backends.yaml`, `authz.yaml` and SSH command files, which it then refuses; a warning in the other files, where it ignores the key |
 | `entry_invalid` | error | An entry that breaks a rule of its file |
-| `entry_doubtful` | warning | An entry or a policy ToolMesh loads and logs a warning about |
+| `entry_doubtful` | warning | An entry or a policy that ToolMesh loads, but not as it is written, or that cannot work: a setting replaced by its default, a private key that is none, a second YAML document that is ignored |
 | `name_duplicate` | error | Two backends or units have the same name |
 | `backend_refused` | error | ToolMesh does not load the backend or the unit |
 | `spec_invalid` | error | A DADL, an SSH command file or a TypeScript tool definition cannot be used |
@@ -3097,13 +3097,13 @@ Read: /app/config/backends.yaml, /app/dadl/github.dadl, /app/config/authz.yaml
 | `login_not_set` | warning | Neither a password nor an API key is configured, so nobody can sign in |
 | `policy_invalid` | error | A policy that does not compile; ToolMesh starts with it and refuses every call it runs for |
 | `backend_unknown` | error | A rule names a backend that does not exist |
-| `tool_unknown` | error, warning | A rule names a tool that does not exist. A warning in policies, `include_tools` and `expose_tools` |
+| `tool_unknown` | error, warning | A rule names a tool that does not exist. A warning in policies, `include_tools`, `expose_tools` and `hint_required_for` |
 | `access_unknown` | warning | No tool the rule can cover has the access classification |
-| `user_unknown` | error | A rule names a user that is neither in `users.yaml` nor in `apikeys.yaml` nor `TOOLMESH_AUTH_USER` |
+| `user_unknown` | error | A rule names a user that is neither in `users.yaml` nor in `apikeys.yaml`. `TOOLMESH_AUTH_USER` counts where the login of the environment does: with `TOOLMESH_AUTH_PASSWORD` and no `users.yaml`, or `TOOLMESH_API_KEY` and no `apikeys.yaml` |
 | `group_unknown` | warning | No configured caller has the role, the plan or the company |
 | `not_checked` | info | What the check cannot tell, with the reason |
 
-**Credentials.** The report holds no values of credentials. It also does not name a credential that is not set but gives the place where the name stands, because somebody may have written the credential itself there. It does name backends, users, roles and paths: read it before you pass it on, or use `toolmesh doctor` for a request for help.
+**Credentials.** The report holds no values of credentials, and no passwords or queries of addresses: `(hidden)` stands in their place. Somebody may have written the credential itself where the name of its variable belongs. So the report repeats the name of a credential that is not set only when it reads like one, such as `CREDENTIAL_GITHUB_TOKEN`, and gives the place of any other. It does name backends, users, roles and paths: read it before you pass it on, or use `toolmesh doctor` for a request for help.
 
 ## Diagnostics (`toolmesh doctor`)
 

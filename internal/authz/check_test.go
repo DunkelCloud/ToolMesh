@@ -16,6 +16,7 @@ package authz
 
 import (
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -137,5 +138,45 @@ approvers:
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("References:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// CheckNames reports the rules whose names the engine does not take, each at
+// its line, and says nothing about others.
+func TestFile_CheckNames(t *testing.T) {
+	long := strings.Repeat("x", 600)
+	doc := fmt.Sprintf(`grants:
+  - user: a name with spaces
+    tools: ["items_list#1"]
+  - user: %[1]s
+    all_tools: true
+denies:
+  - everyone: true
+    tools: [%[1]s]
+kits:
+  one:
+    description: One
+    grants: ["*:%[1]s"]
+  two:
+    description: Two
+    grants: ["*:read"]
+`, long)
+	f, problems := CheckFile([]byte(doc))
+	if len(problems) > 0 {
+		t.Fatalf("CheckFile = %v", problems)
+	}
+	want := []string{"4: grant 2: a name", "7: deny 1: a name", `10: kit "one": a name`}
+	named := f.CheckNames([]byte(doc))
+	got := make([]string, 0, len(named))
+	for _, p := range named {
+		got = append(got, fmt.Sprintf("%d: %v", p.Line, p.Err))
+	}
+	if !slices.EqualFunc(got, want, strings.HasPrefix) {
+		t.Errorf("problems:\n%q\nwant:\n%q", got, want)
+	}
+	// The engine refuses the same.
+	e := openTestEngine(t, filepath.Join(t.TempDir(), "authz.db"), false)
+	if _, err := e.Apply(t.Context(), f.Grants, nil); err == nil {
+		t.Error("the engine takes the names")
 	}
 }

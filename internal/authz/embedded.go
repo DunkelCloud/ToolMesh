@@ -114,6 +114,11 @@ type tupleKey struct {
 	Object   string
 }
 
+// proto returns the tuple as OpenFGA takes it.
+func (t tupleKey) proto() *openfgav1.TupleKey {
+	return &openfgav1.TupleKey{User: t.User, Relation: t.Relation, Object: t.Object}
+}
+
 func compareTuples(a, b tupleKey) int {
 	return cmp.Or(cmp.Compare(a.Object, b.Object), cmp.Compare(a.Relation, b.Relation), cmp.Compare(a.User, b.User))
 }
@@ -716,7 +721,7 @@ func (e *Embedded) writeTuples(ctx context.Context, ts []tupleKey) (int, error) 
 	for chunk := range slices.Chunk(ts, writeChunk) {
 		keys := make([]*openfgav1.TupleKey, 0, len(chunk))
 		for _, t := range chunk {
-			keys = append(keys, &openfgav1.TupleKey{User: t.User, Relation: t.Relation, Object: t.Object})
+			keys = append(keys, t.proto())
 		}
 		if _, err := e.srv.Write(ctx, &openfgav1.WriteRequest{
 			StoreId:              e.storeID,

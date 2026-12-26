@@ -107,6 +107,23 @@ func TestIndex_KeysAndValues(t *testing.T) {
 	}
 }
 
+func TestSecondDocument(t *testing.T) {
+	for doc, want := range map[string]int{
+		"":                  0,
+		"a: 1\n":            0,
+		"---\na: 1\n":       0,
+		"---\na: 1\n---\n":  3,
+		"a: 1\n...\n":       0,
+		"a: 1\n---\nb: 1\n": 2,
+		"a: 1\n---\nb: [\n": 3,
+		"a: [\n---\nb: 1\n": 0, // no document at all
+	} {
+		if got := SecondDocument([]byte(doc)); got != want {
+			t.Errorf("SecondDocument(%q) = %d, want %d", doc, got, want)
+		}
+	}
+}
+
 func TestLineOf(t *testing.T) {
 	for text, want := range map[string]int{
 		"yaml: line 12: did not find expected key": 12,
@@ -156,6 +173,8 @@ func TestExplain(t *testing.T) {
 		}},
 		{"document of another kind", "S3cret\n", []string{"1: the value is a text, expected is a mapping of keys"}},
 		{"unknown key", "text: a\ntxt: S3cret\n", []string{`2: unknown key "txt"`}},
+		{"value without a space in front", "{text: a, number:S3cret}\n", []string{`1: "number" needs a space after the colon`}},
+		{"the same twice", "{number:S3cret, number:S3cret}\n", []string{`1: the key "number" is already set in line 1`}},
 		{"key twice", "text: S3cret\ntext: S3cret\n", []string{`2: the key "text" is already set in line 1`}},
 		{"unknown alias", "text: *S3cret\n", []string{"0: the file is not valid YAML: unknown anchor referenced"}},
 		{"syntax", "text: a\nlist: [\n", []string{"2: the file is not valid YAML, on this line or after it: did not find expected node content"}},
@@ -176,7 +195,7 @@ func TestExplain(t *testing.T) {
 			t.Errorf("%s (%v):\n%q\nwant:\n%q", tc.name, err, got, tc.want)
 		}
 	}
-	for _, err := range []error{nil, errors.New("user 2 has no username")} {
+	for _, err := range []error{nil, errors.New("user 2 has no username"), errors.New("unit.yaml: implementation path is required")} {
 		if FromDecoder(err) {
 			t.Errorf("FromDecoder(%v) = true", err)
 		}

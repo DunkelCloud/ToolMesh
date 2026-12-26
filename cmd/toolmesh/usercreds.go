@@ -101,13 +101,11 @@ func newUserCredentialSetup(cfg *config.Config, logger *slog.Logger) (*userCrede
 	// user's call fails, and by then the right key may be gone.
 	state := store.KeyState()
 	switch {
-	case state.Unreadable == 0:
-	case next != nil:
+	case next == nil:
+		warnUnreadableValues(state, logger)
+	case state.Unreadable > 0:
 		logger.Warn("user credential store: stored values open under neither "+userCredentialsKeyEnv+" nor "+userCredentialsKeyNextEnv+". They stay unreadable; their users store them again",
 			"values", state.Unreadable, "ofValues", state.Readable+state.Unreadable, "sealedUnderKeyIds", state.OtherKeyIDs)
-	default:
-		logger.Warn("user credential store: stored values do not open under "+userCredentialsKeyEnv+". If they were sealed under another key, that key belongs into "+userCredentialsKeyEnv+"; to change keys, set the new one as "+userCredentialsKeyNextEnv+" next to it. Otherwise their users store them again",
-			"values", state.Unreadable, "ofValues", state.Readable+state.Unreadable, "keyId", state.KeyID, "sealedUnderKeyIds", state.OtherKeyIDs)
 	}
 	if base := credentialsPageBase(cfg); base != "" {
 		setup.enrollURL = base + enroll.Path
@@ -115,6 +113,22 @@ func newUserCredentialSetup(cfg *config.Config, logger *slog.Logger) (*userCrede
 	logger.Info("user credential store initialized", "dataDir", cfg.DataDir, "keyId", state.KeyID, "values", state.Readable+state.Unreadable)
 	return setup, nil
 }
+
+// warnUnreadableValues logs the stored values that the key in use does not
+// open, if there are any.
+func warnUnreadableValues(state credentials.KeyState, logger *slog.Logger) {
+	if state.Unreadable == 0 {
+		return
+	}
+	logger.Warn("user credential store: stored values do not open under "+userCredentialsKeyEnv+". If they were sealed under another key, that key belongs into "+userCredentialsKeyEnv+"; to change keys, set the new one as "+userCredentialsKeyNextEnv+" next to it. Otherwise their users store them again",
+		"values", state.Unreadable, "ofValues", state.Readable+state.Unreadable, "keyId", state.KeyID, "sealedUnderKeyIds", state.OtherKeyIDs)
+}
+
+// What the server says about the listener of the credentials page.
+const (
+	credentialsPageShared = "the credentials page has a listener of its own, but under the host name of TOOLMESH_ISSUER: browsers do not keep cookies apart by port, so what stands in front of the main listener is sent the page's session cookie and can set one for it. Give the page a host name of its own" //nolint:gosec // G101: a message, not a credential
+	credentialsBindUnused = "TOOLMESH_CREDENTIALS_BIND is set, but there is no credentials page without TOOLMESH_USER_CREDENTIALS_KEY: no listener is started for it"                                                                                                                                             //nolint:gosec // G101: a message, not a credential
+)
 
 // userCredentialKeys reads the key of the store for credentials of users and
 // the key to change to from the configuration. key is nil when the store is

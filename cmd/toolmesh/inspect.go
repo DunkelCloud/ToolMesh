@@ -93,14 +93,15 @@ func inspectBackends(ctx context.Context, cfg *config.Config, store credentials.
 	if err != nil {
 		return nil, err
 	}
-	states, _ := inspectEntries(ctx, cfg, entries, store, users, reach)
+	states, _, _ := inspectEntries(ctx, cfg, entries, store, users, reach)
 	return states, nil
 }
 
 // inspectEntries is inspectBackends for entries that are read already. It
 // also returns the REST and SSH backends, by name; the tools of an MCP server
-// are not known without connecting to it.
-func inspectEntries(ctx context.Context, cfg *config.Config, entries *backend.BackendConfig, store credentials.CredentialStore, users *userCredentialSetup, reach bool) (states []backendState, named map[string]backend.ToolBackend) {
+// are not known without connecting to it. unnamed are the messages of the
+// loaders that do not say which entry they are about.
+func inspectEntries(ctx context.Context, cfg *config.Config, entries *backend.BackendConfig, store credentials.CredentialStore, users *userCredentialSetup, reach bool) (states []backendState, named map[string]backend.ToolBackend, unnamed []loaderMessage) {
 	messages := &loaderLog{byName: map[string][]loaderMessage{}}
 	logger := slog.New(messages)
 
@@ -141,7 +142,7 @@ func inspectEntries(ctx context.Context, cfg *config.Config, entries *backend.Ba
 		})
 	}
 	wg.Wait()
-	return states, named
+	return states, named, messages.of("")
 }
 
 // credentialUses lists the credentials of a loaded backend. be is nil for an
@@ -197,10 +198,12 @@ func reachBackend(ctx context.Context, entry backend.BackendEntry, be backend.To
 	return &reachState{OK: err == nil, Class: backend.ErrorClass(err)}
 }
 
-// Keys the loaders log with: the entry a message is about and its reason.
+// Keys the loaders log with: the entry a message is about, its reason, and
+// the part of a DADL it is about.
 const (
 	logKeyName  = "name"
 	logKeyError = "error"
+	logKeyScope = "scope"
 )
 
 // loaderMessage is what a loader logs about an entry, at level warn or error.

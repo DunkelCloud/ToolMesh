@@ -655,12 +655,12 @@ func main() {
 		}
 		logger.Info("credentials page configured", "path", enroll.Path, "listener", credentialsSrv.describe(), "passwordLogin", mcpServer.PasswordLoginEnabled(), "link", users.enrollURL)
 		if credentialsPageSharesHost(cfg) {
-			logger.Warn("the credentials page has a listener of its own, but under the host name of TOOLMESH_ISSUER: browsers do not keep cookies apart by port, so what stands in front of the main listener is sent the page's session cookie and can set one for it. Give the page a host name of its own",
+			logger.Warn(credentialsPageShared,
 				"page", cfg.CredentialsURL, "issuer", cfg.Issuer)
 		}
 		warnOrphanedAccounts(users, mcpServer, logger)
 	} else if cfg.CredentialsBind != "" {
-		logger.Warn("TOOLMESH_CREDENTIALS_BIND is set, but there is no credentials page without TOOLMESH_USER_CREDENTIALS_KEY: no listener is started for it")
+		logger.Warn(credentialsBindUnused)
 	}
 
 	// Wrap with middleware: panic recovery (outermost) → security headers → request logging.
@@ -812,6 +812,10 @@ func parseSoftMemoryLimit(v string) (n int64, ok bool) {
 	n, err := strconv.ParseInt(v, 10, 64)
 	return n, err == nil && n > 0
 }
+
+// scopingNotImplemented is the warning about a DADL with a scoping strategy
+// ToolMesh does not have.
+const scopingNotImplemented = "scoping strategy not yet implemented, exposing all tools"
 
 // echoBackendName is the name of the backend that is always there.
 const echoBackendName = "echo"
@@ -1117,7 +1121,7 @@ func loadRESTEntriesInto(named map[string]backend.ToolBackend, cfg *backend.Back
 
 		// Check scoping strategy
 		if spec.Backend.Scoping != nil && spec.Backend.Scoping.Strategy != "" && spec.Backend.Scoping.Strategy != "static" {
-			logger.Warn("scoping strategy not yet implemented, exposing all tools", "strategy", spec.Backend.Scoping.Strategy)
+			logger.Warn(scopingNotImplemented, "strategy", spec.Backend.Scoping.Strategy)
 		}
 
 		// Resolve per-backend security options.

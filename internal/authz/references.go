@@ -15,6 +15,7 @@
 package authz
 
 import (
+	"fmt"
 	"maps"
 	"slices"
 	"strconv"
@@ -107,4 +108,33 @@ func (f *File) References(data []byte) []Reference {
 		}
 	}
 	return refs
+}
+
+// CheckNames returns the rules of f with a name that OpenFGA does not take,
+// because it is too long: the server does not start with such a file. f is
+// what CheckFile returned for data.
+func (f *File) CheckNames(data []byte) []yamlfile.Problem {
+	index := yamlfile.NewIndex(data)
+	var problems []yamlfile.Problem
+	check := func(rule string, tuples []tupleKey, path ...any) {
+		for _, t := range tuples {
+			if err := t.proto().Validate(); err != nil {
+				problems = append(problems, yamlfile.Problem{
+					Line: index.Line(path...),
+					Err:  fmt.Errorf("%s: a name in it is too long for the authorization engine: %w", rule, err),
+				})
+				return
+			}
+		}
+	}
+	for i, g := range f.Grants {
+		check("grant "+strconv.Itoa(i+1), g.tuples(relExecutor), keyGrants, i)
+	}
+	for i, g := range f.Denies {
+		check("deny "+strconv.Itoa(i+1), g.tuples(relBlocked), keyDenies, i)
+	}
+	for _, k := range kitsFromFile(f.Kits) {
+		check("kit "+strconv.Quote(k.Name), k.tuples(), keyKits, k.Name)
+	}
+	return problems
 }

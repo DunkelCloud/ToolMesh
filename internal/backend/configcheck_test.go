@@ -17,6 +17,8 @@ package backend
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -105,6 +107,42 @@ func TestCheckMCPTarget(t *testing.T) {
 		}
 		if err != nil && strings.Contains(err.Error(), "S3cret") {
 			t.Errorf("the error repeats the password: %v", err)
+		}
+	}
+}
+
+// CheckLogin finds the files and keys no call can work with, without a host
+// to connect to.
+func TestSSHAdapter_CheckLogin(t *testing.T) {
+	key := newSSHTestKey(t)
+	const passphrase = "hosts_passphrase"
+	dir := t.TempDir()
+	notHosts := filepath.Join(dir, "not_hosts")
+	if err := os.WriteFile(notHosts, []byte("web1 ssh-ed25519 ???\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name             string
+		knownHosts       string
+		key, passphrase  string
+		badHosts, badKey bool
+	}{
+		{"usable", writeKnownHosts(t), key.pem, "", false, false},
+		{"usable with a passphrase", writeKnownHosts(t), key.encrypted, sshTestPassphrase, false, false},
+		{"no file of host keys", filepath.Join(dir, "none"), key.pem, "", true, false},
+		{"a file that is none", notHosts, key.pem, "", true, false},
+		{"not a key", writeKnownHosts(t), "not a key", "", false, true},
+		{"another passphrase", writeKnownHosts(t), key.encrypted, "another one", false, true},
+	} {
+		cfg := SSHConfig{Hosts: []string{"web1.example.com"}, KnownHosts: tc.knownHosts, KeyCredential: sshTestKeyCred}
+		creds := map[string]string{sshTestKeyCred: tc.key}
+		if tc.passphrase != "" {
+			cfg.PassphraseCredential = passphrase
+			creds[passphrase] = tc.passphrase
+		}
+		knownHostsErr, keyErr := newTestSSHAdapter(t, cfg, creds, SSHAdapterOptions{}).CheckLogin(t.Context())
+		if (knownHostsErr != nil) != tc.badHosts || (keyErr != nil) != tc.badKey {
+			t.Errorf("%s: known_hosts: %v, key: %v", tc.name, knownHostsErr, keyErr)
 		}
 	}
 }

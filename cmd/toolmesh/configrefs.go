@@ -54,10 +54,15 @@ type knownTools struct {
 	// openAccess reports that tools not known can have an access
 	// classification that no known one has.
 	openAccess bool
+	// openPromoted reports that there are tools under expose_tools that are
+	// not known.
+	openPromoted bool
+	// loaded are the backends and units that load, as far as it is known.
+	loaded map[string]bool
 }
 
 func newKnownTools() *knownTools {
-	k := &knownTools{access: map[string]string{}, backends: map[string]string{}}
+	k := &knownTools{access: map[string]string{}, backends: map[string]string{}, loaded: map[string]bool{}}
 	for _, name := range mcp.FileToolNames() {
 		k.access[name] = mcp.AccessFileTools
 	}
@@ -146,6 +151,10 @@ func (c *configCheck) checkIdentities() *identities {
 		ids.incomplete = cmp.Or(ids.incomplete, "the credential store cannot be used")
 	}
 	ids.none = !usersExist && !keysExist && c.cfg.AuthPassword == "" && c.cfg.APIKey == "" && !c.secretsUnknown
+	if ids.none {
+		// A finding of its own. The rules are fine once a login is set.
+		ids.add(c.cfg.AuthUser, mcp.OwnerCompany, c.cfg.AuthPlan, c.cfg.AuthRolesList())
+	}
 	return ids
 }
 
@@ -311,7 +320,7 @@ func (c *configCheck) checkAuthz(tools *knownTools, ids *identities) {
 		c.setting(severityWarning, codeSettingIgnored, "TOOLMESH_AUTHZ_PRESET is ignored because "+path+" exists; name the preset in the file instead")
 	}
 	file, problems := authz.CheckFile(data)
-	for _, p := range problems {
+	for _, p := range append(problems, file.CheckNames(data)...) {
 		c.problem(path, p.Line, codeEntryInvalid, p.Err)
 	}
 	index := yamlfile.NewIndex(data)

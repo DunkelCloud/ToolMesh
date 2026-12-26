@@ -34,6 +34,7 @@ func TestSecretMask_Apply(t *testing.T) {
 		{"values as %q writes them", `"with\ttab and more"`, `"(hidden)"`},
 		{"passwords in addresses", `parse "http://user:p/w@x@example.com/mcp": bad`, `parse "http://(hidden)@example.com/mcp": bad`},
 		{"parts of addresses", `invalid port ":p\"w" after host`, "invalid port after host"},
+		{"keys", "open -----BEGIN KEY-----\nabc\n-----END KEY-----: no such file", "open (hidden): no such file"},
 		{"addresses without a password", "https://example.com/a", "https://example.com/a"},
 		{"one line", "first\n\tsecond\x1b[31m  third", "first second [31m third"},
 	} {

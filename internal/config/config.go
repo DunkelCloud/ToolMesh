@@ -17,6 +17,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"net/url"
@@ -514,6 +515,9 @@ func (c *Config) loadCodeMemoryLimit() error {
 	}
 	if n < minCodeMemoryLimit {
 		return fmt.Errorf("invalid TOOLMESH_CODE_MEMORY_LIMIT: %d (must be at least %d, in MB)", n, minCodeMemoryLimit)
+	}
+	if int64(n) > math.MaxInt64>>20 {
+		return fmt.Errorf("invalid TOOLMESH_CODE_MEMORY_LIMIT: %d (more bytes than can be counted, the value is in MB)", n)
 	}
 	c.CodeMemoryLimit = n
 	return nil

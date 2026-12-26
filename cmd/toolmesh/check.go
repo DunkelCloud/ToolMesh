@@ -51,7 +51,8 @@ Run it with the environment and the files of the server, for example
 Exit codes: 0 no error found, 1 at least one error, 2 wrong usage.
 `
 
-	// checkTimeout bounds the whole check.
+	// checkTimeout bounds what the check looks up. The credential command
+	// has a timeout of its own.
 	checkTimeout = 60 * time.Second
 )
 
@@ -60,7 +61,8 @@ type severity string
 
 const (
 	// severityError: ToolMesh does not start, or does not load the entry the
-	// finding is about, or a rule names something that does not exist.
+	// finding is about, or a tool of it cannot work, or a rule names something
+	// that does not exist.
 	severityError severity = "error"
 	// severityWarning: ToolMesh starts and loads the entry, but what the
 	// finding is about is ignored or most likely a mistake.

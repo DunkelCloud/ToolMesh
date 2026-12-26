@@ -23,6 +23,8 @@ import (
 	"os"
 	"time"
 
+	"golang.org/x/crypto/ssh/knownhosts"
+
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
 	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 )
@@ -104,6 +106,15 @@ func (a *SSHAdapter) CredentialStates(ctx context.Context) []dadl.CredentialStat
 		}
 	}
 	return states
+}
+
+// CheckLogin returns what of the backend's login cannot work whatever the
+// hosts answer: a known_hosts file that cannot be read, and a private key
+// that is none or does not open with the passphrase. It connects to no host.
+func (a *SSHAdapter) CheckLogin(ctx context.Context) (knownHostsErr, keyErr error) {
+	_, knownHostsErr = knownhosts.New(a.knownHosts)
+	_, keyErr = a.signer(ctx)
+	return knownHostsErr, keyErr
 }
 
 // Reach implements Inspectable: it opens a TCP connection to every host and

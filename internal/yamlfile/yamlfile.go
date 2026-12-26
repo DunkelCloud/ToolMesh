@@ -17,6 +17,7 @@
 package yamlfile
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"regexp"
@@ -119,6 +120,21 @@ func lineOfValue(node *yaml.Node, match func(value string) bool) int {
 	return 0
 }
 
+// SecondDocument returns the line at which a second YAML document begins in
+// data, 0 when there is one at most. ToolMesh reads the first document of a
+// file and nothing after it.
+func SecondDocument(data []byte) int {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	var first, second yaml.Node
+	if dec.Decode(&first) != nil {
+		return 0
+	}
+	if err := dec.Decode(&second); err != nil {
+		return LineOf(err) // io.EOF has none
+	}
+	return max(second.Line, 1)
+}
+
 // find follows a path as far as it leads: to the value of its last step that
 // exists and the line of it. ok says whether that is the whole path.
 func (x *Index) find(path []any) (node *yaml.Node, line int, ok bool) {
@@ -197,14 +213,30 @@ const decoderPrefix = "yaml: "
 // and not from a rule about its content.
 func FromDecoder(err error) bool {
 	var types *yaml.TypeError
-	return errors.As(err, &types) || err != nil && strings.Contains(err.Error(), decoderPrefix)
+	return errors.As(err, &types) || err != nil && decoderText.MatchString(err.Error())
 }
 
+// decoderText finds decoderPrefix, and not the end of a file name in front
+// of a message, as in "unit.yaml: ".
+var decoderText = regexp.MustCompile(`(?:^|\s)` + decoderPrefix)
+
 // UnknownKeyError is a key that a document must not have.
-type UnknownKeyError struct{ Key string }
+type UnknownKeyError struct {
+	Key string
+	// NoSpace reports that the key goes on after a colon in the document:
+	// without a space behind it, the colon does not end the key, and what was
+	// meant as the value is a part of it. Key ends before the colon, as the
+	// value may be a secret.
+	NoSpace bool
+}
 
 // Error implements error.
-func (e *UnknownKeyError) Error() string { return fmt.Sprintf("unknown key %q", e.Key) }
+func (e *UnknownKeyError) Error() string {
+	if e.NoSpace {
+		return fmt.Sprintf("%q needs a space after the colon", e.Key)
+	}
+	return fmt.Sprintf("unknown key %q", e.Key)
+}
 
 // Explain returns the single problems of an error for which FromDecoder is
 // true: the YAML package collects every value it cannot decode in one error.
@@ -221,7 +253,8 @@ func Explain(err error) []Problem {
 		return out
 	}
 	// The line of a syntax error is often that of the block the error is in.
-	_, text, _ := strings.Cut(err.Error(), decoderPrefix)
+	text := err.Error()
+	text = text[decoderText.FindStringIndex(text)[1]:]
 	line, where := lineIn(text), ""
 	if line > 0 {
 		where = ", on this line or after it"
@@ -242,13 +275,19 @@ var (
 func explain(text string) error {
 	text = leadingLine.ReplaceAllString(text, "")
 	if m := unknownKey.FindStringSubmatch(text); m != nil {
-		return &UnknownKeyError{Key: m[1]}
+		key, _, noSpace := strings.Cut(m[1], ":")
+		return &UnknownKeyError{Key: key, NoSpace: noSpace}
 	}
 	if m := wrongKind.FindStringSubmatch(text); m != nil {
 		return fmt.Errorf("the value is %s, expected is %s", kindOfTag(m[1]), kindOfType(m[2]))
 	}
 	if m := definedKey.FindStringSubmatch(text); m != nil {
-		return fmt.Errorf("the key %s is already set in line %s", m[1], m[2])
+		key, err := strconv.Unquote(m[1])
+		if err != nil {
+			key = m[1]
+		}
+		key, _, _ = strings.Cut(key, ":")
+		return fmt.Errorf("the key %q is already set in line %s", key, m[2])
 	}
 	return errors.New("the value cannot be read")
 }

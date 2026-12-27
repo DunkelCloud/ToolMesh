@@ -32,6 +32,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/DunkelCloud/ToolMesh/internal/ownrequest"
 )
 
 const (
@@ -212,7 +214,7 @@ func TestCheck_ProxyRefuses(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := New(testRunning)
-	transport := newTransport()
+	transport := ownrequest.NewTransport()
 	transport.Proxy = http.ProxyURL(address)
 	c.client.Transport = transport
 

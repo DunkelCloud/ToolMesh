@@ -3251,7 +3251,7 @@ A report has one entry per loaded DADL with exactly these fields:
 | `mcp_server_count` | Number of configured MCP server backends; left out when there are none |
 | `install_source` | `TOOLMESH_INSTALL_SOURCE`; left out when it is empty |
 
-Not sent: users, keys, parameters, URLs, host names, names of backends or tools, error texts, status codes, and the content of requests and answers. The receiving endpoint sees the sender's IP address, as with any HTTP request.
+Not sent: users, keys, parameters, URLs, host names, names of backends or tools, error texts, status codes, and the content of requests and answers. The receiving endpoint sees the sender's IP address, as with any HTTP request. A redirect is not followed, so a report goes nowhere else.
 
 To discard the site ID, stop ToolMesh and remove `site_id` from `toolmesh.json`; the next start creates a new one.
 

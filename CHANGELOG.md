@@ -220,6 +220,12 @@ for the full narrative and details.
   ToolMesh. Outgoing TLS connections still agree on `X25519MLKEM768` with
   servers that offer it, and nothing in ToolMesh sets the curves itself.
 
+- When a telemetry report could not be sent, the log line quoted the error,
+  in which a proxy or a server on the way could place text of its own, of any
+  length. What a server sent after its answer reached the log as well. The
+  line now gives the reason in words of ToolMesh. A report also no longer
+  follows a redirect, which could have taken it to another host.
+
 ### Added
 
 - ToolMesh tells the operator about a new release. It asks GitHub for the

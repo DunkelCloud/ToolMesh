@@ -44,6 +44,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/DunkelCloud/ToolMesh/internal/ownrequest"
 	"github.com/DunkelCloud/ToolMesh/internal/toolerr"
 )
 
@@ -201,7 +202,7 @@ func New(dataDir, version string, logger *slog.Logger) *Collector {
 		interval: interval,
 		disabled: disabled,
 		logger:   logger,
-		client:   &http.Client{Timeout: httpTimeout},
+		client:   &http.Client{Timeout: httpTimeout, CheckRedirect: noRedirect, Transport: ownrequest.NewTransport()},
 
 		now:        time.Now,
 		startDelay: randomStartDelay,
@@ -218,6 +219,10 @@ func New(dataDir, version string, logger *slog.Logger) *Collector {
 	}
 	return c
 }
+
+// noRedirect makes a redirect the answer: a report goes to the endpoint and
+// to nobody else.
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 // ensureSiteID creates and persists a site ID if the state file did not
 // provide a valid one. Without a writable data directory the ID lives only as
@@ -434,7 +439,7 @@ func (c *Collector) post(ctx context.Context, batch []report, n, total int) bool
 	resp, err := c.client.Do(req)
 	if err != nil {
 		c.logger.WarnContext(ctx, "telemetry: send failed, will retry next cycle",
-			"error", err, "request", n, "of", total)
+			"error", ownrequest.Failure(err, httpTimeout), "request", n, "of", total)
 		return false
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -614,12 +619,9 @@ func (c *Collector) logStateWriteFailure(what string, err error) {
 func (c *Collector) SetEndpoint(url string) {
 	// This is a test helper; not exposed beyond the package.
 	// We store it in a field to avoid a global var.
-	c.client = &http.Client{
-		Timeout: httpTimeout,
-		Transport: &rewriteTransport{
-			base:    http.DefaultTransport,
-			baseURL: url,
-		},
+	c.client.Transport = &rewriteTransport{
+		base:    ownrequest.NewTransport(),
+		baseURL: url,
 	}
 }
 

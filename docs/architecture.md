@@ -200,6 +200,7 @@ toolmesh/
 │   ├── guidance/       # Instructions and skills of the operator
 │   ├── telemetry/      # Counts per DADL and the daily report
 │   ├── updatecheck/    # Daily check for a newer release
+│   ├── ownrequest/     # HTTP requests of ToolMesh itself: telemetry, release check
 │   ├── diagnostics/    # Record of how calls ended, setup help (toolmesh doctor)
 │   ├── yamlfile/       # Lines of a YAML file for messages about its content
 │   ├── userctx/        # UserContext propagation

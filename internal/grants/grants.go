@@ -114,6 +114,9 @@ type EntryCoverage struct {
 	// Entry is a scope of the kit's grants or, with Tool set, a tool it lists.
 	Entry string `json:"entry"`
 	Tool  bool   `json:"tool,omitempty"`
+	// Backend is the backend calls of a tool entry are routed to, also while
+	// that backend does not list the tool; empty for a tool that has none.
+	Backend string `json:"backend,omitempty"`
 	// Access is the access classification of a tool entry.
 	Access string `json:"access,omitempty"`
 	// Tools is how many tools the entry covers, New how many of them the

@@ -324,7 +324,7 @@ func TestKitCoverage(t *testing.T) {
 	want := []grants.EntryCoverage{
 		{Entry: testScopeGraylogRead, Tools: 1, New: 1},
 		{Entry: "unifi:read", Tools: 1, New: 1},
-		{Entry: testGraylogDelete, Tool: true, Access: testAccessWrite, Tools: 1, New: 1},
+		{Entry: testGraylogDelete, Tool: true, Backend: testBackendGraylog, Access: testAccessWrite, Tools: 1, New: 1},
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("coverage for carol = %+v, want %+v", got, want)
@@ -333,5 +333,20 @@ func TestKitCoverage(t *testing.T) {
 		if c.New != 0 || c.Tools != 1 {
 			t.Errorf("coverage for the owner = %+v, want nothing new", c)
 		}
+	}
+}
+
+// The grant covers a tool its backend does not list now as soon as it does,
+// so the approver learns which backend that is.
+func TestKitCoverage_ToolNotListed(t *testing.T) {
+	exec, _ := newKitExecutor(t)
+	kit := authz.Kit{Name: "k", Tools: []string{"graylog_not_listed", "no_such_backend"}}
+	got := exec.KitCoverage(context.Background(), &userctx.UserContext{UserID: testUserCarol}, kit, descriptors(testGraylogSearch))
+	want := []grants.EntryCoverage{
+		{Entry: "graylog_not_listed", Tool: true, Backend: testBackendGraylog},
+		{Entry: "no_such_backend", Tool: true},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("coverage = %+v, want %+v", got, want)
 	}
 }

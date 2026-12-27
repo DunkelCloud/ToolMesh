@@ -50,6 +50,7 @@ const scriptType = "text/javascript; charset=utf-8"
 var approveAssets = map[string]string{
 	"approve.css":    "text/css; charset=utf-8",
 	"approve.js":     scriptType,
+	"selection.js":   scriptType,
 	"bip322.js":      scriptType,
 	approveI18nAsset: scriptType,
 }
@@ -202,7 +203,8 @@ type entryView struct {
 	// Kind is "grant" for a scope of the kit's grants, "tool" for a tool.
 	Kind string `json:"kind"`
 	// Backend and Access of a scope; "" for every backend or classification.
-	// For a tool, Access is its classification.
+	// For a tool, the backend its calls are routed to and its classification;
+	// "" when it has none or ToolMesh did not know them.
 	Backend string `json:"backend,omitempty"`
 	Access  string `json:"access,omitempty"`
 	// Effect groups entries by what they let the caller do, Rank orders the
@@ -327,7 +329,7 @@ func entryViews(scopes, tools []string, coverage []EntryCoverage) []entryView {
 	for _, t := range tools {
 		v := entryView{Entry: t, Kind: "tool"}
 		if c := find(t, true); c != nil {
-			v.Access, v.Tools, v.New = c.Access, &c.Tools, &c.New
+			v.Backend, v.Access, v.Tools, v.New = c.Backend, c.Access, &c.Tools, &c.New
 		}
 		v.Effect, v.Rank = effectOf(v.Access, false)
 		out = append(out, v)

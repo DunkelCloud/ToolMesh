@@ -363,10 +363,12 @@ func (e *Executor) KitCoverage(ctx context.Context, uc *userctx.UserContext, kit
 		out = append(out, c)
 	}
 	for _, name := range kit.Tools {
-		c := grants.EntryCoverage{Entry: name, Tool: true}
+		// The grant covers the tool as soon as its backend lists it, so the
+		// approver learns the backend even when it does not list it now.
+		c := grants.EntryCoverage{Entry: name, Tool: true, Backend: e.routedBackend(name)}
 		for i, r := range reqs {
 			if r.Tool == name {
-				c.Access, c.Tools = r.Access, 1
+				c.Backend, c.Access, c.Tools = r.Backend, r.Access, 1
 				if !allowed[i] {
 					c.New = 1
 				}

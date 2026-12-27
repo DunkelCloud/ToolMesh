@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -361,6 +362,25 @@ func TestApprovalHandler(t *testing.T) {
 	}
 	if rec := serve(t, h, http.MethodPost, ApprovePathPrefix+"/"+id, approvalBody{Approver: testSigner}); rec.Code != http.StatusBadRequest {
 		t.Errorf("approval without signature = %d", rec.Code)
+	}
+}
+
+// The page names every entry it grants, also of a kit that lists many
+// backends one by one.
+func TestApprovalHandler_LargeKit(t *testing.T) {
+	env := newSigningEnv(t)
+	kit := authz.Kit{Name: "large", Description: "Many backends"}
+	for i := range 100 {
+		for _, access := range []string{"read", testAccessWrite, "admin", "dangerous"} {
+			kit.Grants = append(kit.Grants, fmt.Sprintf("a-backend-with-a-long-name-%d:%s", i, access))
+		}
+	}
+	env.cat.kits = append(env.cat.kits, kit)
+	id := env.request(t, kit.Name, "").Grant.ID
+	choice := approvalBody{Approver: testSigner, TTL: "2h", Grants: kit.Grants[1:]}
+	rec := serve(t, env.svc.ApprovalHandler(), http.MethodPost, ApprovePathPrefix+"/"+id+"/statement", choice)
+	if rec.Code != http.StatusOK {
+		t.Errorf("statement = %d %.200s", rec.Code, rec.Body)
 	}
 }
 

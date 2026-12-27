@@ -32,8 +32,9 @@ const PathPrefix = "/grants"
 // jsonKeyError holds the message of an error answer.
 const jsonKeyError = "error"
 
-// maxBodyBytes bounds the body of an approval.
-const maxBodyBytes = 4096
+// maxBodyBytes bounds the body of an approval, which names every entry of the
+// kit that is granted.
+const maxBodyBytes = 64 << 10
 
 // viewNote tells an approver which parts of a request come from where.
 const viewNote = "The description, warning, scope and coverage come from the ToolMesh configuration and its tools. " +

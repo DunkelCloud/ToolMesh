@@ -498,6 +498,12 @@ func (e *Embedded) Check(ctx context.Context, req Request) (bool, error) {
 	if req.Backend != "" && req.Access != "" {
 		ctxTuples = append(ctxTuples, &openfgav1.TupleKey{User: "backend_access:" + backendAccessID(req.Backend, req.Access), Relation: relBackendAccess, Object: tool})
 	}
+	// The objects from which the tool gets its executors: itself and what the
+	// tuples so far relate it to.
+	related := map[string]bool{tool: true}
+	for _, t := range ctxTuples {
+		related[t.User] = true
+	}
 	if req.CompanyID != "" {
 		ctxTuples = append(ctxTuples, &openfgav1.TupleKey{User: user, Relation: relMember, Object: "company:" + escapeID(req.CompanyID)})
 	}
@@ -522,6 +528,8 @@ func (e *Embedded) Check(ctx context.Context, req Request) (bool, error) {
 	}
 	// A kit held in part makes the caller executor of what the granted
 	// entries stand for, so that it gets those and nothing else of the kit.
+	// Only the objects this tool is related to matter for it; the others are
+	// left out, as OpenFGA limits the contextual tuples of a check.
 	clear(seen)
 	if len(req.KitParts) > 0 {
 		kits := *e.kits.Load()
@@ -531,7 +539,7 @@ func (e *Embedded) Check(ctx context.Context, req Request) (bool, error) {
 				continue
 			}
 			for _, obj := range kits[i].partObjects(p) {
-				if !seen[obj] {
+				if related[obj] && !seen[obj] {
 					seen[obj] = true
 					ctxTuples = append(ctxTuples, &openfgav1.TupleKey{User: user, Relation: relExecutor, Object: obj})
 				}
@@ -539,7 +547,7 @@ func (e *Embedded) Check(ctx context.Context, req Request) (bool, error) {
 		}
 	}
 	if len(ctxTuples) > maxContextualTuples {
-		return false, fmt.Errorf("authz check for user=%s tool=%s: %d contextual tuples, OpenFGA takes at most %d; the caller holds too many kit entries",
+		return false, fmt.Errorf("authz check for user=%s tool=%s: %d contextual tuples, OpenFGA takes at most %d; the caller has too many roles and kits",
 			req.UserID, req.Tool, len(ctxTuples), maxContextualTuples)
 	}
 

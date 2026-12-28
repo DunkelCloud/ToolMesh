@@ -32,7 +32,7 @@ type jsSelection struct {
 	entries []entryView
 }
 
-func newJSSelection(t *testing.T, scopes, tools []string, coverage []EntryCoverage) *jsSelection {
+func newJSSelection(t *testing.T, scopes, tools []string, coverage []EntryCoverage, shares ...ToolShare) *jsSelection {
 	t.Helper()
 	src, err := webFiles.ReadFile("web/selection.js")
 	if err != nil {
@@ -43,11 +43,15 @@ func newJSSelection(t *testing.T, scopes, tools []string, coverage []EntryCovera
 	if err != nil {
 		t.Fatal(err)
 	}
+	split, err := json.Marshal(shareViews(shares, coverage, entries))
+	if err != nil {
+		t.Fatal(err)
+	}
 	vm := goja.New()
 	if _, err := vm.RunScript("selection.js", string(src)); err != nil {
 		t.Fatalf("load selection.js: %v", err)
 	}
-	if _, err := vm.RunString("const sel = ToolMeshSelection.select(" + string(data) + "); const on = sel.on;"); err != nil {
+	if _, err := vm.RunString("const sel = ToolMeshSelection.select(" + string(data) + ", " + string(split) + "); const on = sel.on;"); err != nil {
 		t.Fatalf("select: %v", err)
 	}
 	return &jsSelection{t: t, vm: vm, entries: entries}
@@ -118,6 +122,10 @@ const (
 	presetAll    = "all"
 	presetSafe   = "safe"
 	presetCustom = "custom"
+
+	// Actions of jsSelection.do that several tests take.
+	actBankOff       = "entry bank off"
+	actBankDangerOff = "entry bank:dangerous off"
 )
 
 // The checkbox of a backend, the presets and the switches of the entries
@@ -275,17 +283,17 @@ func TestSelection_Covered(t *testing.T) {
 		coverage string // by the entry in brackets when it is another one
 		states   string
 	}{
-		{"by the whole backend", []string{testBank, testBankDanger, testBooksAdmin}, nil, []string{"entry bank:dangerous off"},
+		{"by the whole backend", []string{testBank, testBankDanger, testBooksAdmin}, nil, []string{actBankDangerOff},
 			"bank bank:dangerous(bank) books:admin", "bank=on books=on"},
 		{"a tool by a scope", []string{"bank:write", testBooksAdmin}, []string{testBankTool}, []string{"entry bank_pay off"},
 			"books:admin bank:write bank_pay(bank:write)", "books=on bank=on"},
 		{"a tool of another class", []string{testBankRead, testBooksAdmin}, []string{testBankTool}, []string{"entry bank_pay off"},
 			"books:admin bank_pay(-) bank:read", "books=on bank=some"},
-		{"not by one narrower", []string{testBank, testBankRead, testBooksAdmin}, nil, []string{"entry bank off"},
+		{"not by one narrower", []string{testBank, testBankRead, testBooksAdmin}, nil, []string{actBankOff},
 			"bank(-) books:admin bank:read", "bank=some books=on"},
 		{"by every backend", []string{"*:read", testBankRead}, nil, []string{"entry bank:read off"},
 			"*:read bank:read(*:read)", "-=on bank=on"},
-		{"not once the backend is out", []string{testBank, testBankDanger, testBooksAdmin}, nil, []string{"entry bank:dangerous off", "backend bank"},
+		{"not once the backend is out", []string{testBank, testBankDanger, testBooksAdmin}, nil, []string{actBankDangerOff, "backend bank"},
 			"bank(-) bank:dangerous(-) books:admin", "bank=off books=on"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -308,6 +316,51 @@ func TestSelection_Covered(t *testing.T) {
 			}
 			if s := j.states(); s != tc.states {
 				t.Errorf("backends = %q, want %q", s, tc.states)
+			}
+		})
+	}
+}
+
+// A tool counts once, however many of the granted entries cover it, and under
+// the most far-reaching of them.
+func TestSelection_Count(t *testing.T) {
+	const everyAdmin = "*:admin"
+	scopes := []string{testBankDanger, testBank, testBooksAdmin, everyAdmin}
+	coverage := []EntryCoverage{
+		{Entry: testBankDanger, Tools: 4, New: 4}, {Entry: testBank, Tools: 10, New: 6},
+		{Entry: testBooksAdmin, Tools: 3, New: 3}, {Entry: everyAdmin, Tools: 5, New: 5},
+	}
+	shares := []ToolShare{
+		{Entries: []int{0, 1}, Tools: 4, New: 4}, {Entries: []int{1}, Tools: 5, New: 1}, {Entries: []int{1, 3}, Tools: 1, New: 1},
+		{Entries: []int{2, 3}, Tools: 3, New: 3}, {Entries: []int{3}, Tools: 1, New: 1},
+	}
+	const inBank = "sel.groups.findIndex((g) => g.backend === 'bank')"
+	for _, tc := range []struct {
+		name     string
+		scopes   []string
+		shares   []ToolShare
+		action   string
+		args     string
+		tools    int
+		fresh    int
+		all      int
+		byEffect string
+	}{
+		{"everything", scopes, shares, "all", "on", 14, 10, 14, `{"all":10,"admin":4}`},
+		{"an entry another one covers", scopes, shares, actBankDangerOff, "on", 14, 10, 14, `{"all":10,"admin":4}`},
+		{"an entry others cover in part", scopes, shares, actBankOff, "on", 9, 9, 14, `{"dangerous":4,"admin":5}`},
+		{"a class of every backend", scopes, shares, "entry *:admin off", "on", 13, 9, 14, `{"all":10,"admin":3}`},
+		{"nothing", scopes, shares, "all", "on.map(() => false)", 0, 0, 14, `{}`},
+		{"one backend", scopes, shares, actBankOff, "on, " + inBank, 5, 5, 10, `{"dangerous":4,"admin":1}`},
+		{"no overlap", []string{testBankDanger, testBooksAdmin}, nil, actBankDangerOff, "on", 3, 3, 7, `{"admin":3}`},
+		{"covered, without shares", scopes[:2], nil, actBankDangerOff, "on", 14, 10, 14, `{"all":14}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j := newJSSelection(t, tc.scopes, nil, coverage, tc.shares...)
+			j.do(tc.action)
+			want := fmt.Sprintf(`{"tools":%d,"fresh":%d,"all":%d,"by":%s}`, tc.tools, tc.fresh, tc.all, tc.byEffect)
+			if got := j.eval("JSON.stringify(sel.count(" + tc.args + "))"); got != want {
+				t.Errorf("count = %s, want %s", got, want)
 			}
 		})
 	}

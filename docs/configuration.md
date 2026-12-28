@@ -787,7 +787,8 @@ decision, then lapses. Asking again for a kit that is still pending returns
 the pending request; a caller may have at most five requests pending at a
 time. With the request, ToolMesh records for each entry of the kit how many
 tools it covers and how many of them the caller cannot call yet; approvers
-see these counts.
+see these counts. The totals of the approval page count a tool once, also when
+several entries cover it.
 
 **Who holds a grant.** The requesting user, as the caller it connected as:
 the `caller_id` of an API key, or the OAuth client. An API key without

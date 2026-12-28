@@ -79,6 +79,10 @@ type Grant struct {
 	// how many of them the caller could not call when it asked. ToolMesh
 	// computes it; nil when it could not.
 	Coverage []EntryCoverage `json:"coverage,omitempty"`
+	// Shares splits the tools the kit covers by the entries that cover them.
+	// Set when entries overlap: adding up Coverage would count a tool once
+	// per entry that covers it.
+	Shares []ToolShare `json:"shares,omitempty"`
 
 	ApprovedBy string    `json:"approved_by,omitempty"`
 	ApprovedAt time.Time `json:"approved_at,omitzero"`
@@ -121,6 +125,18 @@ type EntryCoverage struct {
 	Access string `json:"access,omitempty"`
 	// Tools is how many tools the entry covers, New how many of them the
 	// caller could not call before.
+	Tools int `json:"tools"`
+	New   int `json:"new"`
+}
+
+// ToolShare is the tools of a kit that the same entries cover. Each tool of
+// the kit is in one share.
+type ToolShare struct {
+	// Entries are the entries that cover the tools, by their position in
+	// Grant.Coverage, in ascending order.
+	Entries []int `json:"entries"`
+	// Tools is how many tools the share has, New how many of them the caller
+	// could not call before.
 	Tools int `json:"tools"`
 	New   int `json:"new"`
 }

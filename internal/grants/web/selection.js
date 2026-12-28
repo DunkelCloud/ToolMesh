@@ -32,8 +32,9 @@
   }
 
   // select returns the selection for the entries of a request, with every
-  // entry granted.
-  function select(entries) {
+  // entry granted. given are the request's shares: its tools split by the
+  // entries that cover them, absent when no entries overlap.
+  function select(entries, given) {
     // One group per backend, in the order of the entries. The group without
     // a name holds the tools of no known backend.
     const groups = [];
@@ -64,12 +65,39 @@
     // when those in mask are: itself, or another one that covers it, or -1.
     const coveredBy = (mask) => entries.map((e, i) => (mask[i] ? i : entries.findIndex((a, j) => mask[j] && covers(a, e))));
 
+    // Without shares each entry stands for its own tools. The entries come
+    // with the most far-reaching first, here and in the shares given.
+    const shares = given && given.length ? given.slice().sort((a, b) => a.entries[0] - b.entries[0]) : entries.map((e, i) => ({
+      entries: entries.map((a, j) => j).filter((j) => j === i || covers(entries[j], e)),
+      tools: e.tools || 0,
+      new: e.new || 0,
+    }));
+
     return {
       // on tells for each entry whether it is granted. The array stays the
       // same, its values change.
       on,
       groups,
       coveredBy,
+      shares,
+
+      // count tells how many tools are granted when the entries in mask are,
+      // how many of them are new to the user and how many there are in all;
+      // for the group g only, when given. Each tool counts once, in by under
+      // the most far-reaching effect it is granted with.
+      count(mask, g) {
+        const n = { tools: 0, fresh: 0, all: 0, by: {} };
+        shares.forEach((s) => {
+          if (g !== undefined && !s.entries.some((i) => groupOf[i] === g)) return;
+          n.all += s.tools;
+          const i = s.entries.find((k) => mask[k]);
+          if (i === undefined) return;
+          n.tools += s.tools;
+          n.fresh += s.new;
+          n.by[entries[i].effect] = (n.by[entries[i].effect] || 0) + s.tools;
+        });
+        return n;
+      },
 
       // byBackend tells whether the kit can be narrowed by backend: it
       // names several, and no entry covers every backend. With such an entry

@@ -94,6 +94,7 @@
   "optSafe": "Without dangerous actions",
   "optCustom": "Choose myself",
   "optCustomSub": "entry by entry, in the technical details",
+  "optCustomSubBk": "by backend right below, entry by entry in the technical details",
   "bkLabel": "Backends",
   "bkHint": "Untick the backends the task does not need.",
   "bkTools": "Single tools",

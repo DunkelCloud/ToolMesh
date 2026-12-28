@@ -372,6 +372,9 @@ for the full narrative and details.
   page now counts its tools as granted and names the entry that covers them.
 - "Without dangerous actions" on the approval page switched entries on again
   that the approver had switched off. They now stay off.
+- The approval page and its link preview counted a tool once per entry of the
+  kit that covers it, so a kit with `bank` and `bank:dangerous` showed more
+  actions than it has. Each tool now counts once.
 - The description of `execute_code` stays within 16,384 characters. Claude Code
   cuts off what is beyond that, so with many backends the last ones in the list
   were missing for the model, also the hints of MCP servers. The hints now come

@@ -94,6 +94,7 @@
   "optSafe": "Ohne gefährliche Aktionen",
   "optCustom": "Selbst auswählen",
   "optCustomSub": "einzeln, in den technischen Details",
+  "optCustomSubBk": "je Backend direkt darunter, einzeln in den technischen Details",
   "bkLabel": "Backends",
   "bkHint": "Wählen Sie die Backends ab, die die Aufgabe nicht braucht.",
   "bkTools": "Einzelne Tools",

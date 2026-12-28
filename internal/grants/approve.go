@@ -160,9 +160,16 @@ func (s *Service) preview(g Grant) (title, summary string) {
 	summary = fmt.Sprintf("%s asks for the kit %q for %s", g.UserID, g.Kit, FormatTTL(g.TTL))
 	if len(g.Coverage) > 0 {
 		tools, fresh := 0, 0
-		for _, c := range g.Coverage {
-			tools += c.Tools
-			fresh += c.New
+		if g.Shares != nil {
+			for _, sh := range g.Shares {
+				tools += sh.Tools
+				fresh += sh.New
+			}
+		} else {
+			for _, c := range g.Coverage {
+				tools += c.Tools
+				fresh += c.New
+			}
 		}
 		summary += fmt.Sprintf(", %d tools, %d of them new to %s", tools, fresh, g.UserID)
 	}
@@ -225,11 +232,13 @@ type signerView struct {
 
 // approvalView is a pending request as the page shows it.
 type approvalView struct {
-	ID            string       `json:"id"`
-	Kit           string       `json:"kit"`
-	Description   string       `json:"description"`
-	Warning       string       `json:"warning,omitempty"`
-	Entries       []entryView  `json:"entries"`
+	ID          string      `json:"id"`
+	Kit         string      `json:"kit"`
+	Description string      `json:"description"`
+	Warning     string      `json:"warning,omitempty"`
+	Entries     []entryView `json:"entries"`
+	// Shares is Grant.Shares with the positions of Entries.
+	Shares        []ToolShare  `json:"shares,omitempty"`
 	CoverageKnown bool         `json:"coverage_known"`
 	TTL           string       `json:"ttl"`
 	TTLChoices    []string     `json:"ttl_choices"`
@@ -290,6 +299,7 @@ func (s *Service) handleApproveRequest(w http.ResponseWriter, r *http.Request) {
 		v.TTLChoices = append(v.TTLChoices, FormatTTL(d))
 	}
 	v.Entries = entryViews(kit.Grants, kit.Tools, req.Coverage)
+	v.Shares = shareViews(req.Shares, req.Coverage, v.Entries)
 	// Only approvers who may approve this kit are offered; the statement
 	// and the approval refuse the others anyway.
 	for _, a := range s.Signers() {
@@ -335,6 +345,29 @@ func entryViews(scopes, tools []string, coverage []EntryCoverage) []entryView {
 		out = append(out, v)
 	}
 	slices.SortStableFunc(out, func(a, b entryView) int { return a.Rank - b.Rank })
+	return out
+}
+
+// shareViews returns the shares with the positions of the entries as the page
+// shows them. An entry the kit no longer has is left out.
+func shareViews(shares []ToolShare, coverage []EntryCoverage, entries []entryView) []ToolShare {
+	var out []ToolShare
+	for _, sh := range shares {
+		v := ToolShare{Tools: sh.Tools, New: sh.New}
+		for _, i := range sh.Entries {
+			if i < 0 || i >= len(coverage) {
+				continue
+			}
+			c := coverage[i]
+			if k := slices.IndexFunc(entries, func(e entryView) bool { return e.Entry == c.Entry && (e.Kind == "tool") == c.Tool }); k >= 0 {
+				v.Entries = append(v.Entries, k)
+			}
+		}
+		if len(v.Entries) > 0 {
+			slices.Sort(v.Entries)
+			out = append(out, v)
+		}
+	}
 	return out
 }
 

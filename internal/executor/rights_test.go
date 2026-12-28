@@ -16,6 +16,7 @@ package executor
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -320,7 +321,7 @@ func TestKitCoverage(t *testing.T) {
 	kit.Tools = []string{testGraylogDelete}
 	tools := descriptors(testGraylogSearch, testGraylogDelete, testUnifiClients)
 
-	got := exec.KitCoverage(context.Background(), &userctx.UserContext{UserID: testUserCarol}, kit, tools)
+	got, shares := exec.KitCoverage(context.Background(), &userctx.UserContext{UserID: testUserCarol}, kit, tools)
 	want := []grants.EntryCoverage{
 		{Entry: testScopeGraylogRead, Tools: 1, New: 1},
 		{Entry: "unifi:read", Tools: 1, New: 1},
@@ -329,10 +330,34 @@ func TestKitCoverage(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Errorf("coverage for carol = %+v, want %+v", got, want)
 	}
-	for _, c := range exec.KitCoverage(context.Background(), &userctx.UserContext{UserID: testUserOwner}, kit, tools) {
+	if shares != nil {
+		t.Errorf("shares of a kit without overlaps = %+v, want none", shares)
+	}
+	owner, _ := exec.KitCoverage(context.Background(), &userctx.UserContext{UserID: testUserOwner}, kit, tools)
+	for _, c := range owner {
 		if c.New != 0 || c.Tools != 1 {
 			t.Errorf("coverage for the owner = %+v, want nothing new", c)
 		}
+	}
+}
+
+// Entries that overlap, fully or in part, share tools: the shares have each
+// tool once, whatever number of entries covers it.
+func TestKitCoverage_Overlap(t *testing.T) {
+	exec, _ := newKitExecutor(t)
+	kit := authz.Kit{Name: "k", Grants: []string{"*:read", testBackendGraylog}, Tools: []string{testGraylogDelete}}
+	got, shares := exec.KitCoverage(context.Background(), &userctx.UserContext{UserID: testUserCarol}, kit,
+		descriptors(testGraylogSearch, testGraylogDelete, testUnifiClients))
+	want := []grants.EntryCoverage{
+		{Entry: "*:read", Tools: 2, New: 2},
+		{Entry: testBackendGraylog, Tools: 2, New: 2},
+		{Entry: testGraylogDelete, Tool: true, Backend: testBackendGraylog, Access: testAccessWrite, Tools: 1, New: 1},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("coverage = %+v, want %+v", got, want)
+	}
+	if s, want := fmt.Sprint(shares), "[{[0 1] 1 1} {[1 2] 1 1} {[0] 1 1}]"; s != want {
+		t.Errorf("shares = %s, want %s", s, want)
 	}
 }
 
@@ -341,7 +366,7 @@ func TestKitCoverage(t *testing.T) {
 func TestKitCoverage_ToolNotListed(t *testing.T) {
 	exec, _ := newKitExecutor(t)
 	kit := authz.Kit{Name: "k", Tools: []string{"graylog_not_listed", "no_such_backend"}}
-	got := exec.KitCoverage(context.Background(), &userctx.UserContext{UserID: testUserCarol}, kit, descriptors(testGraylogSearch))
+	got, _ := exec.KitCoverage(context.Background(), &userctx.UserContext{UserID: testUserCarol}, kit, descriptors(testGraylogSearch))
 	want := []grants.EntryCoverage{
 		{Entry: "graylog_not_listed", Tool: true, Backend: testBackendGraylog},
 		{Entry: "no_such_backend", Tool: true},

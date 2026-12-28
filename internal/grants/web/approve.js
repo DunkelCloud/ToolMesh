@@ -362,19 +362,13 @@
     mask = mask || on;
     const by = sel.coveredBy(mask);
     const known = coverageKnown();
-    const s = { known, tools: 0, fresh: 0, all: 0, off: 0, entries: 0, offEntries: 0, top: null, by: {} };
+    const n = known ? sel.count(mask) : { tools: 0, fresh: 0, all: 0, by: {} };
+    const s = { known, tools: n.tools, fresh: n.fresh, all: n.all, off: n.all - n.tools, entries: 0, offEntries: 0, top: null, by: n.by };
     request.entries.forEach((e, i) => {
-      const n = known ? e.tools : 0;
-      s.all += n;
       if (mask[i]) s.entries++;
       else s.offEntries++;
-      if (by[i] < 0) {
-        s.off += n;
-        return;
-      }
-      s.tools += n;
-      s.fresh += known ? e.new : 0;
-      s.by[e.effect] = (s.by[e.effect] || 0) + (known ? n : 1);
+      if (by[i] < 0) return;
+      if (!known) s.by[e.effect] = (s.by[e.effect] || 0) + 1;
       if (s.top === null || RANK[e.effect] < RANK[s.top]) s.top = e.effect;
     });
     s.level = s.top ? LEVEL[s.top] || 'elevated' : null;
@@ -577,9 +571,9 @@
       r.chips.forEach((c) => {
         c.s.classList.toggle('out', state === 'some' && !g.entries.some((i) => by[i] >= 0 && request.entries[i].effect === c.eff));
       });
-      const size = (list) => list.reduce((n, i) => n + (known ? request.entries[i].tools : 1), 0);
-      const all = size(g.entries);
-      const n = size(g.entries.filter((i) => by[i] >= 0));
+      const c = sel.count(on, k);
+      const all = known ? c.all : g.entries.length;
+      const n = known ? c.tools : g.entries.filter((i) => by[i] >= 0).length;
       // Short when not whole, so that no row grows under the pointer.
       if (state === 'on') r.count.textContent = known ? plural('actions', all) : '';
       else r.count.textContent = nf(n) + ' / ' + nf(all);
@@ -602,18 +596,17 @@
 
   function buildMatrix() {
     const known = coverageKnown();
-    const total = known ? request.entries.reduce((s, e) => s + e.tools, 0) : 0;
+    const total = known ? sel.count(on).all : 0;
     $('mx').hidden = !known || total === 0 || total > MAX_CELLS;
     if (!$('mx').hidden) {
       const m = $('matrix');
       const rows = Math.max(1, Math.ceil(total / 13));
       m.style.gridTemplateColumns = 'repeat(' + Math.ceil(total / rows) + ', minmax(0, 1fr))';
-      request.entries.forEach((e, i) => {
-        for (let j = 0; j < e.tools; j++) {
-          const c = el('span', 'cell g-' + e.effect + (j < e.new ? ' n' : ''));
-          c.dataset.i = String(i);
+      sel.shares.forEach((s) => {
+        for (let j = 0; j < s.tools; j++) {
+          const c = el('span', 'cell g-' + request.entries[s.entries[0]].effect + (j < s.new ? ' n' : ''));
           m.append(c);
-          matrixCells.push(c);
+          matrixCells.push({ c, entries: s.entries });
         }
       });
     }
@@ -627,7 +620,7 @@
 
   function focusCells(i) {
     $('matrix').classList.toggle('focus', i !== null);
-    matrixCells.forEach((c) => c.classList.toggle('f', i !== null && c.dataset.i === String(i)));
+    matrixCells.forEach((m) => m.c.classList.toggle('f', i !== null && m.entries.includes(i)));
   }
 
   function updateReach() {
@@ -662,8 +655,7 @@
       $('mx-unit').textContent = pick('toolsUnit', s.tools);
       if (s.fresh) fill($('mx-sub'), t('reachNotYet'), { n: nf(s.fresh) }, { n: 'b' });
       else $('mx-sub').textContent = t('newNone');
-      const by = sel.coveredBy(on);
-      matrixCells.forEach((c) => c.classList.toggle('off', by[Number(c.dataset.i)] < 0));
+      matrixCells.forEach((m) => m.c.classList.toggle('off', !m.entries.some((i) => on[i])));
     }
     renderOpts();
     updateBackends();
@@ -689,7 +681,7 @@
     const known = coverageKnown();
     const opts = [{ v: 'all', label: t('optAll'), s: totals(request.entries.map(() => true)) }];
     if (sel.hasSafe) opts.push({ v: 'safe', label: t('optSafe'), s: totals(sel.safeMask()) });
-    opts.push({ v: 'custom', label: t('optCustom'), small: t('optCustomSub') });
+    opts.push({ v: 'custom', label: t('optCustom'), small: t(sel.byBackend ? 'optCustomSubBk' : 'optCustomSub') });
     box.replaceChildren();
     opts.forEach((o) => {
       const b = el('button', 'opt');
@@ -1253,7 +1245,7 @@
       fail(e.message);
       return;
     }
-    sel = S.select(request.entries);
+    sel = S.select(request.entries, coverageKnown() ? request.shares : null);
     on = sel.on;
     ttl = request.ttl;
     $('fp-glyph').append(glyph(request.fingerprint));

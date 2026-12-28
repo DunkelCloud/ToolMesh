@@ -94,6 +94,7 @@
   "optSafe": "Sin acciones peligrosas",
   "optCustom": "Elegir yo",
   "optCustomSub": "entrada por entrada, en los detalles técnicos",
+  "optCustomSubBk": "por backend justo debajo, entrada por entrada en los detalles técnicos",
   "bkLabel": "Backends",
   "bkHint": "Desmarque los backends que la tarea no necesita.",
   "bkTools": "Herramientas individuales",

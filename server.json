@@ -8,11 +8,11 @@
     "source": "github"
   },
   "websiteUrl": "https://www.toolmesh.io/",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/dunkelcloud/toolmesh:0.7.0",
+      "identifier": "ghcr.io/dunkelcloud/toolmesh:0.8.0",
       "runtimeHint": "docker",
       "runtimeArguments": [
         {

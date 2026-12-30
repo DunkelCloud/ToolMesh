@@ -13,6 +13,19 @@ for the full narrative and details.
 
 ## [0.8.0] - 2026-12-30
 
+**New in this release** (details under Added):
+
+- Instructions and skills that you write for the models using ToolMesh.
+- `toolmesh check`, which checks the configuration before a start.
+- `toolmesh doctor`, a report about an installation.
+- Setup by a coding agent, for NetBox, Checkmk or Zammad.
+- Approving only a part of a kit: the approver takes single backends out.
+- OAuth2 APIs that replace the refresh token with every token request.
+- A notice in the log when a newer release of ToolMesh is out.
+
+The notes that follow say what to look at before you upgrade. The security
+fixes are under Security.
+
 **Behavior change:** `upload_file` and `create_upload_url` need a right of
 their own. A caller whose grants only list backends can no longer call them,
 nor can plan `free` of the preset `team`. Grant the two tools by name, or
@@ -74,6 +87,101 @@ reports how many failed calls fell into each error class, and
 `TOOLMESH_INSTALL_SOURCE` when it is set;
 `DO_NOT_SEND_ANONYMOUS_STATISTICS=yes` still turns all of it off. Building
 from source needs Go 1.27.5. See Added and Security.
+
+### Added
+
+- Instructions and skills for the models that use ToolMesh, written by the
+  operator. `config/instructions.md` is sent to every client that connects
+  and says which systems are here and what to use when. A skill is a
+  directory in `config/skills/` with a `SKILL.md`; ToolMesh serves it with
+  the MCP extension `io.modelcontextprotocol/skills`, and clients that support
+  it load the skill when a task calls for it. Changes take effect within
+  seconds, without a restart. Every authenticated caller can read both. See
+  [Instructions and Skills](docs/configuration.md#instructions-and-skills).
+- `toolmesh check` checks the configuration before a start: the
+  environment, `backends.yaml` with its DADLs and SSH command files, units,
+  `users.yaml`, `apikeys.yaml`, `authz.yaml`, `caller-classes.yaml`,
+  policies, instructions and skills, and whether the backends, tools and
+  callers they name exist. It reports everything it finds in one run, as
+  text or with `--json`, with file, line and a documented code, and exits
+  with 1 when there is an error. It writes nothing and connects to no
+  backend. See
+  [Checking the Configuration](docs/configuration.md#checking-the-configuration-toolmesh-check).
+- `toolmesh doctor` prints a report about an installation: version,
+  backends, whether their credentials are set and their hosts answer, and
+  the class of the latest failures. It asks the running server for its
+  health, also when ToolMesh serves https itself, with certificate files or
+  with a certificate it obtains by ACME. It holds no credential values, host
+  names or error texts and is sent nowhere; the operator reads it and passes
+  it on by hand. For the latest failures ToolMesh keeps `diagnostics.json`
+  in the data directory. See
+  [Diagnostics](docs/configuration.md#diagnostics-toolmesh-doctor).
+- A setup skill for coding agents, `plugins/toolmesh`: an agent such as
+  Claude Code or Codex installs ToolMesh for NetBox, Checkmk or Zammad, up to
+  the first successful read-only call, and connects the client. The user
+  enters the credentials; the skill tells the agent not to ask for them and
+  not to read them. It installs as a plugin
+  (`claude plugin marketplace add DunkelCloud/ToolMesh`, then
+  `claude plugin install toolmesh@toolmesh`), and other agents read the one
+  file `SKILL.md`. See
+  [Let an agent set it up](README.md#let-an-agent-set-it-up).
+- The approval page has a checkbox for each backend of a kit that names
+  several, so that an approver takes a backend out without looking for its
+  entries in the technical details. The summary before signing names the
+  backends granted and those left out. What is signed is as before. A kit
+  with an entry for every backend, such as `"*:admin"`, has no checkboxes, as
+  that entry would still cover a backend taken out. The coverage of a request
+  names the backend of a single tool (`backend`), on the approver API as well.
+- OAuth2 APIs that issue a new refresh token with every token request and no
+  longer accept the one that was sent (`rotates_refresh_token: true` in the
+  DADL's auth block, DADL spec v0.2 section 5.3, feature identifier
+  `refresh_token_rotation`). ToolMesh stores the new refresh token in place
+  of the one it sent before it uses anything else of the answer. A new
+  refresh token that cannot be stored ends the call with the error code
+  `user_credential_superseded`; no further request is sent with the old one,
+  and every call of the account tries to store the new one again. The token
+  requests of one account run one at a time, also across a reload of
+  `backends.yaml`, and such a request is not cut short when its caller gives
+  up. The refresh token of such a backend has to be listed under
+  `user_credentials`, because only the store for credentials of users is
+  written at run time; a backend that reads it from the instance's
+  credential store is not loaded, and the `backend refused` line names the
+  credential to list. A DADL that declares it has to list
+  `refresh_token_rotation` in `requires.features` or it does not load, and
+  `lint-dadl` reports it; one that lists the feature without the declaration
+  loads with a warning. With this, ToolMesh implements every
+  feature identifier of DADL spec v0.2; the key `auth.token_auth` of the same
+  section is still reported as not implemented. See
+  [Refresh tokens that the API replaces](docs/configuration.md#refresh-tokens-that-the-api-replaces).
+- A `WARN` line when a token endpoint issues another refresh token than the
+  one sent while the DADL does not declare `rotates_refresh_token`. Such a
+  backend worked until its first token request and failed from the second
+  one on, without a hint at the cause.
+- ToolMesh tells the operator about a new release. It asks GitHub for the
+  latest one, a few minutes after a start and then once a day, and when that
+  is newer than the running version, it writes a warning with a link to the
+  release notes into the log; `toolmesh doctor` and the metric
+  `toolmesh_update_available` show it too. ToolMesh does not update itself.
+  The check is on by default: it is a request to `api.github.com` that says
+  nothing about the installation, and `TOOLMESH_UPDATE_CHECK=false` turns it
+  off. The telemetry setting does not affect it. See
+  [New Releases](docs/configuration.md#new-releases).
+- A link to a prefilled request for help on GitHub: in the start log, in the
+  answer to a call that fails with a matter of the setup on a backend that
+  has not worked yet, and in the log 24 hours after a start when no tool has
+  been called yet.
+- The telemetry reports how many of the failed calls per DADL fell into each
+  of seven classes: `auth`, `permission`, `schema`, `timeout`, `connection`,
+  `target` and `policy` (`error_classes`). It also reports the word in
+  `TOOLMESH_INSTALL_SOURCE` that says which instructions an installation was
+  set up with (`install_source`), when one is set. No error texts, status
+  codes, host names or URLs are sent, and
+  `DO_NOT_SEND_ANONYMOUS_STATISTICS=yes` still turns everything off. See
+  [Telemetry](docs/configuration.md#telemetry).
+- `test/agentinstall` runs coding agents with the setup skill in fresh
+  containers against test instances of NetBox, Checkmk and Zammad and reports
+  for each how far it got, how long it took and whether a credential reached
+  its transcript.
 
 ### Security
 
@@ -288,100 +396,6 @@ from source needs Go 1.27.5. See Added and Security.
   length. What a server sent after its answer reached the log as well. The
   line now gives the reason in words of ToolMesh. A report also no longer
   follows a redirect, which could have taken it to another host.
-
-### Added
-
-- The approval page has a checkbox for each backend of a kit that names
-  several, so that an approver takes a backend out without looking for its
-  entries in the technical details. The summary before signing names the
-  backends granted and those left out. What is signed is as before. A kit
-  with an entry for every backend, such as `"*:admin"`, has no checkboxes, as
-  that entry would still cover a backend taken out. The coverage of a request
-  names the backend of a single tool (`backend`), on the approver API as well.
-- ToolMesh tells the operator about a new release. It asks GitHub for the
-  latest one, a few minutes after a start and then once a day, and when that
-  is newer than the running version, it writes a warning with a link to the
-  release notes into the log; `toolmesh doctor` and the metric
-  `toolmesh_update_available` show it too. ToolMesh does not update itself.
-  The check is on by default: it is a request to `api.github.com` that says
-  nothing about the installation, and `TOOLMESH_UPDATE_CHECK=false` turns it
-  off. The telemetry setting does not affect it. See
-  [New Releases](docs/configuration.md#new-releases).
-- Instructions and skills for the models that use ToolMesh, written by the
-  operator. `config/instructions.md` is sent to every client that connects
-  and says which systems are here and what to use when. A skill is a
-  directory in `config/skills/` with a `SKILL.md`; ToolMesh serves it with
-  the MCP extension `io.modelcontextprotocol/skills`, and clients that support
-  it load the skill when a task calls for it. Changes take effect within
-  seconds, without a restart. Every authenticated caller can read both. See
-  [Instructions and Skills](docs/configuration.md#instructions-and-skills).
-- A setup skill for coding agents, `plugins/toolmesh`: an agent such as
-  Claude Code or Codex installs ToolMesh for NetBox, Checkmk or Zammad, up to
-  the first successful read-only call, and connects the client. The user
-  enters the credentials; the skill tells the agent not to ask for them and
-  not to read them. It installs as a plugin
-  (`claude plugin marketplace add DunkelCloud/ToolMesh`, then
-  `claude plugin install toolmesh@toolmesh`), and other agents read the one
-  file `SKILL.md`. See
-  [Let an agent set it up](README.md#let-an-agent-set-it-up).
-- `test/agentinstall` runs coding agents with that skill in fresh containers
-  against test instances of the three products and reports for each how far it
-  got, how long it took and whether a credential reached its transcript.
-- `toolmesh check` checks the configuration before a start: the
-  environment, `backends.yaml` with its DADLs and SSH command files, units,
-  `users.yaml`, `apikeys.yaml`, `authz.yaml`, `caller-classes.yaml`,
-  policies, instructions and skills, and whether the backends, tools and
-  callers they name exist. It reports everything it finds in one run, as
-  text or with `--json`, with file, line and a documented code, and exits
-  with 1 when there is an error. It writes nothing and connects to no
-  backend. See
-  [Checking the Configuration](docs/configuration.md#checking-the-configuration-toolmesh-check).
-- `toolmesh doctor` prints a report about an installation: version,
-  backends, whether their credentials are set and their hosts answer, and
-  the class of the latest failures. It asks the running server for its
-  health, also when ToolMesh serves https itself, with certificate files or
-  with a certificate it obtains by ACME. It holds no credential values, host
-  names or error texts and is sent nowhere; the operator reads it and passes
-  it on by hand. For the latest failures ToolMesh keeps `diagnostics.json`
-  in the data directory. See
-  [Diagnostics](docs/configuration.md#diagnostics-toolmesh-doctor).
-- A link to a prefilled request for help on GitHub: in the start log, in the
-  answer to a call that fails with a matter of the setup on a backend that
-  has not worked yet, and in the log 24 hours after a start when no tool has
-  been called yet.
-- The telemetry reports how many of the failed calls per DADL fell into each
-  of seven classes: `auth`, `permission`, `schema`, `timeout`, `connection`,
-  `target` and `policy` (`error_classes`). It also reports the word in
-  `TOOLMESH_INSTALL_SOURCE` that says which instructions an installation was
-  set up with (`install_source`), when one is set. No error texts, status
-  codes, host names or URLs are sent, and
-  `DO_NOT_SEND_ANONYMOUS_STATISTICS=yes` still turns everything off. See
-  [Telemetry](docs/configuration.md#telemetry).
-- OAuth2 APIs that issue a new refresh token with every token request and no
-  longer accept the one that was sent (`rotates_refresh_token: true` in the
-  DADL's auth block, DADL spec v0.2 section 5.3, feature identifier
-  `refresh_token_rotation`). ToolMesh stores the new refresh token in place
-  of the one it sent before it uses anything else of the answer. A new
-  refresh token that cannot be stored ends the call with the error code
-  `user_credential_superseded`; no further request is sent with the old one,
-  and every call of the account tries to store the new one again. The token
-  requests of one account run one at a time, also across a reload of
-  `backends.yaml`, and such a request is not cut short when its caller gives
-  up. The refresh token of such a backend has to be listed under
-  `user_credentials`, because only the store for credentials of users is
-  written at run time; a backend that reads it from the instance's
-  credential store is not loaded, and the `backend refused` line names the
-  credential to list. A DADL that declares it has to list
-  `refresh_token_rotation` in `requires.features` or it does not load, and
-  `lint-dadl` reports it; one that lists the feature without the declaration
-  loads with a warning. With this, ToolMesh implements every
-  feature identifier of DADL spec v0.2; the key `auth.token_auth` of the same
-  section is still reported as not implemented. See
-  [Refresh tokens that the API replaces](docs/configuration.md#refresh-tokens-that-the-api-replaces).
-- A `WARN` line when a token endpoint issues another refresh token than the
-  one sent while the DADL does not declare `rotates_refresh_token`. Such a
-  backend worked until its first token request and failed from the second
-  one on, without a hint at the cause.
 
 ### Changed
 

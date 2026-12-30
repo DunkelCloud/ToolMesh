@@ -86,7 +86,7 @@ The script runs in a sandbox (goja), in a process of its own with a memory and a
 
 ToolMesh is at version 0.x. A minor release can still change the configuration; the [changelog](CHANGELOG.md) lists under *Changed* and *Deprecated* what an operator has to adjust.
 
-`docker compose up` pulls the latest release (`ghcr.io/dunkelcloud/toolmesh:latest`, at present v0.7.0). This README describes `main`; when `main` is ahead of the latest release, this section names what the release does not have yet: `toolmesh check` ([Checking the configuration](#checking-the-configuration)), instructions and skills ([Instructions and Skills](docs/configuration.md#instructions-and-skills)), `toolmesh doctor` and the setup help ([Getting help](#getting-help)), the check for new releases ([New versions](#new-versions)), and the error classes and the install source in the [telemetry](#telemetry).
+`docker compose up` pulls the latest release (`ghcr.io/dunkelcloud/toolmesh:latest`, at present v0.8.0). This README describes `main`; when `main` is ahead of the latest release, this section names what the release does not have yet.
 
 ## Getting started
 

@@ -11,6 +11,70 @@ for the full narrative and details.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-30
+
+**Behavior change:** `upload_file` and `create_upload_url` need a right of
+their own. A caller whose grants only list backends can no longer call them,
+nor can plan `free` of the preset `team`. Grant the two tools by name, or
+with `access: [write]` or `all_tools`; an own OpenFGA server needs
+`can_execute` on `tool:upload_file` and `tool:create_upload_url`. The gate
+policies decide about both tools as well. See Security.
+
+**Behavior change:** this release refuses configuration that 0.7.0 loaded.
+A pattern listed under two classes in `caller-classes.yaml` stops ToolMesh
+at startup; keep it under one of them. A DADL that lists `redact` in
+`requires.features` does not load when its masking may not take effect as
+written. A DADL that declares `rotates_refresh_token` does not load unless
+`requires.features` lists `refresh_token_rotation` and the refresh token is
+one of the `user_credentials` of its entry in `backends.yaml`. An entry of
+`backends.yaml` whose `transport` is missing or unknown is refused; 0.7.0
+treated it as a backend that does not answer. `toolmesh check` finds all of
+these with the new image before you upgrade. An installation that comes
+from 0.4 or older, used API keys only and keeps its audit trail in the log
+starts with the default preset instead of `open`. See Security, Added and
+Changed.
+
+**Behavior change:** policies cover more than in 0.7.0, and some of their
+results now refuse a call. They see the value a `tm-blob://` handle with
+`#base64` or `#dataurl` stands for, or the size and SHA-256 of the file when
+it is longer than 4 KiB. They get the text of a failed call, and they decide
+about every redirect of `upload_file`. A policy that sets `ctx.response` or
+its `content` to `null`, or deletes it, withholds the result. One that
+leaves something there that is no array, no object in `ctx.params`, or a
+number that is not exact as a float refuses the call, and so does a call or
+a result that takes more than about 128 MB as objects of the policy. With a
+policy loaded, the console output of a composite and the list of its API
+calls are no longer handed out. See Security.
+
+**Behavior change:** requests and calls that 0.7.0 accepted are refused.
+Request headers may have 64 KiB in total. The `id` of a request is a number
+or a string of at most 1024 bytes, and `tools/call` spells its keys `name`
+and `arguments`. `#base64` and `#dataurl` are refused in path, query and
+header parameters, and the handles of one call may expand to 50 MB. An
+answer of an MCP backend over HTTP may have 16 MiB, a tool list 5000 tools,
+the return value of an `execute_code` run 10 MB, and the query and the
+pattern of `discover_tools` 500 bytes each. While the Redis that `REDIS_URL`
+names has not answered since the start, kits cannot be requested, granted or
+revoked. While an instance cannot reach Redis, its `/revoke` and `/token`
+answer `503` about a token it does not hold. See Security.
+
+**Behavior change:** what results and the audit trail hold is different. A
+credential that an API or an MCP server quotes in its answer is replaced by
+`[REDACTED]`, also where it is an ordinary word: use generated ones. The
+audit entry about a response that a policy changed has sizes and a digest
+instead of both texts, which `AUDIT_POLICY_SNAPSHOTS=true` brings back. The
+lines of `AUDIT_STORE=log` are written at every `LOG_LEVEL`, also with
+`warn` and `error`. A shutdown gives the calls in flight 10 seconds, so a
+Compose file of your own needs `stop_grace_period: 20s`. See Security.
+
+**Behavior change:** ToolMesh asks GitHub for its latest release once a day.
+The request goes to `api.github.com` and says nothing about the
+installation; `TOOLMESH_UPDATE_CHECK=false` turns it off. The telemetry also
+reports how many failed calls fell into each error class, and
+`TOOLMESH_INSTALL_SOURCE` when it is set;
+`DO_NOT_SEND_ANONYMOUS_STATISTICS=yes` still turns all of it off. Building
+from source needs Go 1.27.5. See Added and Security.
+
 ### Security
 
 - The log no longer holds the whole ID of a stored file, which is all it
@@ -219,7 +283,6 @@ for the full narrative and details.
   possible; the `go` line keeps toolchains before them from building
   ToolMesh. Outgoing TLS connections still agree on `X25519MLKEM768` with
   servers that offer it, and nothing in ToolMesh sets the curves itself.
-
 - When a telemetry report could not be sent, the log line quoted the error,
   in which a proxy or a server on the way could place text of its own, of any
   length. What a server sent after its answer reached the log as well. The

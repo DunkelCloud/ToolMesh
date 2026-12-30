@@ -217,7 +217,7 @@ func TestPreflightRefusalsNotWarned(t *testing.T) {
 			}
 		}, 0},
 		{"coverage of a kit", func() {
-			if cov := exec.KitCoverage(context.Background(), dave, kits[k], all); len(cov) != 1 || cov[0].Tools != 1 || cov[0].New != 0 {
+			if cov, _ := exec.KitCoverage(context.Background(), dave, kits[k], all); len(cov) != 1 || cov[0].Tools != 1 || cov[0].New != 0 {
 				t.Errorf("coverage = %+v, want the write tool and nothing new: the kit does not lift %s", cov, policyFrozen)
 			}
 		}, 0},
@@ -265,11 +265,11 @@ func TestKitCoverage_PolicyRefusalCountsAsNew(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	cov := exec.KitCoverage(context.Background(), kitCaller(testUserDave, prodClassRestricted), kits[k], all)
+	cov, _ := exec.KitCoverage(context.Background(), kitCaller(testUserDave, prodClassRestricted), kits[k], all)
 	if len(cov) != 1 || cov[0].Entry != testScopeGraylogWrite || cov[0].Tools != 1 || cov[0].New != 1 {
 		t.Errorf("coverage for the restricted caller = %+v, want the one write tool new", cov)
 	}
-	cov = exec.KitCoverage(context.Background(), kitCaller(testUserOwner, prodClassTrusted), kits[k], all)
+	cov, _ = exec.KitCoverage(context.Background(), kitCaller(testUserOwner, prodClassTrusted), kits[k], all)
 	if len(cov) != 1 || cov[0].Tools != 1 || cov[0].New != 0 {
 		t.Errorf("coverage for the trusted owner = %+v, want nothing new", cov)
 	}

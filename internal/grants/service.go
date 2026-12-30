@@ -303,6 +303,8 @@ type RequestInput struct {
 	// ToolMesh computed it (never from the caller's arguments); nil when
 	// unknown. The approver sees it.
 	Coverage []EntryCoverage
+	// Shares counts the tools of overlapping entries once ([Grant.Shares]).
+	Shares []ToolShare
 }
 
 // RequestResult is the outcome of a request.
@@ -401,6 +403,7 @@ func (s *Service) request(ctx context.Context, uc *userctx.UserContext, in Reque
 		RequestedAt: now,
 		Nonce:       nonce,
 		Coverage:    in.Coverage,
+		Shares:      in.Shares,
 		ExpiresAt:   now.Add(RequestTTL),
 	}
 	existing, found, err := s.store.AddPending(ctx, g, MaxPending)

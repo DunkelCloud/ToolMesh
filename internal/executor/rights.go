@@ -316,8 +316,9 @@ func (e *Executor) authzRequests(ctx context.Context, uc *userctx.UserContext, t
 // KitCoverage tells for each entry of the kit how many of the tools it
 // covers, and how many of those the caller may not execute now. It is what
 // an approver sees of a request for the kit: computed by ToolMesh with the
-// checks AssessTools makes, never taken from the caller.
-func (e *Executor) KitCoverage(ctx context.Context, uc *userctx.UserContext, kit authz.Kit, tools []backend.ToolDescriptor) []grants.EntryCoverage {
+// checks AssessTools makes, never taken from the caller. When entries of the
+// kit overlap, the shares count each tool once; without overlaps they are nil.
+func (e *Executor) KitCoverage(ctx context.Context, uc *userctx.UserContext, kit authz.Kit, tools []backend.ToolDescriptor) ([]grants.EntryCoverage, []grants.ToolShare) {
 	reqs := e.authzRequests(ctx, uc, tools)
 	allowed := make([]bool, len(reqs))
 	if e.authorizer == nil {
@@ -350,10 +351,12 @@ func (e *Executor) KitCoverage(ctx context.Context, uc *userctx.UserContext, kit
 	}
 
 	out := make([]grants.EntryCoverage, 0, len(kit.Grants)+len(kit.Tools))
+	coveredBy := make([][]int, len(reqs)) // per tool: the entries that cover it
 	for _, scope := range kit.Grants {
 		c := grants.EntryCoverage{Entry: scope}
 		for i, r := range reqs {
 			if authz.ScopeCovers(scope, r.Backend, r.Access) {
+				coveredBy[i] = append(coveredBy[i], len(out))
 				c.Tools++
 				if !allowed[i] {
 					c.New++
@@ -363,16 +366,44 @@ func (e *Executor) KitCoverage(ctx context.Context, uc *userctx.UserContext, kit
 		out = append(out, c)
 	}
 	for _, name := range kit.Tools {
-		c := grants.EntryCoverage{Entry: name, Tool: true}
+		// The grant covers the tool as soon as its backend lists it, so the
+		// approver learns the backend even when it does not list it now.
+		c := grants.EntryCoverage{Entry: name, Tool: true, Backend: e.routedBackend(name)}
 		for i, r := range reqs {
 			if r.Tool == name {
-				c.Access, c.Tools = r.Access, 1
+				coveredBy[i] = append(coveredBy[i], len(out))
+				c.Backend, c.Access, c.Tools = r.Backend, r.Access, 1
 				if !allowed[i] {
 					c.New = 1
 				}
 			}
 		}
 		out = append(out, c)
+	}
+	return out, toolShares(coveredBy, allowed)
+}
+
+// toolShares groups tools by the entries that cover them, given per tool,
+// and counts those not allowed as new. It returns nil when no tool is
+// covered by more than one entry.
+func toolShares(coveredBy [][]int, allowed []bool) []grants.ToolShare {
+	if !slices.ContainsFunc(coveredBy, func(entries []int) bool { return len(entries) > 1 }) {
+		return nil
+	}
+	var out []grants.ToolShare
+	for i, entries := range coveredBy {
+		if len(entries) == 0 {
+			continue
+		}
+		k := slices.IndexFunc(out, func(s grants.ToolShare) bool { return slices.Equal(s.Entries, entries) })
+		if k < 0 {
+			k = len(out)
+			out = append(out, grants.ToolShare{Entries: entries})
+		}
+		out[k].Tools++
+		if !allowed[i] {
+			out[k].New++
+		}
 	}
 	return out
 }

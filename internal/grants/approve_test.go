@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -296,6 +297,42 @@ func TestApprovalHandler_TTLChoices(t *testing.T) {
 	}
 }
 
+// The page and its preview count a tool that several entries cover once. The
+// shares name the entries as the page orders them, without those the kit lost.
+func TestApprovalHandler_Shares(t *testing.T) {
+	const scopeAll = "graylog"
+	env := newSigningEnv(t)
+	env.cat.kits[1].Grants = []string{testScopeGraylog, testScopeUnifi, scopeAll}
+	res, err := env.svc.Request(context.Background(), caller(testCaller), RequestInput{
+		Kit: testKitNetDiag, Reason: testReason,
+		Coverage: []EntryCoverage{{Entry: testScopeGraylog, Tools: 4}, {Entry: testScopeUnifi, Tools: 2, New: 2}, {Entry: scopeAll, Tools: 9, New: 5}},
+		Shares:   []ToolShare{{Entries: []int{0, 2}, Tools: 4}, {Entries: []int{1}, Tools: 2, New: 2}, {Entries: []int{2}, Tools: 5, New: 5}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := env.svc.ApprovalHandler()
+	path := ApprovePathPrefix + "/" + res.Grant.ID
+	if body := serve(t, h, http.MethodGet, path, nil).Body.String(); !strings.Contains(body, ", 11 tools, 7 of them new to ") {
+		t.Errorf("the preview does not count 11 tools, 7 of them new:\n%s", body)
+	}
+	shares := func() string {
+		var v approvalView
+		rec := serve(t, h, http.MethodGet, path+"/request", nil)
+		if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("request view = %d %s", rec.Code, rec.Body)
+		}
+		return fmt.Sprint(v.Shares)
+	}
+	if got, want := shares(), "[{[0 1] 4 0} {[2] 2 2} {[0] 5 5}]"; got != want {
+		t.Errorf("shares = %s, want %s", got, want)
+	}
+	env.cat.kits[1].Grants = []string{testScopeGraylog, scopeAll}
+	if got, want := shares(), "[{[0 1] 4 0} {[0] 5 5}]"; got != want {
+		t.Errorf("shares without an entry the kit lost = %s, want %s", got, want)
+	}
+}
+
 func TestApprovalHandler(t *testing.T) {
 	env := newSigningEnv(t)
 	env.cat.kits[1].Description = `Network <script>alert(1)</script> diagnosis`
@@ -361,6 +398,25 @@ func TestApprovalHandler(t *testing.T) {
 	}
 	if rec := serve(t, h, http.MethodPost, ApprovePathPrefix+"/"+id, approvalBody{Approver: testSigner}); rec.Code != http.StatusBadRequest {
 		t.Errorf("approval without signature = %d", rec.Code)
+	}
+}
+
+// The page names every entry it grants, also of a kit that lists many
+// backends one by one.
+func TestApprovalHandler_LargeKit(t *testing.T) {
+	env := newSigningEnv(t)
+	kit := authz.Kit{Name: "large", Description: "Many backends"}
+	for i := range 100 {
+		for _, access := range []string{"read", testAccessWrite, "admin", "dangerous"} {
+			kit.Grants = append(kit.Grants, fmt.Sprintf("a-backend-with-a-long-name-%d:%s", i, access))
+		}
+	}
+	env.cat.kits = append(env.cat.kits, kit)
+	id := env.request(t, kit.Name, "").Grant.ID
+	choice := approvalBody{Approver: testSigner, TTL: "2h", Grants: kit.Grants[1:]}
+	rec := serve(t, env.svc.ApprovalHandler(), http.MethodPost, ApprovePathPrefix+"/"+id+"/statement", choice)
+	if rec.Code != http.StatusOK {
+		t.Errorf("statement = %d %.200s", rec.Code, rec.Body)
 	}
 }
 

@@ -62,7 +62,7 @@ func TestKit_Part(t *testing.T) {
 func TestEmbedded_KitParts(t *testing.T) {
 	e := openTestEngine(t, filepath.Join(t.TempDir(), DBFileName), false)
 	ctx := context.Background()
-	kit := Kit{Name: testKitNetDiag, Description: testKitDescription, Grants: []string{testScopeGraylogRd, testScopeUnifiRd, testScopeAnyAdmin, testNetbox}, Tools: []string{testUnifiBlock}}
+	kit := Kit{Name: testKitNetDiag, Description: testKitDescription, Grants: []string{testScopeGraylogRd, testScopeUnifiRd, testScopeAnyAdmin, testNetbox, scopeAny}, Tools: []string{testUnifiBlock}}
 	policy := Policy{
 		Grants: []Grant{{User: testOwner, AllTools: true}},
 		Denies: []Grant{{User: testCarol, Tools: []string{testGraylogSearch}}},
@@ -95,6 +95,7 @@ func TestEmbedded_KitParts(t *testing.T) {
 		{"left-out tool", testBob, part([]string{testScopeGraylogRd}, nil), unifiBlock, false},
 		{"granted tool", testBob, part(nil, []string{testUnifiBlock}), unifiBlock, true},
 		{"class across backends", testBob, part([]string{testScopeAnyAdmin}, nil), githubAdmin, true},
+		{"every tool", testBob, part([]string{scopeAny}, nil), unifiBlock, true},
 		{"whole backend", testBob, part([]string{testNetbox}, nil), netboxGet, true},
 		{"entry the kit does not list", testBob, part([]string{"unifi:write"}, nil), unifiBlock, false},
 		{"unknown kit", testBob, []KitPart{{Kit: "no-such-kit", Grants: []string{testScopeGraylogRd}}}, graylogRead, false},
@@ -130,19 +131,42 @@ func TestEmbedded_KitParts(t *testing.T) {
 		t.Error("an entry removed from the kit still allows")
 	}
 
-	// More contextual tuples than OpenFGA takes is an error, not a decision.
-	many := make([]string, 0, 120)
+	// A part may have more entries than OpenFGA takes contextual tuples: only
+	// those that matter for the tool are passed.
+	big := Kit{Name: "big", Description: "d"}
 	for i := range 120 {
-		many = append(many, fmt.Sprintf("tool_%d", i))
+		big.Tools = append(big.Tools, fmt.Sprintf("tool_%d", i))
+		big.Grants = append(big.Grants, fmt.Sprintf("backend%d:admin", i))
 	}
-	big := Kit{Name: "big", Description: "d", Tools: many}
 	if _, err := e.ApplyPolicy(ctx, Policy{Grants: policy.Grants, Kits: []Kit{big}}); err != nil {
 		t.Fatal(err)
 	}
+	bigPart := []KitPart{{Kit: "big", Grants: big.Grants[1:], Tools: big.Tools[1:]}}
+	for _, tc := range []struct {
+		tool Request
+		want bool
+	}{
+		{tool("tool_1", "", ""), true},
+		{tool("tool_0", "", ""), false},
+		{tool("backend1_x", "backend1", "admin"), true},
+		{tool("backend1_x", "backend1", testWrite), false},
+		{tool("backend0_x", "backend0", "admin"), false},
+	} {
+		req := tc.tool
+		req.UserID, req.KitParts = testBob, bigPart
+		if got := mustCheck(t, e, req); got != tc.want {
+			t.Errorf("Check(%s, %s) with a part of 238 entries = %v, want %v", req.Tool, req.Access, got, tc.want)
+		}
+	}
+
+	// More contextual tuples than OpenFGA takes is an error, not a decision.
 	req = tool("tool_1", "", "")
-	req.UserID, req.KitParts = testBob, []KitPart{{Kit: "big", Tools: many}}
+	req.UserID, req.KitParts = testBob, bigPart
+	for i := range 120 {
+		req.Roles = append(req.Roles, fmt.Sprintf("role%d", i))
+	}
 	if ok, err := e.Check(ctx, req); err == nil || ok {
-		t.Errorf("Check with 120 entries = %v, %v, want an error", ok, err)
+		t.Errorf("Check with 120 roles = %v, %v, want an error", ok, err)
 	}
 }
 

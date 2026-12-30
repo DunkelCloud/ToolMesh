@@ -17,6 +17,7 @@
 <link rel="stylesheet" href="approve.css">
 <script src="bip322.js" defer></script>
 <script src="i18n.js" defer></script>
+<script src="selection.js" defer></script>
 <script src="approve.js" defer></script>
 </head>
 <body>
@@ -178,6 +179,11 @@
             <div class="field">
               <span class="flabel" id="opt-l" data-t="scopeLabel">Scope</span>
               <div class="opts" role="radiogroup" aria-labelledby="opt-l" id="opts"></div>
+              <div class="bk" id="bk" hidden>
+                <div class="bk-h"><span class="flabel" id="bk-l" data-t="bkLabel">Backends</span><span class="bk-n" id="bk-n"></span></div>
+                <div class="bks" role="group" aria-labelledby="bk-l" id="bks"></div>
+                <p class="bk-hint" data-t="bkHint">Untick the backends the task does not need.</p>
+              </div>
               <p class="narrowed" id="narrowed" hidden></p>
             </div>
             <div class="field"><span class="flabel" id="ttl-l" data-t="duration">Duration</span><div class="pills" role="radiogroup" aria-labelledby="ttl-l" id="ttl"></div>
@@ -214,7 +220,7 @@
           <h2 data-t="sumTitle">You approve</h2>
           <dl class="sum-dl">
             <div><dt data-t="sumWho">For</dt><dd><span id="sum-who"></span><span class="meta" id="sum-who-meta"></span></dd></div>
-            <div><dt data-t="sumWhat">What</dt><dd><span id="sum-what"></span><span class="meta" id="sum-what-meta"></span></dd></div>
+            <div><dt data-t="sumWhat">What</dt><dd><span id="sum-what"></span><span class="meta" id="sum-what-meta"></span><span class="meta" id="sum-what-bk"></span></dd></div>
             <div><dt data-t="sumHow">How long</dt><dd><span id="sum-how"></span><span class="meta" data-t="durText">from the approval, then it ends on its own</span></dd></div>
           </dl>
         </section>

@@ -100,11 +100,11 @@ type grantAnswer struct {
 }
 
 // kitCoverage computes what each entry of the kit would give the caller, for
-// the approver. It is nil when the kit or the tool list is unavailable: the
-// request goes ahead without it.
-func (h *Handler) kitCoverage(ctx context.Context, uc *userctx.UserContext, name string) []grants.EntryCoverage {
+// the approver, and the shares that count each tool once. Both are nil when
+// the kit or the tool list is unavailable: the request goes ahead without them.
+func (h *Handler) kitCoverage(ctx context.Context, uc *userctx.UserContext, name string) ([]grants.EntryCoverage, []grants.ToolShare) {
 	if h.executor == nil || uc == nil {
-		return nil
+		return nil, nil
 	}
 	for _, k := range h.grants.Kits() {
 		if k.Name != name {
@@ -113,11 +113,11 @@ func (h *Handler) kitCoverage(ctx context.Context, uc *userctx.UserContext, name
 		all, err := h.backend.ListTools(ctx)
 		if err != nil {
 			h.logger.WarnContext(ctx, toolRequestGrant+": list tools for the coverage of the kit", outcomeError, err)
-			return nil
+			return nil, nil
 		}
 		return h.executor.KitCoverage(ctx, uc, k, slices.Concat(all, h.fileTools()))
 	}
-	return nil
+	return nil, nil
 }
 
 // handleRequestGrant answers request_grant. The grant service audits every
@@ -138,7 +138,7 @@ func (h *Handler) handleRequestGrant(ctx context.Context, params map[string]any)
 	}
 	uc := userctx.FromContext(ctx)
 	if uc != nil && uc.Authenticated {
-		in.Coverage = h.kitCoverage(ctx, uc, strings.TrimSpace(in.Kit))
+		in.Coverage, in.Shares = h.kitCoverage(ctx, uc, strings.TrimSpace(in.Kit))
 	}
 	res, err := h.grants.Request(ctx, uc, in)
 	if err != nil {

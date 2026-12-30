@@ -787,7 +787,8 @@ decision, then lapses. Asking again for a kit that is still pending returns
 the pending request; a caller may have at most five requests pending at a
 time. With the request, ToolMesh records for each entry of the kit how many
 tools it covers and how many of them the caller cannot call yet; approvers
-see these counts.
+see these counts. The totals of the approval page count a tool once, also when
+several entries cover it.
 
 **Who holds a grant.** The requesting user, as the caller it connected as:
 the `caller_id` of an API key, or the OAuth client. An API key without
@@ -883,8 +884,15 @@ no login: approving takes a signature by the key of an approver's address.
   dangerous, admin, other, write, read), with the tools each covers and how
   many of them are new to the caller.
 - **Narrowing.** Keep the kit as requested, take it without its dangerous
-  entries, or switch off single entries under "Technical details". The grant
-  then covers only the entries that stay on.
+  entries, or untick the backends the task does not need. Single entries can
+  be switched off under "Technical details". The grant then covers only the
+  entries that stay on. What an approver took out stays out when they choose
+  to go without the dangerous entries as well. The page offers the backends when the kit names
+  several and has no entry for every backend, such as `"*:admin"`: that entry
+  would still cover a backend that is unticked. So list the backends in a kit
+  one by one where approvers should be able to choose. A single tool goes
+  with the backend its calls are routed to; one that no backend claims is
+  listed under "Single tools".
 - **Duration.** The page offers the duration requested and steps from 5
   minutes to 24 hours up to the kit's `ttl_max` (24 hours without one);
   "Other" takes whole minutes or hours up to that maximum. A grant may be

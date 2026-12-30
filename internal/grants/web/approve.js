@@ -14,15 +14,17 @@
 
 // The approval page: shows a pending request as ToolMesh describes it, in
 // plain language first and the technical details folded away, lets the
-// approver narrow it, fetches the statement ToolMesh writes for those
-// choices, signs it in the page (or takes a signature from a wallet) and
-// sends the signature. Everything shown is set as text, never as markup.
+// approver narrow it (selection.js), fetches the statement ToolMesh writes
+// for those choices, signs it in the page (or takes a signature from a
+// wallet) and sends the signature. Everything shown is set as text, never as
+// markup.
 // The texts come from i18n.js, one catalog per language; the statement stays
 // English and gets a reading aid that is not part of what is signed.
 (function () {
   'use strict';
 
   const B = window.ToolMeshBIP322;
+  const S = window.ToolMeshSelection;
   const CATALOGS = window.ToolMeshI18n || {};
   const $ = (id) => document.getElementById(id);
   const main = $('main');
@@ -44,19 +46,21 @@
   let view = '';
   let infoKind = '';
   let request = null;
-  let on = [];   // per entry: still granted
-  let safe = []; // per entry: kept by "without dangerous actions"
+  let sel = null; // which entries are granted
+  let on = [];    // per entry: still granted, as sel says
   let customPicked = false;
   let ttl = '';          // the duration chosen; '' while the one typed is not valid
   let ttlOwn = false;    // the approver types the duration
-  let statement = null; // { text, body, ttl } for the choices it was written for
+  let statement = null; // { text, body, ttl, kept } for the choices it was written for
   let result = null;    // the answer to the signed approval
   let showGloss = true;
+  let approving = false; // the signed approval is on its way
   let holding = false;
   let holdStart = 0;
   let raf = 0;
   const matrixCells = [];
   const barSegs = {};
+  const bkRows = [];
 
   // ---------- language ----------
 
@@ -352,24 +356,19 @@
     return !!request.coverage_known && request.entries.every((e) => typeof e.tools === 'number' && typeof e.new === 'number');
   }
 
-  // totals sums up the entries mask keeps: tools, tools new to the user, the
+  // totals sums up the entries mask keeps and those they cover: tools, tools new to the user, the
   // most far-reaching effect and its plain-language level.
   function totals(mask) {
     mask = mask || on;
+    const by = sel.coveredBy(mask);
     const known = coverageKnown();
-    const s = { known, tools: 0, fresh: 0, all: 0, off: 0, entries: 0, offEntries: 0, top: null, by: {} };
+    const n = known ? sel.count(mask) : { tools: 0, fresh: 0, all: 0, by: {} };
+    const s = { known, tools: n.tools, fresh: n.fresh, all: n.all, off: n.all - n.tools, entries: 0, offEntries: 0, top: null, by: n.by };
     request.entries.forEach((e, i) => {
-      const n = known ? e.tools : 0;
-      s.all += n;
-      if (!mask[i]) {
-        s.off += n;
-        s.offEntries++;
-        return;
-      }
-      s.entries++;
-      s.tools += n;
-      s.fresh += known ? e.new : 0;
-      s.by[e.effect] = (s.by[e.effect] || 0) + (known ? n : 1);
+      if (mask[i]) s.entries++;
+      else s.offEntries++;
+      if (by[i] < 0) return;
+      if (!known) s.by[e.effect] = (s.by[e.effect] || 0) + 1;
       if (s.top === null || RANK[e.effect] < RANK[s.top]) s.top = e.effect;
     });
     s.level = s.top ? LEVEL[s.top] || 'elevated' : null;
@@ -386,17 +385,9 @@
     return sub(t('lvlText')[s.level], { n: nf(s.levelCount), all: nf(s.tools) });
   }
 
-  const hasSafe = () => safe.some((v) => !v) && safe.some(Boolean);
+  const preset = () => (customPicked ? 'custom' : sel.preset());
 
-  function preset() {
-    if (customPicked) return 'custom';
-    if (on.every(Boolean)) return 'all';
-    if (hasSafe() && on.every((v, i) => v === safe[i])) return 'safe';
-    return 'custom';
-  }
-
-  function scopeLabel() {
-    const p = preset();
+  function scopeLabel(p) {
     return p === 'all' ? t('optAll') : p === 'safe' ? t('optSafe') : t('sumCustom');
   }
 
@@ -450,6 +441,7 @@
     $('f-before-utc').textContent = utc(lapses);
     $('f-asked').textContent = dur(r.ttl);
     renderEntries();
+    renderBackends();
     renderDecide();
     updateReach();
     if (view !== 'done') document.title = sub(t('docTitle'), { kit: r.kit });
@@ -484,10 +476,10 @@
       box2.checked = on[i];
       box2.setAttribute('role', 'switch');
       box2.addEventListener('change', () => {
-        on[i] = box2.checked;
+        sel.setEntry(i, box2.checked);
         customPicked = false;
         row.classList.toggle('off', !box2.checked);
-        renderCount(row, e, i);
+        renderCounts();
         updateReach();
       });
       sw.append(box2, el('span', 'track'));
@@ -507,36 +499,114 @@
       row.addEventListener('mouseenter', () => focusCells(i));
       row.addEventListener('mouseleave', () => focusCells(null));
       group.append(row);
-      renderCount(row, e, i);
+    });
+    renderCounts();
+  }
+
+  // renderCounts brings the note of every entry up to date: switching one
+  // changes whether others are still covered.
+  function renderCounts() {
+    const known = coverageKnown();
+    const by = sel.coveredBy(on);
+    request.entries.forEach((e, i) => {
+      const c = $('entry-' + i).closest('.entry').querySelector('.e-count');
+      c.replaceChildren();
+      if (by[i] < 0) {
+        c.append(el('span', 'excl', t('excluded')));
+      } else if (!on[i]) {
+        c.append(el('span', 'still', sub(t('stillCovered'), { entry: request.entries[by[i]].entry })));
+      } else if (known) {
+        c.append(el('span', '', plural('tools', e.tools)), el('span', '', '·'),
+          e.new ? el('span', 'is-new', plural('newCount', e.new)) : el('span', '', t('noneNew')));
+      }
     });
   }
 
-  function renderCount(row, e, i) {
-    const c = row.querySelector('.e-count');
-    c.replaceChildren();
-    if (!on[i]) {
-      c.append(el('span', 'excl', t('excluded')));
-      return;
-    }
-    if (!coverageKnown()) return;
-    c.append(el('span', '', plural('tools', e.tools)), el('span', '', '·'),
-      e.new ? el('span', 'is-new', plural('newCount', e.new)) : el('span', '', t('noneNew')));
+  // renderBackends draws a checkbox for each backend of a kit that names
+  // them. The rows stay while the approver chooses, so that the keyboard
+  // focus does; updateBackends brings them up to date.
+  function renderBackends() {
+    $('bk').hidden = !sel.byBackend;
+    bkRows.length = 0;
+    $('bks').replaceChildren();
+    if (!sel.byBackend) return;
+    sel.groups.forEach((g, k) => {
+      const row = el('label', 'bk-row');
+      const box = el('input');
+      box.type = 'checkbox';
+      box.id = 'backend-' + k;
+      box.addEventListener('change', () => {
+        sel.toggleBackend(k);
+        customPicked = false;
+        renderEntries();
+        updateReach();
+      });
+      const what = el('span', 'bk-t');
+      what.append(el('b', '', g.backend || t('bkTools')));
+      if (!g.backend) what.append(el('code', 'names', g.entries.map((i) => request.entries[i].entry).join(', ')));
+      const effects = el('span', 'bk-e');
+      const chips = Array.from(new Set(g.entries.map((i) => request.entries[i].effect))).map((eff) => {
+        const s = el('span', 'g-' + eff);
+        s.append(el('i'), t('groups')[eff] || eff);
+        effects.append(s);
+        return { eff, s };
+      });
+      what.append(effects);
+      const count = el('span', 'bk-c');
+      row.append(box, what, count);
+      $('bks').append(row);
+      bkRows.push({ row, box, count, chips });
+    });
+  }
+
+  function updateBackends() {
+    const known = coverageKnown();
+    const by = sel.coveredBy(on);
+    bkRows.forEach((r, k) => {
+      const g = sel.groups[k];
+      const state = sel.state(k);
+      r.box.checked = state === 'on';
+      r.box.indeterminate = state === 'some';
+      r.row.classList.toggle('off', state === 'off');
+      r.chips.forEach((c) => {
+        c.s.classList.toggle('out', state === 'some' && !g.entries.some((i) => by[i] >= 0 && request.entries[i].effect === c.eff));
+      });
+      const c = sel.count(on, k);
+      const all = known ? c.all : g.entries.length;
+      const n = known ? c.tools : g.entries.filter((i) => by[i] >= 0).length;
+      // Short when not whole, so that no row grows under the pointer.
+      if (state === 'on') r.count.textContent = known ? plural('actions', all) : '';
+      else r.count.textContent = nf(n) + ' / ' + nf(all);
+    });
+    $('bk-n').textContent = nf(sel.groups.filter((g, k) => sel.state(k) !== 'off').length) + ' / ' + nf(sel.groups.length);
+  }
+
+  // backendSummary names the backends a choice grants and those it leaves
+  // out. Tools of no known backend are listed: one of them may belong to a
+  // backend that is left out.
+  function backendSummary(kept) {
+    if (!sel.byBackend) return '';
+    const names = (list) => list.map((x) => {
+      if (!x.backend) return t('bkTools') + ' (' + x.entries.join(', ') + ')';
+      return x.part ? sub(t('bkPart'), { name: x.backend }) : x.backend;
+    }).join(', ');
+    const { granted, left } = sel.summary(kept);
+    return sub(t('bkIn'), { list: names(granted) }) + (left.length ? ' · ' + sub(t('bkOut'), { list: names(left) }) : '');
   }
 
   function buildMatrix() {
     const known = coverageKnown();
-    const total = known ? request.entries.reduce((s, e) => s + e.tools, 0) : 0;
+    const total = known ? sel.count(on).all : 0;
     $('mx').hidden = !known || total === 0 || total > MAX_CELLS;
     if (!$('mx').hidden) {
       const m = $('matrix');
       const rows = Math.max(1, Math.ceil(total / 13));
       m.style.gridTemplateColumns = 'repeat(' + Math.ceil(total / rows) + ', minmax(0, 1fr))';
-      request.entries.forEach((e, i) => {
-        for (let j = 0; j < e.tools; j++) {
-          const c = el('span', 'cell g-' + e.effect + (j < e.new ? ' n' : ''));
-          c.dataset.i = String(i);
+      sel.shares.forEach((s) => {
+        for (let j = 0; j < s.tools; j++) {
+          const c = el('span', 'cell g-' + request.entries[s.entries[0]].effect + (j < s.new ? ' n' : ''));
           m.append(c);
-          matrixCells.push(c);
+          matrixCells.push({ c, entries: s.entries });
         }
       });
     }
@@ -550,7 +620,7 @@
 
   function focusCells(i) {
     $('matrix').classList.toggle('focus', i !== null);
-    matrixCells.forEach((c) => c.classList.toggle('f', i !== null && c.dataset.i === String(i)));
+    matrixCells.forEach((m) => m.c.classList.toggle('f', i !== null && m.entries.includes(i)));
   }
 
   function updateReach() {
@@ -585,9 +655,10 @@
       $('mx-unit').textContent = pick('toolsUnit', s.tools);
       if (s.fresh) fill($('mx-sub'), t('reachNotYet'), { n: nf(s.fresh) }, { n: 'b' });
       else $('mx-sub').textContent = t('newNone');
-      matrixCells.forEach((c) => c.classList.toggle('off', !on[Number(c.dataset.i)]));
+      matrixCells.forEach((m) => m.c.classList.toggle('off', !m.entries.some((i) => on[i])));
     }
     renderOpts();
+    updateBackends();
     const nar = $('narrowed');
     nar.hidden = !s.offEntries;
     if (s.offEntries) {
@@ -600,7 +671,7 @@
     $('cta').disabled = blocked;
     $('m-cta').disabled = blocked;
     $('cta-l').textContent = s.entries ? t('cta') : t('ctaNone');
-    $('m-num').textContent = !s.entries ? t('ctaNone') : s.known ? plural('actions', s.tools) : scopeLabel();
+    $('m-num').textContent = !s.entries ? t('ctaNone') : s.known ? plural('actions', s.tools) : scopeLabel(preset());
     $('m-meta').textContent = [dur(ttl, 'short'), s.level ? t('gRisk') + ' ' + t('lvl')[s.level] : ''].filter(Boolean).join(' · ');
   }
 
@@ -609,8 +680,8 @@
     const current = preset();
     const known = coverageKnown();
     const opts = [{ v: 'all', label: t('optAll'), s: totals(request.entries.map(() => true)) }];
-    if (hasSafe()) opts.push({ v: 'safe', label: t('optSafe'), s: totals(safe) });
-    opts.push({ v: 'custom', label: t('optCustom'), small: t('optCustomSub') });
+    if (sel.hasSafe) opts.push({ v: 'safe', label: t('optSafe'), s: totals(sel.safeMask()) });
+    opts.push({ v: 'custom', label: t('optCustom'), small: t(sel.byBackend ? 'optCustomSubBk' : 'optCustomSub') });
     box.replaceChildren();
     opts.forEach((o) => {
       const b = el('button', 'opt');
@@ -621,7 +692,11 @@
       text.append(el('b', '', o.label));
       if (o.small) text.append(el('small', '', o.small));
       b.append(el('span', 'radio'), text);
-      if (o.s) {
+      if (o.s && !o.s.entries) {
+        // Shown all the same, so that nothing below it moves.
+        b.disabled = true;
+        b.append(el('span', 'oc', known ? plural('actions', 0) : '–'));
+      } else if (o.s) {
         const c = el('span', 'oc l-' + o.s.level);
         c.append(el('i'), known ? plural('actions', o.s.tools) : t('lvl')[o.s.level]);
         b.append(c);
@@ -642,9 +717,8 @@
       return;
     }
     customPicked = false;
-    request.entries.forEach((e, i) => {
-      on[i] = p === 'all' ? true : safe[i];
-    });
+    if (p === 'all') sel.all();
+    else sel.withoutDangerous();
     renderEntries();
     updateReach();
   }
@@ -727,17 +801,18 @@
     updateReach();
   }
 
-  function choices() {
+  function choices(mask) {
     const body = { approver: $('approver').value, ttl, grants: [], tools: [] };
     request.entries.forEach((e, i) => {
-      if (on[i]) (e.kind === 'tool' ? body.tools : body.grants).push(e.entry);
+      if (mask[i]) (e.kind === 'tool' ? body.tools : body.grants).push(e.entry);
     });
     return body;
   }
 
   async function prepare() {
     fail('');
-    const body = choices();
+    const kept = Object.assign(sel.snapshot(), { preset: preset() });
+    const body = choices(kept.on);
     if (body.grants.length + body.tools.length === 0) {
       fail(t('ctaNone'));
       return;
@@ -750,7 +825,10 @@
     $('m-cta').disabled = true;
     try {
       const st = await call('/statement', body);
-      statement = { text: st.statement, body, ttl: st.ttl };
+      // The page stays usable meanwhile. A statement for a choice that is not
+      // the one on the page any more must not be signed for it.
+      if (view !== 'review' || JSON.stringify(choices(on)) !== JSON.stringify(body)) return;
+      statement = { text: st.statement, body, ttl: st.ttl, kept };
       $('key').value = '';
       $('signature').value = '';
       $('stmt-wrap').open = false;
@@ -772,18 +850,19 @@
 
   function renderSign() {
     const ap = selectedApprover();
-    const s = totals();
+    const s = totals(statement.kept.on);
     $('avatar').textContent = initials(ap.name);
     $('signer-name').textContent = ap.name;
     $('signer-addr').textContent = short(ap.address);
     $('signer-addr').title = ap.address;
     setUser($('sum-who'), request.user);
     $('sum-who-meta').textContent = sub(t('whoConn'), { conn: request.connection });
-    $('sum-what').textContent = request.kit + ' · ' + scopeLabel();
+    $('sum-what').textContent = request.kit + ' · ' + scopeLabel(statement.kept.preset);
     const meta = $('sum-what-meta');
     meta.replaceChildren();
     if (s.known) meta.append(plural('actions', s.tools) + ' · ');
     meta.append(t('gRisk') + ' ', el('span', 'lvl l-' + s.level, t('lvl')[s.level]));
+    $('sum-what-bk').textContent = backendSummary(statement.kept);
     $('sum-how').textContent = dur(statement.ttl);
     renderStatement();
     setHold(t('hold'));
@@ -920,14 +999,25 @@
   }
 
   async function approve(signature) {
+    if (!statement || approving) return;
     fail('');
-    if (!statement) return;
+    // Going back would not call the approval back, and what the page shows
+    // afterwards is what was signed.
+    const signed = statement;
+    approving = true;
+    $('back').disabled = true;
+    $('sign-wallet').disabled = true;
     try {
-      result = await call('', Object.assign({}, statement.body, { signature }));
+      result = await call('', Object.assign({}, signed.body, { signature }));
+      statement = signed;
       go('done');
       renderDone(true);
     } catch (e) {
       fail(e.message);
+    } finally {
+      approving = false;
+      $('back').disabled = false;
+      $('sign-wallet').disabled = !$('signature').value.trim();
     }
   }
 
@@ -961,7 +1051,7 @@
   // ---------- 3 · approved ----------
 
   async function renderDone(first) {
-    const s = totals();
+    const s = totals(statement.kept.on);
     const ap = selectedApprover();
     const expires = Date.parse(result.expires_at);
     buildArt($('art-done'), true);
@@ -971,7 +1061,7 @@
     $('p-holder-meta').textContent = request.connection;
     $('p-valid').textContent = dt(expires, { dateStyle: 'medium', timeStyle: 'short' });
     $('p-valid-meta').textContent = sub(t('remaining'), { t: clock((expires - Date.now()) / 1000) });
-    $('p-scope').textContent = sub(t('scopeSum'), { n: s.known ? plural('actions', s.tools) : scopeLabel(), lvl: t('lvl')[s.level] });
+    $('p-scope').textContent = sub(t('scopeSum'), { n: s.known ? plural('actions', s.tools) : scopeLabel(statement.kept.preset), lvl: t('lvl')[s.level] });
     $('p-scope-meta').textContent = result.part
       ? sub(t('partial'), { n: nf(s.entries), all: nf(request.entries.length) })
       : request.entries.map((e) => e.entry).join(', ');
@@ -1155,8 +1245,8 @@
       fail(e.message);
       return;
     }
-    on = request.entries.map(() => true);
-    safe = request.entries.map((e) => e.effect !== 'dangerous' && e.effect !== 'all');
+    sel = S.select(request.entries, coverageKnown() ? request.shares : null);
+    on = sel.on;
     ttl = request.ttl;
     $('fp-glyph').append(glyph(request.fingerprint));
     $('stub-glyph').append(glyph(request.fingerprint));

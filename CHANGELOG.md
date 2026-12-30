@@ -228,6 +228,13 @@ for the full narrative and details.
 
 ### Added
 
+- The approval page has a checkbox for each backend of a kit that names
+  several, so that an approver takes a backend out without looking for its
+  entries in the technical details. The summary before signing names the
+  backends granted and those left out. What is signed is as before. A kit
+  with an entry for every backend, such as `"*:admin"`, has no checkboxes, as
+  that entry would still cover a backend taken out. The coverage of a request
+  names the backend of a single tool (`backend`), on the approver API as well.
 - ToolMesh tells the operator about a new release. It asks GitHub for the
   latest one, a few minutes after a start and then once a day, and when that
   is newer than the running version, it writes a warning with a link to the
@@ -348,6 +355,26 @@ for the full narrative and details.
 
 ### Fixed
 
+- A kit granted in part with about 100 entries or more allowed nothing: as
+  long as the grant lasted, every call of the caller was denied, also those
+  it may make without the kit, because the check exceeded a limit of OpenFGA.
+  The check now takes only the entries that matter for the tool. The approval
+  page and the approver API refused such a kit from about 200 entries on with
+  `the body is too large`; they now take 64 KiB.
+- On the approval page, a choice changed right after "Continue to sign", while
+  ToolMesh still wrote the statement, showed in the summary beside a statement
+  for the choice before. The page now stays on the choice when it changed, and
+  the summary shows what the statement was written for. "Back" is off while a
+  signed approval is on its way: it did not call the approval back, and the
+  page then showed the scope of the new choice as approved.
+- On the approval page, an entry that was switched off counted as left out also
+  when another one still covered it, as `bank` covers `bank:dangerous`. The
+  page now counts its tools as granted and names the entry that covers them.
+- "Without dangerous actions" on the approval page switched entries on again
+  that the approver had switched off. They now stay off.
+- The approval page and its link preview counted a tool once per entry of the
+  kit that covers it, so a kit with `bank` and `bank:dangerous` showed more
+  actions than it has. Each tool now counts once.
 - The description of `execute_code` stays within 16,384 characters. Claude Code
   cuts off what is beyond that, so with many backends the last ones in the list
   were missing for the model, also the hints of MCP servers. The hints now come

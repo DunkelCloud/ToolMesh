@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -317,4 +318,19 @@ func usableHash(hash string) bool {
 	}
 	_, err := bcryptSalt.DecodeString(hash[saltStart : saltStart+saltLen])
 	return err == nil
+}
+
+// HashPassword returns the bcrypt hash of a password for an entry of
+// users.yaml next to the given ones. Its cost is the most common one among
+// them, so that the time of a login tells no user from an unknown one, but
+// not less than bcrypt's default.
+func HashPassword(password string, users []UserEntry) (string, error) {
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), max(dummyHashCost(users), bcrypt.DefaultCost))
+	if errors.Is(err, bcrypt.ErrPasswordTooLong) {
+		return "", errors.New("the password is longer than 72 bytes, the most bcrypt takes")
+	}
+	if err != nil {
+		return "", fmt.Errorf("hash the password: %w", err)
+	}
+	return string(hash), nil
 }

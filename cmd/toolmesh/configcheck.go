@@ -49,6 +49,8 @@ import (
 // and starts no MCP server; a credential command runs, as at a start.
 type configCheck struct {
 	cfg *config.Config
+	// instead holds contents that are checked in the place of files, by path.
+	instead map[string][]byte
 	// secrets are the secrets ToolMesh knows and the parts of addresses that
 	// can hold one, for all of the report.
 	secrets secretMask
@@ -71,8 +73,16 @@ type configCheck struct {
 
 // checkConfiguration checks the configuration the environment describes.
 func checkConfiguration(ctx context.Context) checkReport {
+	_, rep := checkConfigurationWith(ctx, nil)
+	return rep
+}
+
+// checkConfigurationWith is checkConfiguration with the contents of instead,
+// by path, in the place of the files there, which do not have to exist. It
+// also returns what the report was made from.
+func checkConfigurationWith(ctx context.Context, instead map[string][]byte) (*configCheck, checkReport) {
 	cfg, errs, warnings := config.Check()
-	c := &configCheck{cfg: cfg, secrets: secretMask{known: map[string]bool{}}, misplaced: secretMask{known: map[string]bool{}}}
+	c := &configCheck{cfg: cfg, instead: instead, secrets: secretMask{known: map[string]bool{}}, misplaced: secretMask{known: map[string]bool{}}}
 	for _, err := range errs {
 		c.setting(severityError, codeSettingInvalid, err.Error())
 	}
@@ -98,7 +108,7 @@ func checkConfiguration(ctx context.Context) checkReport {
 	}
 
 	c.hideSecrets(tools, ids)
-	return newCheckReport(c.files, c.findings)
+	return c, newCheckReport(c.files, c.findings)
 }
 
 // hideSecrets takes out of the findings and the paths what may be a secret.
@@ -156,6 +166,10 @@ func (c *configCheck) setting(s severity, code, msg string) { c.add(s, "", 0, co
 // read reads a configuration file. A file that is not there is no error: all
 // of them can be left out.
 func (c *configCheck) read(path string) (data []byte, ok bool) {
+	if data, ok := c.instead[path]; ok {
+		c.addDocument(path, data)
+		return data, true
+	}
 	data, err := os.ReadFile(path) //nolint:gosec // operator-configured path
 	switch {
 	case errors.Is(err, os.ErrNotExist):

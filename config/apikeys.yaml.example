@@ -1,4 +1,9 @@
-# API keys. Each entry names its key in one of two ways:
+# API keys. This command makes a key, prints it once and adds its entry:
+#   docker compose run --rm toolmesh-admin apikey add my-agent --plan pro
+# "apikey remove my-agent" takes the entry out. A change takes effect within
+# 10 seconds, without a restart.
+#
+# Each entry names its key in one of two ways:
 #
 #   key_sha256  SHA-256 of the key, 64 hex characters. Looked up directly, no
 #               bcrypt comparison. For randomly generated keys:

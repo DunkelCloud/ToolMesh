@@ -108,6 +108,18 @@ type APIKeysConfig struct {
 	Keys []APIKeyEntry `yaml:"keys"`
 }
 
+// NewAPIKey returns a new random API key and its SHA-256 for the key_sha256
+// of an entry. The prefix keeps it from looking like an access token.
+func NewAPIKey() (key, keySHA256 string, err error) {
+	random := make([]byte, 32)
+	if _, err := rand.Read(random); err != nil {
+		return "", "", fmt.Errorf("read random bytes: %w", err)
+	}
+	key = "tm_" + hex.EncodeToString(random)
+	sum := sha256.Sum256([]byte(key))
+	return key, hex.EncodeToString(sum[:]), nil
+}
+
 // APIKeySummary says how the keys of a loaded apikeys.yaml are found.
 type APIKeySummary struct {
 	// Indexed counts the entries with a key_sha256.

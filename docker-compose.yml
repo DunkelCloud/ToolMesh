@@ -61,6 +61,30 @@ services:
       - ./dadl:/app/dadl:ro
       - ./data:/app/data
 
+  # Changes the configuration and ends: the login of a new installation, users,
+  # API keys, backends. "docker compose up" does not start it; it runs with
+  #   docker compose run --rm toolmesh-admin init
+  #   docker compose run --rm toolmesh-admin user add alice --role admin
+  # The toolmesh service reads ./config and cannot write to it. This one can,
+  # and has no network and none of the secrets in .env instead. See
+  # docs/configuration.md ("Commands that change the configuration").
+  toolmesh-admin:
+    image: ghcr.io/dunkelcloud/toolmesh:latest
+    # build: .  # when the toolmesh service builds locally
+    profiles: ["admin"]
+    network_mode: none
+    environment:
+      # Where the server reads its files, when .env moves them.
+      - TOOLMESH_USERS_CONFIG=${TOOLMESH_USERS_CONFIG:-}
+      - TOOLMESH_APIKEYS_CONFIG=${TOOLMESH_APIKEYS_CONFIG:-}
+      - TOOLMESH_BACKENDS_CONFIG=${TOOLMESH_BACKENDS_CONFIG:-}
+      - TOOLMESH_AUTHZ_CONFIG=${TOOLMESH_AUTHZ_CONFIG:-}
+      - TOOLMESH_AUTHZ_PRESET=${TOOLMESH_AUTHZ_PRESET:-}
+      - TOOLMESH_DADL_DIR=${TOOLMESH_DADL_DIR:-}
+    volumes:
+      - ./config:/app/config
+      - ./dadl:/app/dadl:ro
+
   # Demo MCP backend (optional — uncomment to enable)
   # Note: mcp/everything has a known crash loop with SSE transport.
   # Use only for testing, not in production.

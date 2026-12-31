@@ -11,6 +11,28 @@ for the full narrative and details.
 
 ## [Unreleased]
 
+**Behavior change:** `toolmesh` with an argument that is no command prints
+the list of commands and exits with code 2. It used to ignore the argument
+and start the server. A container whose `command:` passes such an argument
+no longer starts until that line is removed.
+
+### Added
+
+- Commands that change the configuration: `toolmesh user add`,
+  `set-password` and `remove`, `toolmesh apikey add` and `remove`, and
+  `toolmesh backend add`. They hash passwords, generate API keys and write
+  `users.yaml`, `apikeys.yaml` and `backends.yaml` in one step, with the
+  comments, the order of the entries, the owner and the mode as they were,
+  after the same check as `toolmesh check`. `--dry-run` prints the new file
+  instead. They ask only at a terminal; scripts pass everything as flags and
+  the password on stdin.
+- `toolmesh init`, which sets up a new installation up to the first tool
+  call: a login and a first API.
+- The Compose service `toolmesh-admin` for these commands. It can write to
+  `./config`, has no network and gets no secrets, while the server keeps
+  reading its configuration read-only. `docker compose up` does not start
+  it. An installation with a `docker-compose.yml` of its own has to add it.
+
 ## [0.8.0] - 2026-12-30
 
 **New in this release** (details under Added):

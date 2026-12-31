@@ -61,25 +61,10 @@ func main() {
 	// nothing else: no configuration, no logging, no listener.
 	scriptproc.RunWorkerIfAsked()
 
-	// "toolmesh proof" lists, exports and checks the evidence of signed
-	// approvals. It needs no configuration and starts no server.
-	if len(os.Args) > 1 && os.Args[1] == "proof" {
-		os.Exit(runProof(os.Args[2:], os.Stdout, os.Stderr))
-	}
-	// "toolmesh doctor" describes this installation for a request for help.
-	// It looks at the configuration the server uses and starts none. What
-	// is logged on the way, such as the messages of a credential command,
-	// must not end up between the lines somebody copies from a terminal.
-	if len(os.Args) > 1 && os.Args[1] == "doctor" {
-		slog.SetDefault(slog.New(slog.DiscardHandler))
-		os.Exit(runDoctor(os.Args[2:], os.Stdout, os.Stderr))
-	}
-	// "toolmesh check" checks the configuration a server would start with.
-	// It writes nothing and connects no backend; as for doctor, only its
-	// report goes to the terminal.
-	if len(os.Args) > 1 && os.Args[1] == "check" {
-		slog.SetDefault(slog.New(slog.DiscardHandler))
-		os.Exit(runCheck(os.Args[2:], os.Stdout, os.Stderr))
+	// With a word behind its name, the binary runs a command and starts no
+	// server.
+	if len(os.Args) > 1 {
+		os.Exit(runCommand(os.Args[1], os.Args[2:], processIO()))
 	}
 
 	// Load configuration

@@ -68,6 +68,11 @@ const OptionMaxResponseSize = "max_response_size"
 // defaultHTTPTimeout is the default timeout for non-streaming REST API requests.
 const defaultHTTPTimeout = 30 * time.Second
 
+// connectTimeout bounds the name resolution and the TCP connect of a request
+// to a REST backend. It is well below defaultHTTPTimeout, so that a host
+// nobody reaches fails as such and not as a call that took too long.
+const connectTimeout = 10 * time.Second
+
 // defaultStreamingHTTPTimeout is the default timeout for streaming REST API requests
 // (e.g., SSE, chunked responses from LLM APIs). Streaming responses may take minutes
 // for complex prompts, so the overall timeout is much longer and read progress is
@@ -315,8 +320,8 @@ func NewRESTAdapter(spec *dadl.Spec, creds credentials.CredentialStore, logger *
 	if opts.AllowPrivateURL {
 		trusted = declaredDestinations(spec, reachable)
 	}
-	transport := guardedTransport(defaultHTTPTimeout, false, trusted, opts.TLSSkipVerify)
-	streamTransport := guardedTransport(defaultStreamingHTTPTimeout, false, trusted, opts.TLSSkipVerify)
+	transport := guardedTransport(connectTimeout, false, trusted, opts.TLSSkipVerify)
+	streamTransport := guardedTransport(connectTimeout, false, trusted, opts.TLSSkipVerify)
 	// OAuth2 token and session login requests go through the same SSRF-safe
 	// transport (and TLS settings) as tool calls; RestAuth itself refuses
 	// every redirect for them.
@@ -368,7 +373,7 @@ func NewRESTAdapter(spec *dadl.Spec, creds credentials.CredentialStore, logger *
 	fileRedirectCheck := newFileRedirectChecker(opts.AllowPrivateFileURL, fileURLAllowedHosts)
 	fileFetchClient := &http.Client{
 		Timeout:       defaultStreamingHTTPTimeout,
-		Transport:     SSRFSafeTransport(defaultHTTPTimeout, opts.AllowPrivateFileURL, false),
+		Transport:     SSRFSafeTransport(connectTimeout, opts.AllowPrivateFileURL, false),
 		CheckRedirect: fileRedirectCheck,
 	}
 

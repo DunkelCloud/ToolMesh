@@ -353,7 +353,9 @@ func TestErrorClass(t *testing.T) {
 		{"canceled by the caller", fmt.Errorf("http request: %w", context.Canceled), ""},
 		{"deadline", fmt.Errorf("http request: %w", context.DeadlineExceeded), toolerr.ClassTimeout},
 		{"name not found", &net.DNSError{Err: "no such host", IsNotFound: true}, toolerr.ClassConnection},
-		{"name server too slow", &net.DNSError{Err: "timeout", IsTimeout: true}, toolerr.ClassTimeout},
+		{"name server too slow", &net.DNSError{Err: "timeout", IsTimeout: true}, toolerr.ClassConnection},
+		{"nobody takes the connection", fmt.Errorf("http request: %w", &net.OpError{Op: opDial, Err: os.ErrDeadlineExceeded}), toolerr.ClassConnection},
+		{"no answer over the connection", fmt.Errorf("http request: %w", &net.OpError{Op: "recv", Err: os.ErrDeadlineExceeded}), toolerr.ClassTimeout},
 		{"login refused", &dadl.AuthExchangeError{What: "session login", Status: 401}, toolerr.ClassAuth},
 		{"credential of the user", &credentials.UserCredentialError{Reason: "missing"}, toolerr.ClassAuth},
 		{"answer of the API", &dadl.APIError{HTTPStatus: 403}, toolerr.ClassPermission},
@@ -370,6 +372,38 @@ func TestErrorClass(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A host that nobody reaches often refuses nothing and stays silent. The call
+// ends with the time for the connect, which says something else than an API
+// that is slow to answer. For a script it is a timeout all the same.
+func TestFailureClass_NobodyTakesTheConnection(t *testing.T) {
+	const over = -time.Second // the time for the connect has passed at once
+	late := func(url string) http.RoundTripper {
+		trusted := map[string]bool{strings.TrimPrefix(url, "http://"): true}
+		return guardedTransport(over, false, trusted, false)
+	}
+	for name, url := range map[string]string{"connect": "http://" + refusedAddr(t), "name resolution": "http://toolmesh.invalid"} {
+		t.Run("REST "+name, func(t *testing.T) {
+			a := tpAdapter(t, url, fcTools(), nil)
+			a.httpClient.Transport = late(url)
+			result, err := a.Execute(t.Context(), fcToolStatus, map[string]any{fcParamCode: 200})
+			if got := classOf(t, result, err); got != toolerr.ClassConnection {
+				t.Errorf("class = %q, want %q (%v)", got, toolerr.ClassConnection, err)
+			}
+			if got := toolerr.From(err).Code; got != dadl.ErrCodeTimeout {
+				t.Errorf("code = %q, want %q (%v)", got, dadl.ErrCodeTimeout, err)
+			}
+		})
+	}
+	t.Run("SSH", func(t *testing.T) {
+		_, a := sshFixture(t)
+		a.dial = (&net.Dialer{Timeout: over}).DialContext
+		result, err := a.Execute(t.Context(), sshToolSay, map[string]any{sshParamWord: "a"})
+		if got := classOf(t, result, err); got != toolerr.ClassConnection {
+			t.Errorf("class = %q, want %q (%v %+v)", got, toolerr.ClassConnection, err, result)
+		}
+	})
 }
 
 // The fallback names what the place was about to do, so it only counts when

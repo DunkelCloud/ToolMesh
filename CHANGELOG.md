@@ -20,6 +20,13 @@ for the full narrative and details.
   backends fail many times between the first two failures of a backend.
 - When the classes in the telemetry state (`toolmesh.json`) add up to more
   than the failed calls, only the number of failed calls is sent.
+- A REST or SSH host that nobody reaches counts as `connection` and no longer
+  as `timeout`, so the pointer to help with the setup appears for it as well. A
+  REST call to such a host fails after 10 seconds instead of 30, and the error
+  names the address that did not answer.
+- The telemetry reports the calls of a DADL file that was changed or removed
+  since the last report. They were never sent. The first report after the
+  upgrade carries those that an installation has kept so far.
 
 ## [0.8.0] - 2026-12-30
 

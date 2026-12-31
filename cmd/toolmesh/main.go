@@ -1083,12 +1083,7 @@ func loadRESTEntriesInto(named map[string]backend.ToolBackend, cfg *backend.Back
 			continue
 		}
 
-		// Resolve relative DADL paths against TOOLMESH_DADL_DIR
-		dadlPath := entry.DADL
-		if !filepath.IsAbs(dadlPath) {
-			dadlPath = filepath.Join(dadlDir, dadlPath)
-		}
-
+		dadlPath := dadlFilePath(dadlDir, entry.DADL)
 		spec, err := dadl.Parse(dadlPath)
 		if err != nil {
 			logger.Error("failed to parse DADL file", "name", entry.Name, "path", dadlPath, "error", err)

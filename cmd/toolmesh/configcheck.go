@@ -703,9 +703,8 @@ var (
 func (e *entryCheck) dadlIndex() (index *yamlfile.Index, file string) {
 	if !e.dadlTried {
 		e.dadlTried = true
-		e.dadlFile = e.entry.DADL
-		if e.dadlFile != "" && !filepath.IsAbs(e.dadlFile) {
-			e.dadlFile = filepath.Join(e.cfg.DADLDir, e.dadlFile)
+		if e.entry.DADL != "" {
+			e.dadlFile = dadlFilePath(e.cfg.DADLDir, e.entry.DADL)
 		}
 		data, err := os.ReadFile(e.dadlFile) //nolint:gosec // path from the operator's backends.yaml
 		if err != nil {

@@ -18,6 +18,7 @@ import (
 	"context"
 	"log/slog"
 	"maps"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -39,7 +40,8 @@ const backendsFile = "backends.yaml"
 type backendState struct {
 	Name      string
 	Transport string
-	// DADL is the file name of the backend's DADL, without its directory.
+	// DADL is the file name of the backend's DADL, without its directory, or
+	// noDADLFile when there is no such file.
 	DADL string
 	// Loaded reports whether the server serves the backend with this entry.
 	Loaded bool
@@ -50,6 +52,10 @@ type backendState struct {
 	// Reached is nil when nobody tried to reach the target.
 	Reached *reachState
 }
+
+// noDADLFile stands for the DADL of an entry that names no existing file. What
+// the entry says instead may be anything, so the report does not repeat it.
+const noDADLFile = "DADL file not found"
 
 // problems returns the messages at level error, without their details, which
 // can quote the configuration.
@@ -129,7 +135,10 @@ func inspectEntries(ctx context.Context, cfg *config.Config, entries *backend.Ba
 			state.Transport = "unknown transport"
 		}
 		if entry.DADL != "" {
-			state.DADL = filepath.Base(entry.DADL)
+			state.DADL = noDADLFile
+			if info, err := os.Stat(dadlFilePath(cfg.DADLDir, entry.DADL)); err == nil && !info.IsDir() {
+				state.DADL = filepath.Base(entry.DADL)
+			}
 		}
 		if !state.Loaded {
 			continue
@@ -143,6 +152,15 @@ func inspectEntries(ctx context.Context, cfg *config.Config, entries *backend.Ba
 	}
 	wg.Wait()
 	return states, named, messages.of("")
+}
+
+// dadlFilePath returns the path of a DADL file that backends.yaml names. A
+// relative one is below TOOLMESH_DADL_DIR.
+func dadlFilePath(dadlDir, file string) string {
+	if filepath.IsAbs(file) {
+		return file
+	}
+	return filepath.Join(dadlDir, file)
 }
 
 // credentialUses lists the credentials of a loaded backend. be is nil for an

@@ -109,6 +109,19 @@ func TestRead(t *testing.T) {
 	}
 }
 
+// A class is one of the fixed words, also when the file says something else.
+func TestRead_UnknownClass(t *testing.T) {
+	dir := t.TempDir()
+	record := `{"failures":[{"backend":"demo","class":"dial tcp db.example.com\nversion v9"},{"backend":"demo","class":"auth"}]}`
+	if err := os.WriteFile(filepath.Join(dir, File), []byte(record), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := readRecord(t, dir).Failures
+	if len(got) != 2 || got[0].Class != "" || got[1].Class != toolerr.ClassAuth {
+		t.Errorf("failures = %+v, want no class and auth", got)
+	}
+}
+
 func TestRecorder_SetupHelp(t *testing.T) {
 	tests := []struct {
 		class toolerr.Class
@@ -183,6 +196,47 @@ func TestRecorder_SetupHelpAfterAnUpgrade(t *testing.T) {
 	r.CallEnded(testBackend, false, toolerr.ClassAuth)
 	if r.SetupHelp(testBackend, toolerr.ClassAuth) == "" {
 		t.Error("no note after the second start of a new installation")
+	}
+}
+
+// Failures of other backends push the first failure out of the record. The
+// second one still gets its note, also when ToolMesh restarts in between.
+func TestRecorder_SetupHelpAfterAnUpgradeWithManyOtherFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		before, after bool // a restart before or after the other failures
+	}{
+		{name: "no restart"},
+		{name: "restart before the others", before: true},
+		{name: "restart after the others", after: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			quiet := slog.New(slog.DiscardHandler)
+			r := NewRecorder(dir, true, quiet)
+			restart := func() {
+				r.Save()
+				r = NewRecorder(dir, true, quiet)
+			}
+			r.CallEnded(testBackend, false, toolerr.ClassAuth)
+			if tc.before {
+				restart()
+			}
+			for range maxFailures {
+				r.CallEnded("other", false, toolerr.ClassPolicy)
+			}
+			if tc.after {
+				restart()
+			}
+			r.CallEnded(testBackend, false, toolerr.ClassAuth)
+			if r.SetupHelp(testBackend, toolerr.ClassAuth) == "" {
+				t.Error("no note after the second failure")
+			}
+			r.CallEnded("other", false, toolerr.ClassAuth)
+			if note := r.SetupHelp("other", toolerr.ClassAuth); note != "" {
+				t.Errorf("note after the first such failure of the other backend = %q, want none", note)
+			}
+		})
 	}
 }
 

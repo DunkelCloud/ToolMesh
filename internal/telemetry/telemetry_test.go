@@ -21,6 +21,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -697,6 +698,53 @@ func TestBuildPayload_DedupesSharedDADLHash(t *testing.T) {
 
 	if len(payload) != 1 {
 		t.Errorf("expected 1 deduped report, got %d", len(payload))
+	}
+}
+
+// TestSend_ReportsCallsOfAReplacedDADL verifies that the calls counted under a
+// DADL file that was changed since are reported once, also when ToolMesh was
+// restarted in between, and that the old file has no entry after that.
+func TestSend_ReportsCallsOfAReplacedDADL(t *testing.T) {
+	const before, after = "hashBefore", "hashAfter"
+	for _, restart := range []bool{false, true} {
+		t.Run(map[bool]string{false: "reload", true: "restart"}[restart], func(t *testing.T) {
+			var entries []report
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				entries = nil
+				if err := json.NewDecoder(r.Body).Decode(&entries); err != nil {
+					t.Errorf("payload: %v", err)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer srv.Close()
+
+			dir := t.TempDir()
+			c := New(dir, "v1", quietLogger())
+			c.RegisterBackend("api", before)
+			c.RecordCall("api", true)
+			c.RecordCall("api", false)
+			if restart {
+				c.persistState()
+				c = New(dir, "v1", quietLogger())
+			}
+			c.RegisterBackend("api", after)
+			c.RecordCall("api", true)
+			c.SetEndpoint(srv.URL)
+
+			for i, want := range []map[string][2]int{
+				{before: {1, 1}, after: {1, 0}},
+				{after: {0, 0}},
+			} {
+				c.send(t.Context())
+				got := map[string][2]int{}
+				for _, e := range entries {
+					got[e.DADLHash] = [2]int{e.CallCount, e.ErrorCount}
+				}
+				if !maps.Equal(got, want) {
+					t.Errorf("report %d = %v, want %v", i+1, got, want)
+				}
+			}
+		})
 	}
 }
 

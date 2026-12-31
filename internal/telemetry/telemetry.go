@@ -464,19 +464,22 @@ func (c *Collector) post(ctx context.Context, batch []report, n, total int) bool
 	return true
 }
 
-// buildPayload creates the report slice from the set of registered backends.
-// One entry is produced per unique DADL hash — even when the counters are
-// zero — so that idle installations still appear in the telemetry database as
-// a heartbeat. Must be called with c.mu held.
+// buildPayload creates the report slice. One entry is produced per unique DADL
+// hash of the registered backends — even when the counters are zero — so that
+// idle installations still appear in the telemetry database as a heartbeat. A
+// DADL that is no longer registered, because its file was changed or its
+// backend removed, has an entry only while calls of it are unreported. Must be
+// called with c.mu held.
 func (c *Collector) buildPayload() []report {
-	seen := make(map[string]struct{}, len(c.backends))
-	reports := make([]report, 0, len(c.backends))
+	hashes := make(map[string]struct{}, len(c.backends))
 	for _, hash := range c.backends {
-		if _, dup := seen[hash]; dup {
-			continue
-		}
-		seen[hash] = struct{}{}
-
+		hashes[hash] = struct{}{}
+	}
+	for hash := range c.counters {
+		hashes[hash] = struct{}{}
+	}
+	reports := make([]report, 0, len(hashes))
+	for hash := range hashes {
 		// A copy: the entry is marshaled after the lock is released, while
 		// calls go on being counted.
 		counts := &counterPair{}

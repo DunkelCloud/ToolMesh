@@ -42,8 +42,8 @@ const (
 	ClassSchema Class = "schema"
 	// ClassTimeout: a deadline passed before the answer came (408 included).
 	ClassTimeout Class = "timeout"
-	// ClassConnection: no answer, because the name did not resolve or the
-	// TCP or TLS connection failed or broke.
+	// ClassConnection: no answer, because the name did not resolve, nobody
+	// took the TCP connection, or the TCP or TLS connection failed or broke.
 	ClassConnection Class = "connection"
 	// ClassTarget: the target answered with any other failure, such as 404,
 	// 409, 429 or 5xx.

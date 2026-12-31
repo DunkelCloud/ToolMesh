@@ -183,6 +183,7 @@ func IsPrivateIP(ip net.IP) bool {
 
 // SSRFSafeTransport returns an *http.Transport that validates resolved IPs at
 // connection time (preventing DNS rebinding) and blocks redirects to private IPs.
+// timeout bounds the name resolution and the TCP connect.
 //
 // When allowPrivate is true, IP validation is skipped (for admin-configured
 // backends that intentionally target internal networks).
@@ -218,6 +219,8 @@ func guardedTransport(timeout time.Duration, allowAll bool, trusted map[string]b
 			if err != nil {
 				return nil, fmt.Errorf("ssrf dial: invalid address %q: %w", addr, err)
 			}
+			ctx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
 			if trusted[destinationKey(host, port)] {
 				return dialer.DialContext(ctx, network, addr)
 			}

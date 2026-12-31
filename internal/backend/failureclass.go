@@ -43,6 +43,11 @@ func ErrorClass(err error) toolerr.Class {
 	if errors.Is(err, context.Canceled) {
 		return ""
 	}
+	if neverConnected(err) {
+		// Also when it took too long: an address that is wrong or behind a
+		// firewall often gives no answer at all, instead of a refusal.
+		return toolerr.ClassConnection
+	}
 	if isTimeout(err) {
 		return toolerr.ClassTimeout
 	}
@@ -113,16 +118,25 @@ func isTimeout(err error) bool {
 	return errors.As(err, &timeout) && timeout.Timeout()
 }
 
-// isConnectionFailure reports whether err comes from the network: a name
-// that does not resolve, a TCP connection that fails or ends too early, or a
-// TLS handshake that fails.
-func isConnectionFailure(err error) bool {
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return true
-	}
+// opDial is the operation net names in the error of a connect that failed.
+const opDial = "dial"
+
+// neverConnected reports whether err comes from before there was a TCP
+// connection: the name did not resolve, or nobody took the connection.
+func neverConnected(err error) bool {
 	var (
 		opErr  *net.OpError
 		dnsErr *net.DNSError
 	)
-	return errors.As(err, &opErr) || errors.As(err, &dnsErr) || isTLSFailure(err)
+	return errors.As(err, &dnsErr) || errors.As(err, &opErr) && opErr.Op == opDial
+}
+
+// isConnectionFailure reports whether err comes from a connection that failed
+// or ended too early, or from a TLS handshake that failed.
+func isConnectionFailure(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) || isTLSFailure(err)
 }

@@ -2746,6 +2746,8 @@ A REST backend in `backends.yaml` takes these keys under `options`:
     max_response_size: "50MB"
 ```
 
+Resolving the name of a host and connecting to it may take 10 seconds, whatever the two timeouts say. This also holds for logins, token requests and files fetched for a `file_url` parameter.
+
 A value that does not parse is reported at startup with a warning, and the default applies; a malformed `sigv4_region` instead keeps the backend from loading, since its requests would be signed for the wrong region. A ToolMesh version that does not know an option ignores it.
 
 ### Unknown keys in a DADL
@@ -3227,7 +3229,7 @@ The exit code is 0 whatever the report says, and 2 for a wrong argument.
 | `permission` | The API knows the account and refuses the call (403) |
 | `schema` | The arguments were refused, by ToolMesh or by the API (400, 422), or the DADL has a defect |
 | `timeout` | A deadline passed before the answer came (408 included) |
-| `connection` | No answer: the name did not resolve, or the TCP or TLS connection failed |
+| `connection` | No answer: the name did not resolve, nobody took the TCP connection within 10 seconds, or the TCP or TLS connection failed |
 | `target` | The API, the MCP server or the command answered with another failure, such as 404, 409, 429 or 5xx |
 | `policy` | ToolMesh refused the call: authorization, a gate policy, or a hint the agent has to read first |
 
@@ -3246,7 +3248,7 @@ ToolMesh sends usage statistics to `tmc.dunkel.cloud` once every 24 hours, the f
 | `DO_NOT_SEND_ANONYMOUS_STATISTICS` | *(empty)* | `yes` turns the telemetry off. No site ID is created then |
 | `TOOLMESH_INSTALL_SOURCE` | *(empty)* | Which instructions the installation was set up with. The instructions name the word, such as `readme`. At most 32 characters `a-z`, `0-9` and hyphen; any other value is not sent, and the start log says so without repeating it |
 
-A report has one entry per loaded DADL with exactly these fields:
+A report has one entry per loaded DADL, and one for each DADL file that was changed or removed since the last report and had calls until then. An entry has exactly these fields:
 
 | Field | Content |
 |-------|---------|

@@ -88,6 +88,8 @@ ToolMesh is at version 0.x. A minor release can still change the configuration; 
 
 `docker compose up` pulls the latest release (`ghcr.io/dunkelcloud/toolmesh:latest`, at present v0.8.0). This README describes `main`; when `main` is ahead of the latest release, this section names what the release does not have yet.
 
+Not in v0.8.0: `toolmesh init`, `user`, `apikey` and `backend`, the [commands that change the configuration](docs/configuration.md#commands-that-change-the-configuration), and with them the Compose service `toolmesh-admin`. v0.8.0 ignores such a command and starts a server instead. Until the next release, write the files by hand, as the steps below do.
+
 ## Getting started
 
 To look first, connect an MCP client to the public demo at [demo.toolmesh.io](https://www.toolmesh.io/en/demo/). It serves the Hacker News APIs; login `dadl` / `toolmesh`.
@@ -127,6 +129,13 @@ The following steps end with a first tool call. They use the Hacker News DADL th
        transport: rest
        dadl: hackernews.dadl
    EOF
+   ```
+
+   From the next release on, a command does the work of steps 2 and 3. It asks for the kind of login and for the first API, makes the API key or takes a password, and ends with the command for step 5:
+
+   ```bash
+   cp .env.example .env
+   docker compose run --rm toolmesh-admin init
    ```
 
 4. Start ToolMesh and check that it answers.
@@ -170,6 +179,12 @@ You enter the credentials in `.env` yourself. The skill tells the agent not to a
        transport: rest
        dadl: deepl.dadl
        url: "https://api.deepl.com/v2"
+   ```
+
+   Or let ToolMesh write the entry. It checks the DADL and names the variable for step 3 (not in v0.8.0):
+
+   ```bash
+   docker compose run --rm toolmesh-admin backend add deepl --url https://api.deepl.com/v2
    ```
 
 3. Put the API key into `.env`. The name is `CREDENTIAL_` plus the DADL's `credential` field in upper snake case; the DADL's `setup` section names it.
@@ -328,38 +343,32 @@ An OAuth client needs no setup on the ToolMesh side: it registers at `/register`
 
 For one person, `TOOLMESH_AUTH_PASSWORD` (OAuth login) or `TOOLMESH_API_KEY` in `.env` is enough. `TOOLMESH_AUTH_USER`, `TOOLMESH_AUTH_PLAN` and `TOOLMESH_AUTH_ROLES` set the identity (defaults: `owner`, `pro`, `admin`).
 
-For several users, list them in `config/users.yaml` with bcrypt hashes:
+For several users, `config/users.yaml` lists them with the bcrypt hashes of their passwords, and `config/apikeys.yaml` the API keys, each by its SHA-256. These commands write both files (not in v0.8.0; [by hand](docs/configuration.md#api-keys) it works in every version):
+
+```bash
+docker compose run --rm toolmesh-admin user add alice --role admin
+docker compose run --rm toolmesh-admin apikey add ci-bot --plan pro
+```
+
+The first asks for the password. The second makes a new key and prints it once; the file has only its hash. `user set-password`, `user remove` and `apikey remove` do the rest. The result reads like this:
 
 ```yaml
+# config/users.yaml
 users:
   - username: alice
     password_hash: "$2a$10$..."
-    company: example
-    plan: pro
     roles: [admin]
-```
 
-```bash
-htpasswd -nbBC 10 "" "my-password" | cut -d: -f2
-```
-
-A change to `users.yaml` or `apikeys.yaml` takes effect within about ten seconds, without a restart: a removed user or key stops working with the next request, and a new password ends the sessions issued for the old one. A file that does not load is refused and the previous one stays in force ([Changing Users and API Keys](docs/configuration.md#changing-users-and-api-keys)).
-
-Add API keys in `config/apikeys.yaml`, each named by the SHA-256 of the key:
-
-```yaml
+# config/apikeys.yaml
 keys:
   - key_sha256: "<SHA-256 of the key, 64 hex characters>"
     user_id: ci-bot
-    company_id: example
     plan: pro
-    roles: [tool-executor]
 ```
 
-```bash
-KEY="tm_$(openssl rand -hex 32)"
-printf '%s' "$KEY" | sha256sum | cut -d' ' -f1
-```
+The commands keep the comments and the order of a file you wrote yourself, check the result as `toolmesh check` does before they write it, and take everything as flags, so that scripts can use them. The service `toolmesh-admin` is the only one that can write to `config/`; the server cannot. See [Commands that change the configuration](docs/configuration.md#commands-that-change-the-configuration).
+
+A change to `users.yaml` or `apikeys.yaml` takes effect within about ten seconds, without a restart: a removed user or key stops working with the next request, and a new password ends the sessions issued for the old one. A file that does not load is refused and the previous one stays in force ([Changing Users and API Keys](docs/configuration.md#changing-users-and-api-keys)).
 
 Each key maps to its own identity, whose plan and roles flow into authorization. Entries with a bcrypt `key_hash` from earlier versions keep working. Failed logins are throttled per account and per address, and a request without a valid credential gets a `401` that starts the OAuth flow in MCP clients. See [docs/configuration.md](docs/configuration.md#api-keys) for keys, [login throttling](docs/configuration.md#login-throttling), [unauthenticated requests](docs/configuration.md#unauthenticated-requests) and [client registration](docs/configuration.md#client-registration).
 

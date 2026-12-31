@@ -291,7 +291,13 @@ keys:
     caller_id: my-agent
 ```
 
-Generate a key and the value for `key_sha256`:
+This command makes a key, prints it once and adds its entry (see [Commands that change the configuration](#commands-that-change-the-configuration)):
+
+```bash
+docker compose run --rm toolmesh-admin apikey add my-agent --plan pro --caller-id my-agent
+```
+
+By hand, generate a key and the value for `key_sha256`:
 
 ```bash
 KEY="tm_$(openssl rand -hex 32)"
@@ -313,6 +319,8 @@ Without an `apikeys.yaml`, the single key in `TOOLMESH_API_KEY` applies. It is c
 A bearer credential is checked in this order: the lookup table of the API keys (or the single `TOOLMESH_API_KEY`), then the access tokens in the token store, and only then, by bcrypt comparison, the `key_hash`-only entries that have not been seen yet. A valid access token therefore never costs a bcrypt comparison, and an API key does not depend on the token store being reachable.
 
 ## Changing Users and API Keys
+
+`toolmesh user` and `toolmesh apikey` change the two files, see [Commands that change the configuration](#commands-that-change-the-configuration). An editor does as well. The `password_hash` of a user is a bcrypt hash of the password; by hand it comes from a tool such as `htpasswd -nBC 10 ""`, which asks for the password (leave out the colon in front of its output).
 
 ToolMesh reads `users.yaml` and `apikeys.yaml` every 5 seconds and puts a change in force once two reads in a row find the same content, without a restart. A change therefore takes effect 5 to 10 seconds after the file is saved, and a file in the middle of being written is not taken.
 
@@ -351,7 +359,7 @@ If the request carried a bearer credential that was rejected, for example an exp
 |----------|---------|-------------|
 | `TOOLMESH_BCRYPT_MAX_CONCURRENT` | half of the CPUs available to the process, at least `1` | How many bcrypt comparisons may run at the same time, across the whole process. Must be a positive integer; anything else stops the server at startup. |
 
-bcrypt is slow on purpose: one comparison keeps one CPU core busy for tens of milliseconds, and longer at a higher cost. Two kinds of request ask for one:
+bcrypt is slow on purpose: one comparison keeps one CPU core busy for tens of milliseconds, and twice as long with each step of the cost. A hash with a cost above 18, which takes some ten seconds, counts as a typing mistake: it is not used, and reported at startup like any other broken hash. Two kinds of request ask for one:
 
 - a password login with `users.yaml`, for an unknown username as well, which is compared against a dummy hash so that it takes as long as a wrong password;
 - a bearer credential that has to be compared against `key_hash`-only API key entries (see [API Keys](#api-keys)).
@@ -3091,6 +3099,62 @@ LOG_LEVEL=error          # keep stdout quiet but for the audit lines, debug goes
 ```
 
 The `./data` directory is typically volume-mounted to the host, so the debug file is directly accessible without `docker cp`.
+
+## Commands that change the configuration
+
+These commands write `users.yaml`, `apikeys.yaml` and `backends.yaml`, so that nobody has to compute a hash or indent an entry:
+
+| Command | What it does |
+|---------|--------------|
+| `toolmesh init` | Sets up a new installation: a login and a first API |
+| `toolmesh user add <name>` | Adds a user and asks for the password. `--role`, `--plan` and `--company` say what the [authorization](#authorization) goes by |
+| `toolmesh user set-password <name>` | Gives a user another password, which ends the sessions signed in with the old one |
+| `toolmesh user remove <name>` | Removes a user. API keys with the same `user_id` go on working; the command says so |
+| `toolmesh apikey add <user_id>` | Makes a new API key, prints it on stdout, once, and stores its SHA-256. Takes `--caller-id` as well |
+| `toolmesh apikey remove <user_id>` | Removes a key. When the `user_id` has several, `--sha256` with the beginning of its hash or `--caller-id` says which one |
+| `toolmesh backend add <name>` | Adds a REST API whose DADL file is in the DADL directory: `<name>.dadl`, or the one `--dadl` names. `--url` sets the address of the API. The command names the credentials the API needs; it neither asks for their values nor writes them |
+
+`toolmesh <command> --help` lists the flags. Users who sign in by a [credential of their own](#credentials-of-users), SSH backends, MCP servers and all other settings of an entry stay a matter for the editor.
+
+**With Compose.** The `toolmesh` service mounts `./config` read-only, so that a server under attack cannot give itself a user. The commands run in a service of their own, `toolmesh-admin`:
+
+```bash
+docker compose run --rm toolmesh-admin user add alice --role admin
+```
+
+It can write to `./config`, and in exchange has no network, no published port and none of the secrets in `.env`: its entry passes on where the files are and what the authorization goes by, and nothing else. It belongs to the profile `admin`, so `docker compose up` leaves it alone, and `run` starts it for one command and removes it. When your `docker-compose.yml` is older than the service, copy it from the [shipped file](../docker-compose.yml). Mounts of your own for the configuration or the DADL files, in a `docker-compose.override.yml` for example, have to be there for both services, and so does a locally built image. Installations whose configuration is generated or read-only on the host as well take the output of `--dry-run`.
+
+**In scripts and for agents.** At a terminal, a command asks for what is missing: the password, the address of an API whose DADL file names none, and with `init` the login and the API. Everywhere else it asks nothing. What is missing is then an error that names the flag, before anything is written, and the password comes on stdin with `--password-stdin`:
+
+```bash
+printf '%s' "$PASSWORD" | docker compose run --rm -T toolmesh-admin user add alice --role admin --password-stdin
+KEY=$(docker compose run --rm -T toolmesh-admin apikey add ci-bot --plan pro)
+```
+
+There is no flag for the password, since arguments show in the list of processes and in the history of the shell. Only what a script reads goes to stdout, that is the new key and the file of `--dry-run`; everything else goes to stderr. The exit codes are `0` for done, `1` for not done and `2` for wrong usage.
+
+**What happens to the file.**
+
+- Comments, the order of the entries, blank lines and every other entry stay as they are, and so do the owner and the mode of the file. A file that does not exist yet is created with the owner of its directory, `users.yaml` and `apikeys.yaml` readable by that owner only.
+- A comment inside an entry goes with the entry. One above it stays, since it can be about more, and the command says in which line. An entry below it that is commented out stays as well, with the comments between the two.
+- The file is replaced in one step. ToolMesh and everybody else read the old file or the new one, never a part. When somebody else saves the file while the command runs, the command writes nothing and says so. The same holds for commands that run at the same time: run them one after the other, or again when one says that the file was changed.
+- A link is followed within its directory only. When `users.yaml` is a link to somewhere else, run the command with `TOOLMESH_USERS_CONFIG` set to the file itself; the other files have such a setting too.
+- Before it writes, the command checks the configuration with the change as [`toolmesh check`](#checking-the-configuration-toolmesh-check) does. An error the change would bring into the file, or a DADL file that does not load, stops it. What else is new, such as a grant in `authz.yaml` for a user who is gone, it reports. Mistakes from before do not stop it. When a running ToolMesh refuses the file because of one, such as a user listed twice, the command says that the change is not in force; the exit code is `0`, since the file is written.
+- An entry that is written in a way the command cannot change without touching something else, such as a list in brackets with entries in it, is refused and stays as it is. Edit it by hand then.
+- The hash of a new password has the bcrypt cost that is the most common one in the file, at least 10 and at most 14.
+- `--dry-run` runs the same checks, prints the complete new file on stdout and writes nothing. It holds the password hashes of all users. The key of `apikey add --dry-run` is thrown away.
+
+A running ToolMesh puts a changed `users.yaml` or `apikeys.yaml` in force [within 10 seconds](#changing-users-and-api-keys) and a changed `backends.yaml` [within 5](#backend-configuration), without a restart. A new credential in `.env` takes `docker compose up -d`.
+
+**A first login changes who can sign in.** `TOOLMESH_AUTH_PASSWORD` counts only while there is no `users.yaml`, and `TOOLMESH_API_KEY` only while there is no `apikeys.yaml`. The command that creates one of these files says so.
+
+**A new installation.** `toolmesh init` asks for the first API, suggesting the Hacker News one that ships with ToolMesh and needs no key, and for the kind of login: an API key for Claude Code and scripts, a password for clients that open a browser. It then does what `backend add` and `apikey add` or `user add` do, for a user `owner` with the role `admin` and the plan `pro`, and ends with the commands that start ToolMesh and connect Claude Code. A login or an API that is there already stays, so the command can be repeated. Without a terminal it takes the answers as flags:
+
+```bash
+cp .env.example .env
+docker compose run --rm -T toolmesh-admin init --login api-key --backend hackernews
+docker compose up -d
+```
 
 ## Checking the Configuration (`toolmesh check`)
 

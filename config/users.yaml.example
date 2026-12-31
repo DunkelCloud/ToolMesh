@@ -1,6 +1,10 @@
-# Read when ToolMesh starts: restart it after a change. A changed password
-# signs in only after the restart, and only then do the sessions issued for
-# the old password end. See docs/configuration.md ("Tokens").
+# Users who sign in with a password. The commands write this file:
+#   docker compose run --rm toolmesh-admin user add alice --role admin
+#   docker compose run --rm toolmesh-admin user set-password alice
+#   docker compose run --rm toolmesh-admin user remove alice
+# A change takes effect within 10 seconds, without a restart; a new password
+# ends the sessions issued for the old one. See docs/configuration.md
+# ("Changing Users and API Keys").
 users:
   - username: admin
     password_hash: "$2a$10$..."  # generate with: htpasswd -nbBC 10 "" "my-password" | cut -d: -f2

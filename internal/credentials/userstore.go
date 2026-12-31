@@ -34,6 +34,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/DunkelCloud/ToolMesh/internal/atomicfile"
 )
 
 // UserSlot names one credential of one user: whose it is, the backends.yaml
@@ -460,47 +462,11 @@ func (s *FileUserStore) save() error {
 	if err != nil {
 		return fmt.Errorf("encode user credentials: %w", err)
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(s.path), userFileName+".*.tmp")
-	if err != nil {
+	// Written in one step, and readable by its owner only.
+	if err := atomicfile.Write(s.path, data, atomicfile.Hooks{}); err != nil {
 		return fmt.Errorf("write user credentials: %w", err)
 	}
-	// CreateTemp makes the file readable and writable by its owner only.
-	tmpName := tmp.Name()
-	cleanup := func() { _ = os.Remove(tmpName) }
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return fmt.Errorf("write user credentials: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return fmt.Errorf("write user credentials: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		cleanup()
-		return fmt.Errorf("write user credentials: %w", err)
-	}
-	if err := os.Rename(tmpName, s.path); err != nil {
-		cleanup()
-		return fmt.Errorf("write user credentials: %w", err)
-	}
-	syncDir(filepath.Dir(s.path))
 	return nil
-}
-
-// syncDir asks the operating system to write the directory itself to disk,
-// so that a rename in it holds through a power loss. Without it the file
-// can be the earlier one after a crash, which for a value an API has
-// replaced is one that no longer works. Not every system can do this for a
-// directory; the file is in place either way, so a failure changes nothing.
-func syncDir(dir string) {
-	d, err := os.Open(dir) //nolint:gosec // the data directory of the store
-	if err != nil {
-		return
-	}
-	_ = d.Sync()
-	_ = d.Close()
 }
 
 // checkSlot refuses a slot with an empty or oversized part or an account

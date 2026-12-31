@@ -200,19 +200,24 @@ func (r checkReport) writeJSON(w io.Writer) error {
 	return enc.Encode(r)
 }
 
-// writeText writes a line per finding, in the form editors and terminals
-// recognize a place in a file by, and a summary.
+// line returns the finding in the form editors and terminals recognize a
+// place in a file by.
+func (f finding) line() string {
+	place := f.File
+	switch {
+	case place == "":
+		place = "environment"
+	case f.Line > 0:
+		place += ":" + strconv.Itoa(f.Line)
+	}
+	return fmt.Sprintf("%s: %s: %s [%s]", place, f.Severity, f.Message, f.Code)
+}
+
+// writeText writes a line per finding and a summary.
 func (r checkReport) writeText(w io.Writer) error {
 	var b strings.Builder
 	for _, f := range r.Findings {
-		place := f.File
-		switch {
-		case place == "":
-			place = "environment"
-		case f.Line > 0:
-			place += ":" + strconv.Itoa(f.Line)
-		}
-		fmt.Fprintf(&b, "%s: %s: %s [%s]\n", place, f.Severity, f.Message, f.Code)
+		b.WriteString(f.line() + "\n")
 	}
 	if len(r.Findings) > 0 {
 		b.WriteByte('\n')

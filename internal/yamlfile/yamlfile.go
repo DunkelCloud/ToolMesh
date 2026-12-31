@@ -173,7 +173,7 @@ func item(node *yaml.Node, position int, kind yaml.Kind) (found *yaml.Node, line
 		return nil, 0
 	}
 	for _, n := range node.Content {
-		if v := resolve(n); v.Kind != kind || v.ShortTag() == "!!null" {
+		if v := resolve(n); v.Kind != kind || v.ShortTag() == tagNull {
 			continue
 		}
 		if position == 0 {
@@ -317,17 +317,17 @@ func explain(text string) error {
 // kindOfTag names what a YAML tag stands for.
 func kindOfTag(tag string) string {
 	switch tag {
-	case "!!str":
+	case tagText:
 		return kindText
 	case "!!int", "!!float":
 		return kindNumber
 	case "!!bool":
 		return kindBool
-	case "!!seq":
+	case tagList:
 		return kindList
-	case "!!map":
+	case tagMapping:
 		return kindMapping
-	case "!!null":
+	case tagNull:
 		return "empty"
 	}
 	return "of another kind"
@@ -358,4 +358,13 @@ const (
 	kindBool    = "true or false"
 	kindList    = "a list"
 	kindMapping = "a mapping of keys"
+)
+
+// The tags of YAML that the functions here tell apart or write.
+const (
+	tagNull    = "!!null"
+	tagText    = "!!str"
+	tagList    = "!!seq"
+	tagMapping = "!!map"
+	tagMerge   = "!!merge"
 )

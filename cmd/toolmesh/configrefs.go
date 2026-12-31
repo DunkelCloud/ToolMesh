@@ -195,6 +195,7 @@ func (c *configCheck) checkUsers(ids *identities) (exists bool) {
 			line = index.Line("users", p.Index)
 		}
 		c.doubt(path, line, p.Text+" ("+usersFileDoubtful+")")
+		c.notReloaded[path] = true
 	}
 	var file auth.UsersConfig
 	_ = yaml.Unmarshal(data, &file) // the store was built from the same data
@@ -240,6 +241,7 @@ func (c *configCheck) checkAPIKeys(ids *identities) (exists bool) {
 	}
 	for _, p := range store.EntryProblems() {
 		c.doubt(path, 0, p.Text+" ("+apiKeysFileDoubtful+")")
+		c.notReloaded[path] = true
 	}
 	var file auth.APIKeysConfig
 	_ = yaml.Unmarshal(data, &file) // the store was built from the same data

@@ -49,8 +49,7 @@ import (
 // and starts no MCP server; a credential command runs, as at a start.
 type configCheck struct {
 	cfg *config.Config
-	// instead holds contents that are checked in the place of files, by path.
-	instead map[string][]byte
+	checkInput
 	// secrets are the secrets ToolMesh knows and the parts of addresses that
 	// can hold one, for all of the report.
 	secrets secretMask
@@ -69,20 +68,35 @@ type configCheck struct {
 	usersUnknown bool
 	// entries are the entries of backends.yaml that were looked at.
 	entries []*entryCheck
+	// notReloaded holds the files a running server refuses to put in force,
+	// although it starts with them.
+	notReloaded map[string]bool
+}
+
+// checkInput is what a check can use other than the server does.
+type checkInput struct {
+	// instead holds contents that are checked in the place of files, by path.
+	// The files do not have to exist.
+	instead map[string][]byte
+	// openStore opens the credential store, openCredentialStore when it is
+	// nil.
+	openStore func(*config.Config) (credentials.CredentialStore, error)
 }
 
 // checkConfiguration checks the configuration the environment describes.
 func checkConfiguration(ctx context.Context) checkReport {
-	_, rep := checkConfigurationWith(ctx, nil)
+	_, rep := checkConfigurationWith(ctx, checkInput{})
 	return rep
 }
 
-// checkConfigurationWith is checkConfiguration with the contents of instead,
-// by path, in the place of the files there, which do not have to exist. It
-// also returns what the report was made from.
-func checkConfigurationWith(ctx context.Context, instead map[string][]byte) (*configCheck, checkReport) {
+// checkConfigurationWith is checkConfiguration with another input. It also
+// returns what the report was made from.
+func checkConfigurationWith(ctx context.Context, in checkInput) (*configCheck, checkReport) {
 	cfg, errs, warnings := config.Check()
-	c := &configCheck{cfg: cfg, instead: instead, secrets: secretMask{known: map[string]bool{}}, misplaced: secretMask{known: map[string]bool{}}}
+	c := &configCheck{
+		cfg: cfg, checkInput: in, notReloaded: map[string]bool{},
+		secrets: secretMask{known: map[string]bool{}}, misplaced: secretMask{known: map[string]bool{}},
+	}
 	for _, err := range errs {
 		c.setting(severityError, codeSettingInvalid, err.Error())
 	}
@@ -270,7 +284,14 @@ func (c *configCheck) problem(file string, line int, code string, err error) {
 // checkCredentialStore opens the credential store as the server does. When
 // that fails, the environment takes its place for the rest of the check.
 func (c *configCheck) checkCredentialStore() {
-	store, _, err := openCredentialStore(c.cfg)
+	open := c.openStore
+	if open == nil {
+		open = func(cfg *config.Config) (credentials.CredentialStore, error) {
+			store, _, err := openCredentialStore(cfg)
+			return store, err
+		}
+	}
+	store, err := open(c.cfg)
 	if err != nil {
 		c.setting(severityError, codeCredentialStore, "the credential store cannot be used, and ToolMesh does not start without it (CREDENTIAL_STORE, TOOLMESH_CREDENTIAL_COMMAND): "+err.Error())
 		c.secretsUnknown = true

@@ -43,31 +43,40 @@ const (
 
 const flagPasswordStdin = "password-stdin"
 
-// openList reads a file with entries into file.
-func openList(path string, file any) (*configFile, error) {
+// readUsers and readKeys return the entries of a file as the server reads
+// them.
+func readUsers(data []byte) ([]auth.UserEntry, error) {
+	var file auth.UsersConfig
+	err := yaml.Unmarshal(data, &file)
+	return file.Users, err
+}
+
+func readKeys(data []byte) ([]auth.APIKeyEntry, error) {
+	var file auth.APIKeysConfig
+	err := yaml.Unmarshal(data, &file)
+	return file.Keys, err
+}
+
+// openEntries opens a file and reads its entries.
+func openEntries[T any](path string, read func([]byte) ([]T, error)) (*configFile, []T, error) {
 	f, err := openConfigFile(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if err := yaml.Unmarshal(f.data, file); err != nil {
+	entries, err := read(f.data)
+	if err != nil {
 		p := yamlfile.Explain(err)[0]
-		return nil, fmt.Errorf("%s has an error that needs to be corrected first, in line %d: %w", path, p.Line, p.Err)
+		return nil, nil, fmt.Errorf("%s has an error that needs to be corrected first, in line %d: %w", path, p.Line, p.Err)
 	}
-	return f, nil
+	return f, entries, nil
 }
 
-// openUsers reads users.yaml.
 func (a *admin) openUsers() (*configFile, []auth.UserEntry, error) {
-	var file auth.UsersConfig
-	f, err := openList(a.cfg.UsersConfigPath, &file)
-	return f, file.Users, err
+	return openEntries(a.cfg.UsersConfigPath, readUsers)
 }
 
-// openKeys reads apikeys.yaml.
 func (a *admin) openKeys() (*configFile, []auth.APIKeyEntry, error) {
-	var file auth.APIKeysConfig
-	f, err := openList(a.cfg.APIKeysConfigPath, &file)
-	return f, file.Keys, err
+	return openEntries(a.cfg.APIKeysConfigPath, readKeys)
 }
 
 // fields returns what a user and an API key have in common, those fields that
@@ -98,41 +107,51 @@ func (a *admin) userAdd(args []string) (err error) {
 	if err := who.check(); err != nil {
 		return err
 	}
-	return a.addUser(who, *fromStdin)
-}
-
-// addUser adds a user, whose password it reads.
-func (a *admin) addUser(who caller, fromStdin bool) error {
-	f, users, err := a.openUsers()
+	e, err := a.newUser(who, *fromStdin)
 	if err != nil {
 		return err
 	}
+	return a.apply(e)
+}
+
+// newUser prepares the entry of a new user, whose password it reads.
+func (a *admin) newUser(who caller, fromStdin bool) (*edit, error) {
+	f, users, err := a.openUsers()
+	if err != nil {
+		return nil, err
+	}
 	if slices.ContainsFunc(users, func(u auth.UserEntry) bool { return u.Username == who.id }) {
-		return fmt.Errorf("the user %q is in %s already; toolmesh user set-password gives it a new password", who.id, f.path)
+		return nil, fmt.Errorf("the user %q is in %s already; toolmesh user set-password gives it a new password", who.id, f.path)
 	}
 	password, err := a.password(fromStdin, who.id)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	hash, err := auth.HashPassword(password, users)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	data, err := yamlfile.AppendItem(f.data, listUsers, append([]yamlfile.Field{
 		{Key: keyUsername, Value: who.id},
 		{Key: keyPasswordHash, Value: yamlfile.Quoted(hash)},
 	}, who.fields(keyCompany)...))
 	if err != nil {
-		return fmt.Errorf("%s: %w", f.path, err)
+		return nil, fmt.Errorf("%s: %w", f.path, err)
 	}
-	if _, err := a.write(f, data, modeSecretFile, "", fmt.Sprintf("The user %q is in %s. %s", who.id, f.path, inForce)); err != nil {
-		return err
+	added := auth.UserEntry{Username: who.id, PasswordHash: hash, Company: who.company, Plan: who.plan, Roles: who.roles}
+	if err := sameEntries(f, data, readUsers, append(slices.Clone(users), added)); err != nil {
+		return nil, err
 	}
-	if f.info == nil {
-		a.sayf("%s is new, and with it only its users sign in with a password: TOOLMESH_AUTH_PASSWORD no longer does.", f.path)
-	}
-	a.noteUncovered(who)
-	return nil
+	return &edit{
+		file: f, data: data, mode: modeSecretFile, done: fmt.Sprintf("The user %q is in %s.", who.id, f.path), inForce: inForce,
+		after: func(checkedChange) error {
+			if f.info == nil && !a.dryRun {
+				a.sayf("%s is new, and with it only its users sign in with a password: TOOLMESH_AUTH_PASSWORD no longer does.", f.path)
+			}
+			a.noteUncovered(who)
+			return nil
+		},
+	}, nil
 }
 
 // userSetPassword runs "toolmesh user set-password".
@@ -155,8 +174,7 @@ func (a *admin) userSetPassword(args []string) error {
 	if err != nil {
 		return err
 	}
-	others := slices.Delete(slices.Clone(users), at, at+1)
-	hash, err := auth.HashPassword(password, others)
+	hash, err := auth.HashPassword(password, slices.Delete(slices.Clone(users), at, at+1))
 	if err != nil {
 		return err
 	}
@@ -164,8 +182,15 @@ func (a *admin) userSetPassword(args []string) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", f.path, err)
 	}
-	_, err = a.write(f, data, modeSecretFile, "", fmt.Sprintf("The user %q has a new password in %s. %s It ends the sessions signed in with the old one.", name, f.path, inForce))
-	return err
+	want := slices.Clone(users)
+	want[at].PasswordHash = hash
+	if err := sameEntries(f, data, readUsers, want); err != nil {
+		return err
+	}
+	return a.apply(&edit{
+		file: f, data: data, mode: modeSecretFile, done: fmt.Sprintf("The user %q has a new password in %s.", name, f.path),
+		inForce: inForce + " It ends the sessions signed in with the old one.",
+	})
 }
 
 // userRemove runs "toolmesh user remove".
@@ -186,16 +211,21 @@ func (a *admin) userRemove(args []string) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", f.path, err)
 	}
-	if _, err := a.write(f, data, modeSecretFile, "", fmt.Sprintf("The user %q is no longer in %s. %s", name, f.path, inForce)); err != nil {
+	if err := sameEntries(f, data, readUsers, slices.Delete(slices.Clone(users), at, at+1)); err != nil {
 		return err
 	}
-	a.noteComment(f, comment)
-	if _, keys, err := a.openKeys(); err != nil {
-		a.sayf("Whether %q still has API keys is not known: %v", name, err)
-	} else if n := len(keysOf(keys, name, "", "")); n > 0 {
-		a.sayf("%s still has %s of %q, which go on working: toolmesh apikey remove takes them out.", a.cfg.APIKeysConfigPath, counted(n, "API key"), name)
-	}
-	return nil
+	return a.apply(&edit{
+		file: f, data: data, mode: modeSecretFile, done: fmt.Sprintf("The user %q is no longer in %s.", name, f.path), inForce: inForce,
+		after: func(checkedChange) error {
+			a.noteComment(f, comment)
+			if _, keys, err := a.openKeys(); err != nil {
+				a.sayf("Whether %q still has API keys is not known: %v", name, err)
+			} else if n := len(keysOf(keys, name, "", "")); n > 0 {
+				a.sayf("%s still has %s of %q, which go on working: toolmesh apikey remove takes them out.", a.cfg.APIKeysConfigPath, counted(n, "API key"), name)
+			}
+			return nil
+		},
+	})
 }
 
 // findUser returns the position of a user. Of several entries with one name
@@ -219,7 +249,7 @@ func findUser(f *configFile, users []auth.UserEntry, name string) (int, error) {
 
 // noteComment points to a comment that stood above an entry that is gone.
 func (a *admin) noteComment(f *configFile, line int) {
-	if line > 0 {
+	if line > 0 && !a.dryRun {
 		a.sayf("The comment above the entry is still there, in line %d of %s.", line, f.path)
 	}
 }
@@ -241,18 +271,23 @@ func (a *admin) apikeyAdd(args []string) (err error) {
 			return err
 		}
 	}
-	return a.addKey(who, *callerID)
-}
-
-// addKey adds a new API key and prints it.
-func (a *admin) addKey(who caller, callerID string) error {
-	f, _, err := a.openKeys()
+	e, err := a.newKey(who, *callerID)
 	if err != nil {
 		return err
 	}
+	return a.apply(e)
+}
+
+// newKey prepares the entry of a new API key, which is printed once the entry
+// is written.
+func (a *admin) newKey(who caller, callerID string) (*edit, error) {
+	f, keys, err := a.openKeys()
+	if err != nil {
+		return nil, err
+	}
 	key, sum, err := auth.NewAPIKey()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	fields := append([]yamlfile.Field{
 		{Key: keyKeySHA256, Value: yamlfile.Quoted(sum)},
@@ -263,26 +298,30 @@ func (a *admin) addKey(who caller, callerID string) error {
 	}
 	data, err := yamlfile.AppendItem(f.data, listKeys, fields)
 	if err != nil {
-		return fmt.Errorf("%s: %w", f.path, err)
+		return nil, fmt.Errorf("%s: %w", f.path, err)
 	}
-	if _, err := a.write(f, data, modeSecretFile, "", fmt.Sprintf("A new API key of %q is in %s. %s", who.id, f.path, inForce)); err != nil {
-		return err
+	added := auth.APIKeyEntry{KeySHA256: sum, UserID: who.id, CompanyID: who.company, Plan: who.plan, Roles: who.roles, CallerID: callerID}
+	if err := sameEntries(f, data, readKeys, append(slices.Clone(keys), added)); err != nil {
+		return nil, err
 	}
-	if a.dryRun {
-		a.sayf("The key of this run was thrown away: the entry above fits none.")
-	}
-	if f.info == nil {
-		a.sayf("%s is new, and with it only its keys are accepted: TOOLMESH_API_KEY no longer is.", f.path)
-	}
-	a.noteUncovered(who)
-	if a.dryRun {
-		return nil
-	}
-	a.sayf("This is the key. It is shown this once, the file has only its SHA-256:")
-	if _, err := fmt.Fprintln(a.stdout, key); err != nil {
-		return fmt.Errorf("the key was not printed (%w), and nobody knows it: remove its entry with toolmesh apikey remove %s --sha256 %s", err, strconv.Quote(who.id), sum[:sumPrefix])
-	}
-	return nil
+	return &edit{
+		file: f, data: data, mode: modeSecretFile, done: fmt.Sprintf("A new API key of %q is in %s.", who.id, f.path), inForce: inForce,
+		after: func(checkedChange) error {
+			if f.info == nil && !a.dryRun {
+				a.sayf("%s is new, and with it only its keys are accepted: TOOLMESH_API_KEY no longer is.", f.path)
+			}
+			a.noteUncovered(who)
+			if a.dryRun {
+				a.sayf("The key of this run was thrown away: the new entry above fits none.")
+				return nil
+			}
+			a.sayf("This is the key. It is shown this once, the file has only its SHA-256:")
+			if _, err := fmt.Fprintln(a.stdout, key); err != nil {
+				return fmt.Errorf("the key was not printed (%w), and nobody knows it: remove its entry with toolmesh apikey remove %s --sha256 %s", err, strconv.Quote(who.id), sum[:sumPrefix])
+			}
+			return nil
+		},
+	}, nil
 }
 
 // sumPrefix is how much of a key_sha256 a message shows: enough to tell the
@@ -319,11 +358,17 @@ func (a *admin) apikeyRemove(args []string) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", f.path, err)
 	}
-	if _, err := a.write(f, data, modeSecretFile, "", fmt.Sprintf("The API key of %q is no longer in %s (it was %s). %s", user, f.path, describeKey(keys, found[0]), inForce)); err != nil {
+	if err := sameEntries(f, data, readKeys, slices.Delete(slices.Clone(keys), found[0], found[0]+1)); err != nil {
 		return err
 	}
-	a.noteComment(f, comment)
-	return nil
+	return a.apply(&edit{
+		file: f, data: data, mode: modeSecretFile, inForce: inForce,
+		done: fmt.Sprintf("The API key of %q is no longer in %s (it was %s).", user, f.path, describeKey(keys, found[0])),
+		after: func(checkedChange) error {
+			a.noteComment(f, comment)
+			return nil
+		},
+	})
 }
 
 // keysOf returns the positions of the keys of a user, those of them whose

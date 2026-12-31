@@ -51,6 +51,10 @@ func TestHashPassword(t *testing.T) {
 			t.Errorf("%s: %v", tt.name, err)
 		}
 	}
+	mistyped := []UserEntry{{PasswordHash: "$2a$31$" + strings.Repeat("a", 53)}}
+	if cost := newHashCost(mistyped); cost != maxNewHashCost {
+		t.Errorf("next to a hash with the cost 31, the cost is %d", cost)
+	}
 	if _, err := HashPassword(strings.Repeat("x", 73), nil); err == nil || !strings.Contains(err.Error(), "72 bytes") {
 		t.Errorf("73 bytes: %v", err)
 	}

@@ -3122,9 +3122,9 @@ These commands write `users.yaml`, `apikeys.yaml` and `backends.yaml`, so that n
 docker compose run --rm toolmesh-admin user add alice --role admin
 ```
 
-It can write to `./config`, and in exchange has no network, no published port and no variable of `.env` except the paths of the files and `TOOLMESH_AUTHZ_PRESET`. It belongs to the profile `admin`, so `docker compose up` leaves it alone, and `run` starts it for one command and removes it. When your `docker-compose.yml` is older than the service, copy it from the [shipped file](../docker-compose.yml). Mounts of your own for the configuration or the DADL files, in a `docker-compose.override.yml` for example, have to be there for both services, and so does a locally built image. Installations whose configuration is generated or read-only on the host as well take the output of `--dry-run`.
+It can write to `./config`, and in exchange has no network, no published port and none of the secrets in `.env`: its entry passes on where the files are and what the authorization goes by, and nothing else. It belongs to the profile `admin`, so `docker compose up` leaves it alone, and `run` starts it for one command and removes it. When your `docker-compose.yml` is older than the service, copy it from the [shipped file](../docker-compose.yml). Mounts of your own for the configuration or the DADL files, in a `docker-compose.override.yml` for example, have to be there for both services, and so does a locally built image. Installations whose configuration is generated or read-only on the host as well take the output of `--dry-run`.
 
-**In scripts and for agents.** At a terminal, a command asks for what is missing: the password, the address of an API whose DADL file names none, and with `init` the login and the API. Everywhere else it asks nothing. What is missing is then an error that names the flag, and the password comes on stdin with `--password-stdin`:
+**In scripts and for agents.** At a terminal, a command asks for what is missing: the password, the address of an API whose DADL file names none, and with `init` the login and the API. Everywhere else it asks nothing. What is missing is then an error that names the flag, before anything is written, and the password comes on stdin with `--password-stdin`:
 
 ```bash
 printf '%s' "$PASSWORD" | docker compose run --rm -T toolmesh-admin user add alice --role admin --password-stdin
@@ -3136,10 +3136,12 @@ There is no flag for the password, since arguments show in the list of processes
 **What happens to the file.**
 
 - Comments, the order of the entries, blank lines and every other entry stay as they are, and so do the owner and the mode of the file. A file that does not exist yet is created with the owner of its directory, `users.yaml` and `apikeys.yaml` readable by that owner only.
-- A comment inside an entry goes with the entry. One above it stays, since it can be about more, and the command says in which line.
-- The file is replaced in one step. ToolMesh and everybody else read the old file or the new one, never a part. When somebody else saves the file while the command runs, the command writes nothing and says so.
-- Before it writes, the command checks the configuration with the change as [`toolmesh check`](#checking-the-configuration-toolmesh-check) does. An error the change would bring into the file, or a DADL file that does not load, stops it. What else is new, such as a grant in `authz.yaml` for a user who is gone, it reports. Errors from before do not stop it.
+- A comment inside an entry goes with the entry. One above it stays, since it can be about more, and the command says in which line. An entry below it that is commented out stays as well.
+- The file is replaced in one step. ToolMesh and everybody else read the old file or the new one, never a part. When somebody else saves the file while the command runs, the command writes nothing and says so. The same holds for commands that run at the same time: run them one after the other, or again when one says that the file was changed.
+- A link is followed within its directory only. When `users.yaml` is a link to somewhere else, run the command with `TOOLMESH_USERS_CONFIG` set to the file itself; the other files have such a setting too.
+- Before it writes, the command checks the configuration with the change as [`toolmesh check`](#checking-the-configuration-toolmesh-check) does. An error the change would bring into the file, or a DADL file that does not load, stops it. What else is new, such as a grant in `authz.yaml` for a user who is gone, it reports. Mistakes from before do not stop it. When a running ToolMesh refuses the file because of one, such as a user listed twice, the command says that the change is not in force; the exit code is `0`, since the file is written.
 - An entry that is written in a way the command cannot change without touching something else, such as a list in brackets with entries in it, is refused and stays as it is. Edit it by hand then.
+- The hash of a new password has the bcrypt cost of the other ones in the file, at least 10 and at most 14.
 - `--dry-run` runs the same checks, prints the complete new file on stdout and writes nothing. It holds the password hashes of all users. The key of `apikey add --dry-run` is thrown away.
 
 A running ToolMesh puts a changed `users.yaml` or `apikeys.yaml` in force [within 10 seconds](#changing-users-and-api-keys) and a changed `backends.yaml` [within 5](#backend-configuration), without a restart. A new credential in `.env` takes `docker compose up -d`.

@@ -112,6 +112,7 @@ func TestInit(t *testing.T) {
 }
 
 func TestInit_Refused(t *testing.T) {
+	password := []string{argLogin, loginPassword, argBackend, adminHackerNs}
 	tests := []struct {
 		name    string
 		answers []string
@@ -119,6 +120,11 @@ func TestInit_Refused(t *testing.T) {
 		code    int
 		say     string
 	}{
+		{"nobody to ask for the password", nil, password, adminUsage, argPassStdin},
+		{"no password on stdin", nil, append(slices.Clone(password), argPassStdin), adminFailed, "the password is empty"},
+		{"different passwords", []string{adminPassword, adminMistyped}, password, adminFailed, "the two passwords differ"},
+		{"a long password", []string{strings.Repeat("x", 73), strings.Repeat("x", 73)}, password, adminFailed, "longer than 72 bytes"},
+		{"an address that is none", nil, []string{argLogin, loginAPIKey, argBackend, adminHackerNs, argURL, "example"}, adminUsage, adminNoURL},
 		{"nobody to ask", nil, nil, adminUsage, "--backend hackernews"},
 		{"nobody to ask for the login", nil, []string{argBackend, adminHackerNs}, adminUsage, "--login api-key or --login password"},
 		{"an argument", nil, []string{adminItems}, adminUsage, "it takes flags only"},

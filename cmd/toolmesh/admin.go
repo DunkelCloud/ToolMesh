@@ -21,9 +21,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"unicode"
 	"unicode/utf8"
 
@@ -51,8 +53,8 @@ Changes the users in users.yaml, who sign in with a password.
   --plan P          the plan of the user. With the default authorization, pro
                     may call every tool and free those that only read.
   --company C       the company of the user
-  --password-stdin  read the password from stdin instead of asking for it.
-                    There is no argument for it: other users of the machine
+  --password-stdin  read the password from stdin, as scripts need it. There is
+                    no argument for the password: other users of the machine
                     could read it in the list of processes.
 ` + dryRunUsage
 
@@ -131,6 +133,8 @@ type admin struct {
 	cfg    *config.Config
 	usage  string
 	dryRun bool
+	store  onceStore
+	held   chan os.Signal // signals that wait for the end of the command
 }
 
 // usageError is a mistake in the arguments.
@@ -163,11 +167,12 @@ func runAdmin(name string, args []string, streams commandIO) int {
 // is for "toolmesh check" to say: the command needs the paths only.
 func newAdmin(usage string, streams commandIO) *admin {
 	cfg, _, _ := config.Check()
-	return &admin{commandIO: streams, ctx: context.Background(), cfg: cfg, usage: usage}
+	return &admin{commandIO: streams, ctx: context.Background(), cfg: cfg, usage: usage, held: make(chan os.Signal, 1)}
 }
 
 // report runs a command and says what went wrong.
 func (a *admin) report(name string, run func(*admin) error) int {
+	defer signal.Stop(a.held)
 	err := run(a)
 	var usage usageError
 	switch {
@@ -310,33 +315,45 @@ func checkName(what, name string) error {
 	return nil
 }
 
-// write checks the configuration with the new content of a file and puts it
-// in place, or prints it with --dry-run. done is what the command did, for
-// the person who runs it.
-func (a *admin) write(f *configFile, data []byte, mode os.FileMode, also, done string) (*configCheck, error) {
-	change := checkChange(a.ctx, f.path, data, also)
+// apply checks the configuration with an edit and puts the new file in place,
+// or prints it with --dry-run.
+func (a *admin) apply(e *edit) error {
+	change := a.checkChange(e)
 	if len(change.refused) > 0 {
-		return nil, fmt.Errorf("nothing was written, the change would bring %s:\n%s",
-			counted(len(change.refused), "error"), findingLines(change.refused))
+		return fmt.Errorf("nothing was written to %s, the change would bring %s:\n%s",
+			e.file.path, counted(len(change.refused), "error"), findingLines(change.refused))
 	}
 	if a.dryRun {
-		if _, err := a.stdout.Write(data); err != nil {
-			return nil, fmt.Errorf("print the new file: %w", err)
+		if _, err := a.stdout.Write(e.data); err != nil {
+			return fmt.Errorf("print the new file: %w", err)
 		}
 		a.sayf("Nothing was written (--dry-run).")
 	} else {
-		if err := f.replace(data, mode); err != nil {
-			return nil, err
+		// From here on the command ends by itself in a moment. Interrupted, it
+		// could leave a half-written file behind, or a key nobody has seen.
+		signal.Notify(a.held, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+		if err := e.file.replace(e.data, e.mode); err != nil {
+			return err
 		}
-		a.sayf("%s", done)
+		if change.errors == 0 && !change.notReloaded && e.inForce != "" {
+			a.sayf("%s %s", e.done, e.inForce)
+		} else {
+			a.sayf("%s", e.done)
+		}
 	}
-	if change.broken > 0 {
-		a.sayf("%s has %s from before, and ToolMesh may not load it until they are gone: see toolmesh check.", f.path, counted(change.broken, "error"))
+	switch {
+	case change.errors > 0:
+		a.sayf("With the change, %s has %s from before, and ToolMesh may not load it until they are gone: see toolmesh check.", e.file.path, counted(change.errors, "error"))
+	case change.notReloaded:
+		a.sayf("The change is NOT in force in a ToolMesh that runs: it refuses the file because of a mistake that was there before, and goes on with what it loaded last. Correct what toolmesh check says about %s.", e.file.path)
 	}
 	if len(change.noticed) > 0 {
-		a.sayf("With this change, toolmesh check also reports:\n%s", findingLines(change.noticed))
+		a.sayf("With the change, toolmesh check also reports:\n%s", findingLines(change.noticed))
 	}
-	return change.check, nil
+	if e.after == nil {
+		return nil
+	}
+	return e.after(change)
 }
 
 // findingLines returns the findings as lines, indented.
@@ -351,6 +368,9 @@ func findingLines(findings []finding) string {
 // noteUncovered says so when no grant that is known here covers a caller: the
 // login works then, and every call is refused.
 func (a *admin) noteUncovered(c caller) {
+	if a.cfg.AuthzMode != config.AuthzModeEmbedded {
+		return // the grants are somewhere else, or there are none
+	}
 	file, err := authz.LoadFile(a.cfg.AuthzConfigPath)
 	if err != nil {
 		return // toolmesh check says what is wrong with it
@@ -377,7 +397,7 @@ const maxPasswordInput = 4096
 func (a *admin) password(fromStdin bool, user string) (string, error) {
 	var password string
 	switch {
-	case fromStdin:
+	case fromStdin && a.terminal == nil: // at a terminal, stdin is one, and would show what is typed
 		data, err := io.ReadAll(io.LimitReader(a.stdin, maxPasswordInput+1))
 		if err != nil {
 			return "", fmt.Errorf("read the password from stdin: %w", err)
@@ -406,8 +426,11 @@ func (a *admin) password(fromStdin bool, user string) (string, error) {
 		}
 		password = first
 	}
-	if password == "" {
+	switch {
+	case password == "":
 		return "", errors.New("the password is empty")
+	case !utf8.ValidString(password) || strings.ContainsFunc(password, unicode.IsControl):
+		return "", errors.New("the password has characters that no login page can send")
 	}
 	return password, nil
 }

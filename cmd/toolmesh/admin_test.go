@@ -26,12 +26,16 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/DunkelCloud/ToolMesh/internal/atomicfile"
 	"github.com/DunkelCloud/ToolMesh/internal/auth"
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
+	"github.com/DunkelCloud/ToolMesh/internal/config"
 )
 
 const (
@@ -42,6 +46,9 @@ const (
 	adminItems    = "items"
 	adminRole     = "admin"
 	adminOther    = "carol"
+	adminMistyped = "correct horse batery"
+	adminNoURL    = "is no address"
+	onWindows     = "windows"
 
 	argPassStdin = "--password-stdin"
 	argDryRun    = "--dry-run"
@@ -204,7 +211,7 @@ func TestUserAdd_NewFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if runtime.GOOS != "windows" && info.Mode().Perm() != modeSecretFile {
+	if runtime.GOOS != onWindows && info.Mode().Perm() != modeSecretFile {
 		t.Errorf("mode %v", info.Mode())
 	}
 	if !strings.HasPrefix(d.read(t, fileUsers), "users:\n  - username: bob\n") {
@@ -337,7 +344,7 @@ backend:
 		say    []string
 	}{
 		{"credential", []string{adminItems}, nil, "  - name: items\n    transport: rest\n    dadl: items.dadl\n",
-			[]string{"It needs the credential CREDENTIAL_ITEMS_TOKEN", "Set it in .env"}},
+			[]string{"It needs the credential CREDENTIAL_ITEMS_TOKEN", "Unless .env has it already"}},
 		{"no credential, with an address", []string{"mine", argDADL, "own.dadl", argURL, address}, nil, "  - name: mine\n    transport: rest\n    dadl: own.dadl\n    url: \"" + address + "\"\n",
 			[]string{"A running ToolMesh loads the backend within 5 seconds"}},
 		{"asks for the address", []string{"own"}, &person{answers: []string{address}}, "    url: \"" + address + "\"\n", nil},
@@ -353,7 +360,7 @@ backend:
 			}
 			command(t, "", who, append([]string{cmdBackend, verbAdd}, tt.args...)...).want(t, adminOK, tt.say...)
 			got := d.read(t, fileBackends)
-			if !strings.HasPrefix(got, "# APIs\nbackends:  # none yet\n") || !strings.HasSuffix(got, tt.want) {
+			if !strings.HasPrefix(got, "# APIs\nbackends: # none yet\n") || !strings.HasSuffix(got, tt.want) {
 				t.Errorf("the file is now\n%s", got)
 			}
 			var entries backend.BackendConfig
@@ -403,12 +410,14 @@ func TestAdmin_Refused(t *testing.T) {
 		{name: "two lines", args: []string{cmdUser, verbAdd, adminBob, argPassStdin}, stdin: "one\ntwo\n", code: adminFailed, say: "more than one line"},
 		{name: "long password", args: []string{cmdUser, verbAdd, adminBob, argPassStdin}, stdin: strings.Repeat("x", 73), code: adminFailed, say: "longer than 72 bytes"},
 		{name: "endless password", args: []string{cmdUser, verbAdd, adminBob, argPassStdin}, stdin: strings.Repeat("x", maxPasswordInput+1), code: adminFailed, say: "too long"},
-		{name: "different passwords", args: []string{cmdUser, verbAdd, adminBob}, who: &person{answers: []string{"one", "two"}}, code: adminFailed, say: "the two passwords differ"},
+		{name: "password no login page can send", args: []string{cmdUser, verbAdd, adminBob, argPassStdin}, stdin: "x\x00y", code: adminFailed, say: "no login page can send"},
+		{name: "different passwords", args: []string{cmdUser, verbAdd, adminBob}, who: &person{answers: []string{adminPassword, adminMistyped}}, code: adminFailed, say: "the two passwords differ"},
 		{name: "no answer", args: []string{cmdUser, verbAdd, adminBob}, who: &person{answers: []string{"one"}}, code: adminFailed, say: "read the password: EOF"},
 		{name: "user there already", args: []string{cmdUser, verbAdd, adminAlice}, code: adminFailed, say: "toolmesh user set-password"},
 		{name: "no such user", args: []string{cmdUser, verbSetPass, adminBob}, code: adminFailed, say: `has no user "bob"`},
 		{name: "no users at all", files: map[string]string{fileUsers: "users:\n"}, args: []string{cmdUser, verbRemove, adminBob}, code: adminFailed, say: `has no user "bob"`},
 		{name: "the user twice", files: map[string]string{fileUsers: "users:\n  - username: bob\n  - username: bob\n"}, args: []string{cmdUser, verbRemove, adminBob}, code: adminFailed, say: "more than one entry"},
+		{name: "users merged in", files: map[string]string{fileUsers: "team: &team\n  users:\n    - username: alice\n<<: *team\n"}, args: []string{cmdUser, verbAdd, adminBob, argPassStdin}, stdin: "x", code: adminFailed, say: "takes over other keys"},
 		{name: "broken file", files: map[string]string{fileUsers: "users:\n  - username: [\n"}, args: []string{cmdUser, verbAdd, adminBob, argPassStdin}, stdin: "x", code: adminFailed, say: "needs to be corrected first"},
 		{name: "file in another form", files: map[string]string{fileUsers: "users: [{username: alice}]\n"}, args: []string{cmdUser, verbAdd, adminBob, argPassStdin}, stdin: "x", code: adminFailed, say: "written in brackets"},
 		{name: "backend name", args: []string{cmdBackend, verbAdd, "my api"}, code: adminUsage, say: "letters, digits"},
@@ -419,8 +428,10 @@ func TestAdmin_Refused(t *testing.T) {
 		{name: "no address", files: map[string]string{other: strings.Replace(checkItemsDADL, "  base_url: https://api.example.com\n", "", 1)}, args: []string{cmdBackend, verbAdd, adminItems, argDADL, "other.dadl"}, code: adminUsage, say: "give it with --url"},
 		{name: "address with a password", args: []string{cmdBackend, verbAdd, adminItems, argURL, "https://u:hunter2@api.example.com"}, code: adminUsage, say: "leave them out"},
 		{name: "address with a query", args: []string{cmdBackend, verbAdd, adminItems, argURL, "https://api.example.com/?key=hunter2"}, code: adminUsage, say: "has a ? or a #"},
-		{name: "no address at all", args: []string{cmdBackend, verbAdd, adminItems, argURL, "api.example.com"}, code: adminUsage, say: "is no address"},
-		{name: "DADL that does not parse", files: map[string]string{other: "backend: [\n"}, args: []string{cmdBackend, verbAdd, "other"}, code: adminFailed, say: "nothing was written, the change would bring 1 error"},
+		{name: "address with a space", args: []string{cmdBackend, verbAdd, adminItems, argURL, "https://api.example.com/v1 "}, code: adminUsage, say: adminNoURL},
+		{name: "DADL somewhere else", files: map[string]string{"other.dadl": checkItemsDADL}, args: []string{cmdBackend, verbAdd, adminItems, argDADL, "../other.dadl"}, code: adminFailed, say: "where ToolMesh reads them; put it there first"},
+		{name: "no address at all", args: []string{cmdBackend, verbAdd, adminItems, argURL, "api.example.com"}, code: adminUsage, say: adminNoURL},
+		{name: "DADL that does not parse", files: map[string]string{other: "backend: [\n"}, args: []string{cmdBackend, verbAdd, "other"}, code: adminFailed, say: "the change would bring 1 error"},
 		{name: "DADL with credentials of another backend", args: []string{cmdBackend, verbAdd, "mine", argDADL, "items.dadl"}, code: adminFailed, say: codeBackendRefused},
 	}
 	for _, tt := range tests {
@@ -463,6 +474,9 @@ func TestAdmin_DryRun(t *testing.T) {
 			before := d.files(t)
 			r := command(t, adminPassword, nil, append(args, argDryRun)...)
 			r.want(t, adminOK, "Nothing was written (--dry-run).")
+			if strings.Contains(r.errOut, "A running ToolMesh") || strings.Contains(r.errOut, "is new") {
+				t.Errorf("it says what is not so: %s", r.errOut)
+			}
 			if !slices.Equal(before, d.files(t)) {
 				t.Error("a file was changed")
 			}
@@ -482,7 +496,91 @@ func TestAdmin_DryRun(t *testing.T) {
 func TestAdmin_ErrorsFromBefore(t *testing.T) {
 	d := newAdminInstallation(t)
 	d.write(t, fileBackends, "backends:\n  - name: wiki\n    transport: rest\n    dadl: gone.dadl\n")
-	command(t, "", nil, cmdBackend, verbAdd, adminItems).want(t, adminOK, "has 1 error from before")
+	command(t, "", nil, cmdBackend, verbAdd, adminItems).want(t, adminOK, "has 1 error from before", "may not load it")
+}
+
+// A running ToolMesh refuses a file it would start with. A user who is removed
+// from it goes on working then, which the command must not hide.
+func TestAdmin_NotReloaded(t *testing.T) {
+	d := newAdminInstallation(t)
+	d.write(t, fileUsers, adminUsers+"  - username: carol\n    password_hash: \"!\"\n")
+	r := command(t, "", nil, cmdUser, verbRemove, adminAlice)
+	r.want(t, adminOK, "is no longer in", "NOT in force in a ToolMesh that runs")
+	if strings.Contains(r.errOut, inForce) {
+		t.Errorf("it says both: %s", r.errOut)
+	}
+	if strings.Contains(d.read(t, fileUsers), adminAlice) {
+		t.Error("the user is still in the file")
+	}
+}
+
+// Of three entries with the same key, one can go although the other two are
+// still wrong.
+func TestAdmin_FewerErrors(t *testing.T) {
+	d := newAdminInstallation(t)
+	entry := "  - key_sha256: " + strings.Repeat("a", 64) + "\n    user_id: "
+	d.write(t, fileAPIKeys, "keys:\n"+entry+"one\n"+entry+"two\n"+entry+"three\n")
+	r := command(t, "", nil, cmdAPIKey, verbRemove, "one")
+	r.want(t, adminOK, "is no longer in", "has 1 error from before")
+	if strings.Contains(r.errOut, inForce) {
+		t.Errorf("it says that a file with an error is in force: %s", r.errOut)
+	}
+	if got, want := d.read(t, fileAPIKeys), "keys:\n"+entry+"two\n"+entry+"three\n"; got != want {
+		t.Errorf("the file is now\n%s", got)
+	}
+}
+
+// At a terminal, --password-stdin must not show what is typed.
+func TestAdmin_PasswordStdinAtTerminal(t *testing.T) {
+	newAdminInstallation(t)
+	p := &person{answers: []string{adminPassword, adminPassword}}
+	command(t, "", p, cmdUser, verbAdd, adminBob, argPassStdin, argRole, adminRole).want(t, adminOK)
+	if len(p.asked) != 2 {
+		t.Errorf("asked %q", p.asked)
+	}
+}
+
+// The credential store can run a program, which must not run at every check.
+func TestOnceStore(t *testing.T) {
+	t.Setenv("CREDENTIAL_STORE", "command")
+	t.Setenv("TOOLMESH_CREDENTIAL_COMMAND", "toolmesh-no-such-program")
+	cfg, _, _ := config.Check()
+	var s onceStore
+	_, first := s.open(cfg)
+	if _, second := s.open(cfg); first == nil || second != first { //nolint:errorlint // the same error, not an equal one
+		t.Errorf("opened again: %v, %v", first, second)
+	}
+}
+
+// Of commands that run at the same time, each one that reports success has
+// its change in the file.
+func TestConfigFile_AtTheSameTime(t *testing.T) {
+	if runtime.GOOS == onWindows {
+		t.Skip("a directory cannot be locked here")
+	}
+	path := filepath.Join(t.TempDir(), fileUsers)
+	var done atomic.Int32
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 10 {
+				f, err := openConfigFile(path)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if err := f.replace(append(slices.Clone(f.data), 'x'), modeSecretFile); err == nil {
+					done.Add(1)
+				} else if !errors.Is(err, errChangedMeanwhile) && !errors.Is(err, atomicfile.ErrLocked) {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if data, err := os.ReadFile(path); err != nil || len(data) != int(done.Load()) { //nolint:gosec // a file below t.TempDir()
+		t.Errorf("%d changes succeeded and %d are in the file, %v", done.Load(), len(data), err)
+	}
 }
 
 // Whoever saves the file at the same time does not lose the change.
@@ -530,13 +628,18 @@ func TestConfigFile_KeepsModeAndLink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o640 {
+	if runtime.GOOS != onWindows && info.Mode().Perm() != 0o640 {
 		t.Errorf("mode %v", info.Mode())
 	}
 	if !strings.Contains(d.read(t, fileUsers), "username: bob") {
 		t.Error("the file behind the link was not changed")
 	}
-	if err := os.Remove(path); err != nil {
+	elsewhere := filepath.Join(t.TempDir(), fileUsers)
+	if err := errors.Join(os.WriteFile(elsewhere, []byte(adminUsers), 0o600), os.Remove(link), os.Symlink(elsewhere, link)); err != nil {
+		t.Fatal(err)
+	}
+	command(t, "", nil, cmdUser, verbRemove, adminAlice).want(t, adminFailed, "a link into another directory")
+	if err := os.Remove(elsewhere); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := openConfigFile(link); err == nil || !strings.Contains(err.Error(), "leads to no file") {

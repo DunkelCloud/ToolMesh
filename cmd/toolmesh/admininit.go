@@ -100,27 +100,40 @@ func (a *admin) initialize(args []string) error {
 	}
 	r.user.roles, r.user.plan = nameList{"admin"}, "pro"
 
-	// All questions about what to do come first, so that nothing is written
-	// when one stays without an answer.
-	addBackend, err := r.chooseBackend()
-	if err != nil {
+	// All questions come first, and what can be wrong with the answers, so
+	// that nothing is written when one of them does not do.
+	var edits []*edit
+	switch add, err := r.chooseBackend(); {
+	case err != nil:
 		return err
+	case add:
+		e, err := a.newEntry(r.backend)
+		if err != nil {
+			return err
+		}
+		edits = append(edits, e)
 	}
 	addLogin, err := r.chooseLogin()
 	if err != nil {
 		return err
 	}
-	if addBackend {
-		if err := a.addBackend(r.backend); err != nil {
+	if addLogin {
+		var e *edit
+		if r.login == loginPassword {
+			e, err = a.newUser(r.user, r.fromStdin)
+		} else {
+			e, err = a.newKey(r.user, "")
+		}
+		if err != nil {
 			return err
 		}
+		edits = append(edits, e)
 	}
-	if addLogin {
-		add := func() error { return a.addKey(r.user, "") }
-		if r.login == loginPassword {
-			add = func() error { return a.addUser(r.user, r.fromStdin) }
-		}
-		if err := add(); err != nil {
+	for i, e := range edits {
+		if err := a.apply(e); err != nil {
+			if i > 0 {
+				err = fmt.Errorf("%w\nThe backend %q is there. Run toolmesh init again for the login", err, r.backend.name)
+			}
 			return err
 		}
 	}
@@ -136,7 +149,7 @@ func (r *initRun) chooseBackend() (bool, error) {
 		return false, err
 	}
 	var entries backend.BackendConfig
-	backend.CheckBackendConfig(f.data, &entries) // addBackend reports what is wrong
+	backend.CheckBackendConfig(f.data, &entries) // newEntry reports what is wrong
 	wanted := func(e backend.BackendEntry) bool { return r.backend.name == "" || e.Name == r.backend.name }
 	if i := slices.IndexFunc(entries.Backends, wanted); i >= 0 {
 		r.sayf("%s has the backend %q already.", f.path, entries.Backends[i].Name)

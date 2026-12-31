@@ -109,7 +109,7 @@ other: 1
     password_hash: "$2a$10$x"
     roles: [admin]
 `},
-		{"empty list", "users: [] # nobody\nother: 1\n", `users:  # nobody
+		{"empty list", "users: [] # nobody\nother: 1\n", `users: # nobody
   - username: bob
     password_hash: "$2a$10$x"
     roles: [admin]
@@ -160,7 +160,7 @@ users:
 func TestAppendItem_Values(t *testing.T) {
 	for _, v := range []string{
 		"bob", "bob@example.com", "true", "null", "~", "yes", "no", "on", "y", "123", "1e5", "0x10", "1_000", "12:30:45", "2026-01-01", "",
-		"a: b", "a #b", "#a", "- a", "*a", "&a", "!a", "%a", "@a", "`a", "[a]", "{a}", "a,b", `a"b`, "a'b", " a ", "Jörg", "日本", "a\tb", "a\nb", "a\u2028b", "\U0001f600",
+		"a: b", "a #b", "#a", "- a", "*a", "&a", "!a", "%a", "@a", "`a", "[a]", "{a}", "a,b", `a"b`, "a'b", " a ", "Jörg", "日本", "a\tb", "a\nb", "a\u2028b", "\U0001f600", "<<", "off", "-1:20.5",
 	} {
 		item := []Field{{testName, v}, {testHash, Quoted(v)}, {"roles", []string{v, "x"}}}
 		got, err := AppendItem([]byte("users:\n  - username: alice\n"), testList, item)
@@ -181,6 +181,12 @@ func TestAppendItem_Values(t *testing.T) {
 		}
 		if len(file.Users) != 2 || file.Users[1].Username != v || file.Users[1].PasswordHash != v || len(file.Users[1].Roles) != 2 || file.Users[1].Roles[0] != v {
 			t.Errorf("%q is read back as %+v from\n%s", v, file.Users, got)
+		}
+	}
+	// Other programs read these as something else when they are not quoted.
+	for _, v := range []string{"yes", "Off", "n", "12:30:45", "<<"} {
+		if got, err := AppendItem(nil, testList, []Field{{testName, v}}); err != nil || !strings.Contains(string(got), `"`+v+`"`) {
+			t.Errorf("%s is written without quotes: %s, %v", v, got, err)
 		}
 	}
 	if _, err := AppendItem(nil, testList, []Field{{"n", 1}}); err == nil {
@@ -252,6 +258,8 @@ other: 1
 other: 1
 `, 0},
 		{"the only one", "users: # the team\n- username: alice\n  # on leave\nother: 1\n", 0, "users: [] # the team\nother: 1\n", 0},
+		{"another entry behind it, commented out", "users:\n- username: alice\n  # on leave\n  # - username: example\n  #   plan: free\n- username: bob\n", 0,
+			"users:\n  # on leave\n  # - username: example\n  #   plan: free\n- username: bob\n", 0},
 		{"the only one, key in quotes", "\"users\" :\n- username: alice", 0, "\"users\" : []\n", 0},
 		{"positions count mappings only", "users:\n  -\n  - username: alice\n  - text\n  - username: bob\n", 1, "users:\n  -\n  - username: alice\n  - text\n", 0},
 		{"dash on a line of its own", "users:\n  - username: alice\n  -\n    username: bob\n", 1, "users:\n  - username: alice\n", 0},
@@ -324,6 +332,7 @@ func TestEdit_Refused(t *testing.T) {
 		want string
 	}{
 		{"entries in brackets", appendItem, "users: [{username: a}]\n", "line 1: the list users is written in brackets"},
+		{"a list that is merged in", appendItem, "x: &x\n  users:\n    - username: alice\n<<: *x\n", "no key users of its own and takes over other keys"},
 		{"no list", appendItem, "users: alice\n", "line 1: users is no list"},
 		{"a mapping", appendItem, "x: 1\nusers:\n  alice: {}\n", "line 2: users is no list"},
 		{"a list at the top", appendItem, "- username: a\n", "line 1: the file is not written as keys"},

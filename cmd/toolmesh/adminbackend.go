@@ -23,6 +23,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
 	"github.com/DunkelCloud/ToolMesh/internal/dadl"
@@ -60,78 +61,101 @@ func (a *admin) backendAdd(args []string) (err error) {
 	if b.name, err = a.parseOne(fs, args, "name"); err != nil {
 		return err
 	}
-	return a.addBackend(b)
+	e, err := a.newEntry(b)
+	if err != nil {
+		return err
+	}
+	return a.apply(e)
 }
 
-// addBackend adds a REST backend.
-func (a *admin) addBackend(b newBackend) error {
+// readBackends returns the entries of a backends.yaml as the server reads
+// them.
+func readBackends(data []byte) ([]backend.BackendEntry, error) {
+	var file backend.BackendConfig
+	problems := backend.CheckBackendConfig(data, &file)
+	if len(problems) > 0 && len(file.Backends) == 0 {
+		return nil, problems[0].Err
+	}
+	return file.Backends, nil
+}
+
+// newEntry prepares the entry of a new backend.
+func (a *admin) newEntry(b newBackend) (*edit, error) {
 	switch {
 	case !backendName.MatchString(b.name):
-		return usagef("the name opens the names of the tools and can have letters, digits, - and _ only")
+		return nil, usagef("the name opens the names of the tools and can have letters, digits, - and _ only")
 	case b.name == echoBackendName:
-		return usagef("%q is the name of ToolMesh's own backend; choose another one", b.name)
+		return nil, usagef("%q is the name of ToolMesh's own backend; choose another one", b.name)
 	}
 	f, err := openConfigFile(a.cfg.BackendsConfigPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	var entries backend.BackendConfig
-	if problems := backend.CheckBackendConfig(f.data, &entries); len(problems) > 0 && len(entries.Backends) == 0 {
-		return fmt.Errorf("%s has an error that needs to be corrected first: %w", f.path, problems[0].Err)
+	entries, err := readBackends(f.data)
+	if err != nil {
+		return nil, fmt.Errorf("%s has an error that needs to be corrected first: %w", f.path, err)
 	}
-	if slices.ContainsFunc(entries.Backends, func(e backend.BackendEntry) bool { return e.Name == b.name }) {
-		return fmt.Errorf("%s has a backend %q already", f.path, b.name)
+	if slices.ContainsFunc(entries, func(e backend.BackendEntry) bool { return e.Name == b.name }) {
+		return nil, fmt.Errorf("%s has a backend %q already", f.path, b.name)
 	}
 	file, err := a.findDADL(b)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	path := resolvePath(a.cfg.DADLDir, file)
 	if b.url == "" {
 		if b.url, err = a.missingURL(path, file); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	fields := []yamlfile.Field{{Key: keyName, Value: b.name}, {Key: keyTransport, Value: backend.TransportREST}, {Key: keyDADL, Value: file}}
 	if b.url != "" {
 		if err := checkURL(b.url); err != nil {
-			return err
+			return nil, err
 		}
 		fields = append(fields, yamlfile.Field{Key: keyURL, Value: yamlfile.Quoted(b.url)})
 	}
 	data, err := yamlfile.AppendItem(f.data, listBackends, fields)
 	if err != nil {
-		return fmt.Errorf("%s: %w", f.path, err)
+		return nil, fmt.Errorf("%s: %w", f.path, err)
 	}
-	check, err := a.write(f, data, modeConfigFile, path, fmt.Sprintf("The backend %q is in %s, with the API of %s.", b.name, f.path, file))
-	if err != nil {
-		return err
+	added := backend.BackendEntry{Name: b.name, Transport: backend.TransportREST, DADL: file, URL: b.url}
+	if err := sameEntries(f, data, readBackends, append(slices.Clone(entries), added)); err != nil {
+		return nil, err
 	}
-	a.noteCredentials(check, b.name, file)
-	return nil
+	return &edit{
+		file: f, data: data, mode: modeConfigFile, also: path,
+		done: fmt.Sprintf("The backend %q is in %s, with the API of %s.", b.name, f.path, file),
+		after: func(change checkedChange) error {
+			a.noteCredentials(change, b.name, file)
+			return nil
+		},
+	}, nil
 }
 
-// findDADL returns the file name of the DADL as an entry writes it: relative
-// to the DADL directory. A path to a file in that directory, as a shell
-// completes it, is as good as the name.
+// findDADL returns the DADL file of a new backend as its entry names it, by
+// its path in the DADL directory. --dadl can also be a path a shell has
+// completed.
 func (a *admin) findDADL(b newBackend) (string, error) {
 	file := b.dadl
 	if file == "" {
 		file = b.name + dadlSuffix
 	}
-	info, err := os.Stat(resolvePath(a.cfg.DADLDir, file))
-	if err == nil && info.Mode().IsRegular() {
-		return file, nil
-	}
-	if base := filepath.Base(file); base != file {
-		given, err1 := os.Stat(file)
-		there, err2 := os.Stat(filepath.Join(a.cfg.DADLDir, base))
-		if err1 == nil && err2 == nil && os.SameFile(given, there) {
-			return base, nil
+	outside := false
+	for _, path := range []string{resolvePath(a.cfg.DADLDir, file), file} {
+		info, err := os.Stat(path)
+		switch {
+		case err == nil && info.Mode().IsRegular():
+			if name, ok := pathWithin(a.cfg.DADLDir, path); ok {
+				return name, nil
+			}
+			outside = true
+		case err != nil && !errors.Is(err, os.ErrNotExist):
+			return "", fmt.Errorf("the DADL file %s cannot be read: %s", file, reasonOf(err))
 		}
 	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("the DADL file %s cannot be read: %s", file, reasonOf(err))
+	if outside {
+		return "", fmt.Errorf("the DADL file %s is not in %s, where ToolMesh reads them; put it there first", file, a.cfg.DADLDir)
 	}
 	text := fmt.Sprintf("there is no DADL file %s in %s", file, a.cfg.DADLDir)
 	if names := a.dadlFiles(); len(names) > 0 {
@@ -141,6 +165,17 @@ func (a *admin) findDADL(b newBackend) (string, error) {
 		text += "; name one with --dadl"
 	}
 	return "", errors.New(text + ". DADL files for many APIs: https://dadl.ai/browse")
+}
+
+// pathWithin returns the path of a file from a directory it is in.
+func pathWithin(dir, path string) (string, bool) {
+	dir, err1 := filepath.Abs(dir)
+	path, err2 := filepath.Abs(path)
+	if err1 != nil || err2 != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(dir, path)
+	return filepath.ToSlash(rel), err == nil && filepath.IsLocal(rel)
 }
 
 // dadlFiles lists the DADL files there are.
@@ -179,7 +214,8 @@ func hasAddress(base string) bool {
 func checkURL(address string) error {
 	u, err := url.Parse(address)
 	switch {
-	case err != nil || u.Scheme != "https" && u.Scheme != "http" || u.Hostname() == "":
+	case err != nil || u.Scheme != "https" && u.Scheme != "http" || u.Hostname() == "" ||
+		strings.ContainsFunc(address, func(r rune) bool { return unicode.IsSpace(r) || !unicode.IsPrint(r) }):
 		return usagef("the URL is no address like https://api.example.com")
 	case u.User != nil:
 		return usagef("the URL has a user name or a password in it; leave them out, credentials do not belong in backends.yaml")
@@ -189,11 +225,11 @@ func checkURL(address string) error {
 	return nil
 }
 
-// noteCredentials names the credentials the new backend reads. It says
-// nothing about their values, and asks for none.
-func (a *admin) noteCredentials(check *configCheck, name, file string) {
+// noteCredentials names the credentials a new backend reads. Whether they are
+// set is known only where the command sees the environment of the server.
+func (a *admin) noteCredentials(change checkedChange, name, file string) {
 	var set, missing, optional []string
-	for _, e := range check.entries {
+	for _, e := range change.check.entries {
 		if e.entry.Name != name {
 			continue
 		}
@@ -217,9 +253,11 @@ func (a *admin) noteCredentials(check *configCheck, name, file string) {
 	if len(optional) > 0 {
 		a.sayf("It can use the credential %s, and works without.", commaList(optional))
 	}
-	if len(missing)+len(optional) > 0 {
-		a.sayf("Set it in .env and restart ToolMesh, with Compose: docker compose up -d")
-		return
+	switch {
+	case a.dryRun:
+	case len(missing)+len(optional) > 0:
+		a.sayf("Unless .env has it already, set it there and restart ToolMesh, with Compose: docker compose up -d")
+	case change.errors == 0:
+		a.sayf("A running ToolMesh loads the backend within 5 seconds.")
 	}
-	a.sayf("A running ToolMesh loads the backend within 5 seconds.")
 }

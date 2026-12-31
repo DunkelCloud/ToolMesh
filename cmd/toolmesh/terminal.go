@@ -82,7 +82,7 @@ func (c console) askSecret(question string) (string, error) {
 	// Interrupted at the prompt, the process must not leave a terminal
 	// behind that shows nothing of what is typed.
 	interrupted, done := make(chan os.Signal, 1), make(chan struct{})
-	signal.Notify(interrupted, os.Interrupt, syscall.SIGTERM)
+	signal.Notify(interrupted, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	defer func() {
 		signal.Stop(interrupted)
 		close(done)

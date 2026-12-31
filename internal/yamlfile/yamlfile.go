@@ -366,4 +366,5 @@ const (
 	tagText    = "!!str"
 	tagList    = "!!seq"
 	tagMapping = "!!map"
+	tagMerge   = "!!merge"
 )

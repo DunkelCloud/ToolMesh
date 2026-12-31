@@ -463,7 +463,7 @@ func (s *FileUserStore) save() error {
 		return fmt.Errorf("encode user credentials: %w", err)
 	}
 	// Written in one step, and readable by its owner only.
-	if err := atomicfile.Write(s.path, data, nil); err != nil {
+	if err := atomicfile.Write(s.path, data, atomicfile.Hooks{}); err != nil {
 		return fmt.Errorf("write user credentials: %w", err)
 	}
 	return nil

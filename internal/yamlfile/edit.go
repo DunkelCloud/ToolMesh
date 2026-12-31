@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -63,6 +64,11 @@ func AppendItem(data []byte, list string, item []Field) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if key == nil && d.root != nil && slices.ContainsFunc(entryKeys(d.root), func(n *yaml.Node) bool { return n.ShortTag() == tagMerge }) {
+		// The list can be among what is merged, and a key of its own would
+		// take the place of that one.
+		return nil, fmt.Errorf("the file has no key %s of its own and takes over other keys with <<; write the list out and run the command again", list)
+	}
 	d.endLastLine()
 	want := []*yaml.Node{added}
 	switch {
@@ -103,10 +109,11 @@ func AppendItem(data []byte, list string, item []Field) ([]byte, error) {
 
 // RemoveItem removes an entry of the list under a key at the top level of a
 // document. item is its position among the entries that are mappings, as for
-// Index. A comment inside the entry goes with it. One above it stays, since
-// it can be about more than this entry; commentAbove is the line of the new
-// document it ends in, 0 without one. A list that loses its last entry is
-// written as [], which is an empty list and not a missing one.
+// Index. A comment inside the entry goes with it, and an entry behind it that
+// is commented out does not. A comment above the entry stays, since it can be
+// about more than this one; commentAbove is the line of the new document it
+// ends in, 0 without one. A list that loses its last entry is written as [],
+// which is an empty list and not a missing one.
 func RemoveItem(data []byte, list string, item int) (changed []byte, commentAbove int, err error) {
 	d, key, node, at, err := openItem(data, list, item)
 	if err != nil {
@@ -323,7 +330,11 @@ func (d *document) itemEnd(key *yaml.Node, starts []int, at, indent int) int {
 	if at+1 < len(starts) {
 		limit = starts[at+1]
 	}
-	return d.endOf(limit, indent)
+	end := d.endOf(limit, indent)
+	if last := d.aboveComments(limit); slices.ContainsFunc(d.lines[last:end], isEntryInComment) {
+		return last
+	}
+	return end
 }
 
 // after returns the position of the line at which the key behind key begins,
@@ -359,7 +370,11 @@ func (d *document) aboveComments(at int) int {
 
 func isBlank(line string) bool   { return strings.TrimSpace(line) == "" }
 func isComment(line string) bool { return strings.HasPrefix(strings.TrimLeft(line, " \t"), "#") }
-func indentOf(line string) int   { return len(line) - len(strings.TrimLeft(line, " ")) }
+func isEntryInComment(line string) bool {
+	text, ok := strings.CutPrefix(strings.TrimLeft(line, " \t"), "#")
+	return ok && strings.HasPrefix(strings.TrimLeft(text, "# \t"), "- ")
+}
+func indentOf(line string) int { return len(line) - len(strings.TrimLeft(line, " ")) }
 
 // endLastLine gives the last line an end if it has none.
 func (d *document) endLastLine() {
@@ -389,7 +404,7 @@ func (d *document) cutEmptyList(node *yaml.Node) error {
 		return fmt.Errorf("line %d: the empty list is not written as []; write it so and run the command again", node.Line)
 	}
 	before, behind := d.lines[line][:at], rest[size:]
-	if isBlank(behind) {
+	if isBlank(behind) || strings.HasPrefix(behind, " ") {
 		before = strings.TrimRight(before, " \t")
 	}
 	d.lines[line] = before + behind
@@ -536,16 +551,13 @@ func renderItem(fields []Field, eol string) (*yaml.Node, []string, error) {
 		var value *yaml.Node
 		switch v := f.Value.(type) {
 		case string:
-			value = &yaml.Node{}
-			value.SetString(v)
+			value = textNode(v)
 		case Quoted:
 			value = &yaml.Node{Kind: yaml.ScalarNode, Tag: tagText, Value: string(v), Style: yaml.DoubleQuotedStyle}
 		case []string:
 			value = &yaml.Node{Kind: yaml.SequenceNode, Tag: tagList, Style: yaml.FlowStyle}
 			for _, s := range v {
-				text := &yaml.Node{}
-				text.SetString(s)
-				value.Content = append(value.Content, text)
+				value.Content = append(value.Content, textNode(s))
 			}
 		default:
 			return nil, nil, fmt.Errorf("%s: a value of type %T cannot be written", f.Key, f.Value)
@@ -561,6 +573,21 @@ func renderItem(fields []Field, eol string) (*yaml.Node, []string, error) {
 		lines[i] += eol
 	}
 	return entry, lines, nil
+}
+
+// otherInYAML11 matches the texts that are no texts to programs that read
+// YAML 1.1, when they are not in quotes: truth values, numbers to the base
+// 60, and the key that merges.
+var otherInYAML11 = regexp.MustCompile(`^(?:(?i:y|n|yes|no|on|off)|[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+(?:\.[0-9_]*)?|<<)$`)
+
+// textNode returns a text, which the encoder quotes where YAML needs it.
+func textNode(text string) *yaml.Node {
+	node := &yaml.Node{}
+	node.SetString(text)
+	if otherInYAML11.MatchString(text) {
+		node.Style = yaml.DoubleQuotedStyle
+	}
+	return node
 }
 
 func render(node *yaml.Node) (string, error) {

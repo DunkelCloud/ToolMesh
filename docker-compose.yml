@@ -74,13 +74,16 @@ services:
     profiles: ["admin"]
     network_mode: none
     environment:
-      # Where the server reads its files, when .env moves them.
+      # Where the server reads its files and who the owner is, when .env says
+      # so. No secret belongs here.
       - TOOLMESH_USERS_CONFIG=${TOOLMESH_USERS_CONFIG:-}
       - TOOLMESH_APIKEYS_CONFIG=${TOOLMESH_APIKEYS_CONFIG:-}
       - TOOLMESH_BACKENDS_CONFIG=${TOOLMESH_BACKENDS_CONFIG:-}
       - TOOLMESH_AUTHZ_CONFIG=${TOOLMESH_AUTHZ_CONFIG:-}
-      - TOOLMESH_AUTHZ_PRESET=${TOOLMESH_AUTHZ_PRESET:-}
       - TOOLMESH_DADL_DIR=${TOOLMESH_DADL_DIR:-}
+      - TOOLMESH_AUTHZ_MODE=${TOOLMESH_AUTHZ_MODE:-}
+      - TOOLMESH_AUTHZ_PRESET=${TOOLMESH_AUTHZ_PRESET:-}
+      - TOOLMESH_AUTH_USER=${TOOLMESH_AUTH_USER:-}
     volumes:
       - ./config:/app/config
       - ./dadl:/app/dadl:ro

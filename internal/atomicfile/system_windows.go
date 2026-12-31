@@ -12,12 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build windows
-
 package atomicfile
 
-import "os"
+import (
+	"os"
+	"time"
+)
 
 // CopyOwner does nothing on Windows, where a new file gets its rights from
 // the directory.
-func CopyOwner(string, os.FileInfo) error { return nil }
+func CopyOwner(*os.File, os.FileInfo) error { return nil }
+
+// Lock does nothing on Windows, where a directory cannot be locked.
+func Lock(string, time.Duration) (unlock func(), err error) { return func() {}, nil }

@@ -320,12 +320,22 @@ func usableHash(hash string) bool {
 	return err == nil
 }
 
+// maxNewHashCost is the highest cost of a new hash. Each step doubles the
+// time, and with the cost of a mistyped hash it can take days.
+const maxNewHashCost = 14
+
+// newHashCost returns the cost of a new hash next to the given ones: the most
+// common one among them, so that the time of a login tells no user from an
+// unknown one, but not less than bcrypt's default and not more than
+// maxNewHashCost.
+func newHashCost(users []UserEntry) int {
+	return min(max(dummyHashCost(users), bcrypt.DefaultCost), maxNewHashCost)
+}
+
 // HashPassword returns the bcrypt hash of a password for an entry of
-// users.yaml next to the given ones. Its cost is the most common one among
-// them, so that the time of a login tells no user from an unknown one, but
-// not less than bcrypt's default.
+// users.yaml next to the given ones.
 func HashPassword(password string, users []UserEntry) (string, error) {
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), max(dummyHashCost(users), bcrypt.DefaultCost))
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), newHashCost(users))
 	if errors.Is(err, bcrypt.ErrPasswordTooLong) {
 		return "", errors.New("the password is longer than 72 bytes, the most bcrypt takes")
 	}

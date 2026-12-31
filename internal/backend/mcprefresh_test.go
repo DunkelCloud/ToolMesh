@@ -266,17 +266,17 @@ func TestMCPAdapter_ToolListFollowsNotification(t *testing.T) {
 		if _, found := tr.LookupTool(rfLiveSecond); found {
 			t.Error("the removed tool is still found")
 		}
-		if tr.changes.Load() == before {
-			t.Error("the change was not reported to the follower of the tool set")
-		}
+		// The list is in place before the change is logged and reported.
+		rfEventually(t, "the change is reported to the follower of the tool set", func() bool {
+			return tr.changes.Load() > before
+		})
 		if got := tr.currentSession(tr.backends[rfLive]); got != session {
 			t.Error("the backend was connected again; the list should have been read over the session it had")
 		}
-		logs := tr.logs.String()
 		for _, want := range []string{rfChangedLine, "added=[" + rfThird + "]", "removed=[" + rfSecond + "]"} {
-			if !strings.Contains(logs, want) {
-				t.Errorf("log lacks %q:\n%s", want, logs)
-			}
+			rfEventually(t, "the log contains "+want, func() bool {
+				return strings.Contains(tr.logs.String(), want)
+			})
 		}
 	})
 }
@@ -429,9 +429,10 @@ func TestMCPAdapter_ConnectsBackendThatWasDownAtStart(t *testing.T) {
 		rfEventually(t, "the adapter lists the tools of the backend", func() bool {
 			return tr.lists(rfLiveFirst)
 		})
-		if tr.changes.Load() == 0 {
-			t.Error("the tools of the backend were not reported to the follower of the tool set")
-		}
+		// The list is in place before it is reported.
+		rfEventually(t, "the tools are reported to the follower of the tool set", func() bool {
+			return tr.changes.Load() > 0
+		})
 		if result, err := tr.Execute(context.Background(), rfLiveFirst, map[string]any{}); err != nil || result.IsError {
 			t.Fatalf("call: %v %+v", err, result)
 		}

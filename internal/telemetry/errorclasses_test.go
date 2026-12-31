@@ -160,6 +160,37 @@ func TestState_UnknownErrorClassesAreDropped(t *testing.T) {
 	}
 }
 
+// The classes divide the errors. A state file in which they add up to more
+// keeps its errors and loses the classes, so that no report says so.
+func TestState_ClassesBeyondTheErrorsAreDropped(t *testing.T) {
+	for _, tc := range []struct {
+		name, classes string
+		want          classCounts
+	}{
+		{"as many as errors", `{"auth":2,"timeout":1}`, classCounts{toolerr.ClassAuth: 2, toolerr.ClassTimeout: 1}},
+		{"one class too many", `{"auth":4}`, classCounts{}},
+		{"too many together", `{"auth":2,"timeout":2}`, classCounts{}},
+		{"a sum beyond an integer", `{"auth":9223372036854775807,"timeout":9223372036854775807}`, classCounts{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			state := `{"telemetry":{"counters":{"hashA":{"call_count":1,"error_count":3,"error_classes":` + tc.classes + `}}}}`
+			if err := os.WriteFile(filepath.Join(dir, stateFile), []byte(state), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			c := newClassCollector(dir)
+			if r := c.buildPayload()[0]; r.ErrorCount != 3 || !maps.Equal(r.ErrorClasses, tc.want) {
+				t.Errorf("report = %+v, want 3 errors and the classes %v", r, tc.want)
+			}
+			// Counting goes on from there.
+			c.RecordFailure(classBackend, toolerr.ClassPolicy)
+			if r := c.buildPayload()[0]; r.ErrorCount != 4 || r.ErrorClasses[toolerr.ClassPolicy] != 1 {
+				t.Errorf("report after another failure = %+v", r)
+			}
+		})
+	}
+}
+
 func TestInstallSource(t *testing.T) {
 	tests := []struct {
 		name, value, want string

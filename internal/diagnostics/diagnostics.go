@@ -70,6 +70,10 @@ type Failure struct {
 type Calls struct {
 	LastSuccess time.Time `json:"last_success,omitzero"`
 	LastFailure time.Time `json:"last_failure,omitzero"`
+	// SetupFailures counts the failures that look like those of a backend
+	// that is not set up. It is kept apart from Record.Failures, which
+	// failures of other backends push them out of.
+	SetupFailures int `json:"setup_failures,omitempty"`
 }
 
 // Record is what is known about the calls of an installation.
@@ -96,6 +100,13 @@ func Read(dataDir string) (Record, error) {
 	}
 	if err := json.Unmarshal(data, &rec); err != nil {
 		return Record{}, fmt.Errorf("read the record of the latest calls: %w", err)
+	}
+	for i, f := range rec.Failures {
+		if !f.Class.Known() {
+			// Of another version, or no class at all: the report shows only
+			// the fixed words.
+			rec.Failures[i].Class = ""
+		}
 	}
 	return rec, nil
 }
@@ -166,6 +177,9 @@ func (r *Recorder) CallEnded(backend string, success bool, class toolerr.Class) 
 		r.rec.Backends[backend] = calls
 		return
 	}
+	if looksLikeSetup(class) {
+		calls.SetupFailures++
+	}
 	calls.LastFailure = now
 	r.rec.Backends[backend] = calls
 	r.rec.Failures = append(r.rec.Failures, Failure{Time: now, Backend: backend, Class: class})
@@ -196,9 +210,10 @@ func (r *Recorder) SetupHelp(backend string, class toolerr.Class) string {
 	now := time.Now()
 	r.mu.Lock()
 	last, helped := r.helped[backend]
-	due := r.rec.Backends[backend].LastSuccess.IsZero() &&
+	calls := r.rec.Backends[backend]
+	due := calls.LastSuccess.IsZero() &&
 		(!helped || now.Sub(last) >= helpInterval) &&
-		(!r.rec.Upgraded || r.setupFailures(backend) > 1)
+		(!r.rec.Upgraded || calls.SetupFailures > 1)
 	if due {
 		r.helped[backend] = now
 	}
@@ -211,18 +226,6 @@ func (r *Recorder) SetupHelp(backend string, class toolerr.Class) string {
 		"backend", backend, "errorClass", string(class), "report", DoctorHint, "setupHelp", link)
 	return fmt.Sprintf("ToolMesh has no successful call of backend %q on record, so this may be a matter of its setup. For the operator: %s prints a report without secrets, and %s opens a prefilled request for help.",
 		backend, DoctorHint, link)
-}
-
-// setupFailures counts the failures on record that make backend look like one
-// that is not set up. The caller holds the lock.
-func (r *Recorder) setupFailures(backend string) int {
-	n := 0
-	for _, f := range r.rec.Failures {
-		if f.Backend == backend && looksLikeSetup(f.Class) {
-			n++
-		}
-	}
-	return n
 }
 
 // Run writes the record while the server runs, and logs a pointer to help

@@ -71,13 +71,25 @@ const (
 )
 
 // installSourceRe is the form of an install source: a short code from public
-// instructions. The narrow form keeps out what somebody could enter by
-// mistake, such as a host name, an address or a sentence.
+// instructions. The narrow form keeps out most of what somebody could enter
+// by mistake, such as a URL, an address, a name with a domain or a sentence.
 var installSourceRe = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
 
 // classCounts holds how many errors fell into which class. A class without
 // an error has no entry.
 type classCounts map[toolerr.Class]int
+
+// exceed reports whether the counts, all of them positive, add up to more
+// than limit.
+func (c classCounts) exceed(limit int) bool {
+	for _, n := range c {
+		if n > limit {
+			return true
+		}
+		limit -= n
+	}
+	return false
+}
 
 // counterPair tracks calls and errors for a single DADL backend.
 type counterPair struct {
@@ -552,6 +564,9 @@ func (c *Collector) loadState() {
 		// Only what this version counts is reported again: the file may come
 		// from another version or from an editor.
 		maps.DeleteFunc(cp.ErrorClasses, func(class toolerr.Class, n int) bool { return !class.Known() || n <= 0 })
+		if cp.ErrorClasses.exceed(cp.ErrorCount) {
+			cp.ErrorClasses = nil // they divide the errors, so these are wrong
+		}
 		c.counters[hash] = cp
 	}
 

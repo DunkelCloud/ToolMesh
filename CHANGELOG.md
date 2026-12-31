@@ -11,6 +11,16 @@ for the full narrative and details.
 
 ## [Unreleased]
 
+### Fixed
+
+- `toolmesh doctor` no longer repeats the `dadl` value of a backend when no
+  such file exists, because something else may stand there by mistake. It says
+  `DADL file not found` instead.
+- The pointer to help with the setup also appears after an upgrade when other
+  backends fail many times between the first two failures of a backend.
+- When the classes in the telemetry state (`toolmesh.json`) add up to more
+  than the failed calls, only the number of failed calls is sent.
+
 ## [0.8.0] - 2026-12-30
 
 **New in this release** (details under Added):

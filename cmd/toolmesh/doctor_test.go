@@ -218,6 +218,7 @@ func newSecretInstallation(t *testing.T) secretInstallation {
 		"value instead of a source code": "S3cret-source-value",
 		"SSH key":                        "S3cret-ssh-value",
 		"value instead of a transport":   "S3cret-transport-value",
+		"value instead of a DADL file":   "S3cret-file-value",
 	}
 	// Credentials written where the name of their variable belongs. Nothing
 	// tells them from a name: most of these could be one.
@@ -268,6 +269,7 @@ func newSecretInstallation(t *testing.T) secretInstallation {
   - {name: works, transport: rest, dadl: works.dadl}
   - {name: unset, transport: rest, dadl: unset.dadl}
   - {name: strange, transport: %q}
+  - {name: nofile, transport: rest, dadl: %q}
   - {name: damaged, transport: rest, dadl: damaged.dadl}
   - {name: remote, transport: http, url: "http://u:%s@%s/mcp?key=%s", api_key_env: REMOTE_KEY}
   - name: local
@@ -284,7 +286,7 @@ func newSecretInstallation(t *testing.T) secretInstallation {
       known_hosts: ssh/known_hosts
       key_credential: shell_ssh_key
 `,
-		secrets["value instead of a transport"],
+		secrets["value instead of a transport"], secrets["value instead of a DADL file"],
 		secrets["password in the URL"], host, secrets["key in the URL of a server"],
 		secrets["argument of a program"], host)+mistakes.String())
 	return secretInstallation{docInstallation: d, secrets: secrets, misplaced: misplaced}
@@ -330,8 +332,13 @@ func TestDoctor_NoCredentialValues(t *testing.T) {
 			t.Errorf("%s: %q = %q, want %q", want.backend, strings.TrimSpace(want.label), got, want.value)
 		}
 	}
+	for _, head := range []string{"works (rest, works.dadl)", "damaged (rest, damaged.dadl)", "nofile (rest, DADL file not found)"} {
+		if !strings.Contains(report, "\n"+head+"\n") {
+			t.Errorf("the report lacks the line %q", head)
+		}
+	}
 	for label, value := range map[string]string{
-		"backends": strconv.Itoa(7 + 5*len(d.misplaced)), docUsers: "on", "telemetry": "on, install source not valid and not reported",
+		"backends": strconv.Itoa(8 + 5*len(d.misplaced)), docUsers: "on", "telemetry": "on, install source not valid and not reported",
 		docRelease: "not compared, this build is no release",
 	} {
 		if got := docField(report, label); got != value {

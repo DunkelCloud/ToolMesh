@@ -3209,7 +3209,7 @@ It reads the configuration with the loaders the server uses and changes nothing.
 | Part | What it says |
 |------|--------------|
 | Head | Version, commit and platform; whether there is a [newer release](#new-releases); whether the server answers on this machine and its health; TLS, authorization mode, credential store, telemetry with the install source, credentials of users, number of units |
-| Per backend | Transport and DADL file name; whether the entry loads, and if not, what the loader says; each credential and whether it is set, by its variable when it is and by its setting when it is not; whether the host answers, or for a stdio backend whether the program is there; what the health check says when it fails; when a call last succeeded and last failed |
+| Per backend | Transport and DADL file name, or `DADL file not found`; whether the entry loads, and if not, what the loader says; each credential and whether it is set, by its variable when it is and by its setting when it is not; whether the host answers, or for a stdio backend whether the program is there; what the health check says when it fails; when a call last succeeded and last failed |
 | Latest failures | Time, class and backend of the ten latest failed calls |
 | Link | A request for help on GitHub with the version filled in |
 
@@ -3233,7 +3233,7 @@ The exit code is 0 whatever the report says, and 2 for a wrong argument.
 
 A failure that fits none of them is listed as `other`.
 
-**The record.** For the last lines of the report, ToolMesh keeps `diagnostics.json` in the data directory: per backend the time of the last successful and the last failed call, and time, backend and class of the 50 latest failures. No parameters, users or texts. It is never sent. You can delete it at any time while ToolMesh is stopped.
+**The record.** For the last lines of the report, ToolMesh keeps `diagnostics.json` in the data directory: per backend the time of the last successful and the last failed call and the number of failures with `auth`, `permission` or `connection`, and time, backend and class of the 50 latest failures. No parameters, users or texts. It is never sent. You can delete it at any time while ToolMesh is stopped.
 
 **Setup help.** ToolMesh points to the report and to a prefilled request for help on GitHub in three places: in one line of the start log; when a call fails with `auth`, `permission` or `connection` on a backend that has no successful call on record, in the log and at the end of the answer to the caller, at most once an hour per backend (after an upgrade from a version without the record, from the second such failure on); and in the log 24 hours after a start when no tool call is on record yet. The link carries the version and the class of the failure and nothing else. Opening it publishes nothing; you write and send the request yourself.
 

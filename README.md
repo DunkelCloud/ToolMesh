@@ -447,7 +447,7 @@ To run your own build with Compose, see `docker-compose.override.yml.example`.
 
 ToolMesh is built and maintained by [Axel Dunkel](https://github.com/axeldunkel) at [Dunkel Cloud GmbH](https://dunkel.cloud), a German company that has run cloud and edge infrastructure for businesses for years. ToolMesh and DADL grew out of that work and run in our own stack, and the people who answer `security@dunkel.cloud` write the code.
 
-The [DADL registry](https://dadl.ai/browse) holds 40 API descriptions with 4,889 tools, composites included (as of 2026-12-10; [registry.json](https://www.dadl.ai/registry.json) has the current numbers), from 3 tools and a composite for YouTube video metadata to 608 tools for NetBox DCIM/IPAM. Each shows how much of its API it covers, in percent.
+The [DADL registry](https://dadl.ai/browse) holds more than 40 API descriptions with over 5,000 tools, composites included ([registry.json](https://www.dadl.ai/registry.json) has the current numbers), from 3 tools and a composite for YouTube video metadata to 608 tools for NetBox DCIM/IPAM. Each shows how much of its API it covers, in percent.
 
 - Website: [toolmesh.io](https://www.toolmesh.io/)
 - DADL spec and registry: [dadl.ai](https://dadl.ai)

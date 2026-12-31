@@ -36,9 +36,6 @@ type Hooks struct {
 	Last func() error
 }
 
-// ErrLocked says that another process holds the lock of a directory.
-var ErrLocked = errors.New("another process is changing a file in this directory")
-
 // errReplaced says that the new file is not at its path anymore.
 var errReplaced = errors.New("somebody else replaced the new file while it was written")
 

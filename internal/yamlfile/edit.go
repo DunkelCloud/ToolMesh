@@ -371,8 +371,9 @@ func (d *document) aboveComments(at int) int {
 func isBlank(line string) bool   { return strings.TrimSpace(line) == "" }
 func isComment(line string) bool { return strings.HasPrefix(strings.TrimLeft(line, " \t"), "#") }
 func isEntryInComment(line string) bool {
-	text, ok := strings.CutPrefix(strings.TrimLeft(line, " \t"), "#")
-	return ok && strings.HasPrefix(strings.TrimLeft(text, "# \t"), "- ")
+	text, ok := strings.CutPrefix(strings.TrimSpace(line), "#")
+	text = strings.TrimLeft(text, "# \t")
+	return ok && (text == "-" || strings.HasPrefix(text, "- "))
 }
 func indentOf(line string) int { return len(line) - len(strings.TrimLeft(line, " ")) }
 

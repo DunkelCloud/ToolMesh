@@ -24,4 +24,4 @@ import (
 func CopyOwner(*os.File, os.FileInfo) error { return nil }
 
 // Lock does nothing on Windows, where a directory cannot be locked.
-func Lock(string, time.Duration) (unlock func(), err error) { return func() {}, nil }
+func Lock(string, time.Duration) (unlock func()) { return func() {} }

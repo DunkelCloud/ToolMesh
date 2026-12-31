@@ -53,7 +53,8 @@ const (
 // else made after it read the file.
 var errChangedMeanwhile = errors.New("the file was changed while this command ran; nothing was written, run the command again")
 
-// lockWait is how long a command waits for another one that replaces a file.
+// lockWait is how long a command waits for another one that replaces a file,
+// which takes that one a moment.
 const lockWait = 5 * time.Second
 
 // openConfigFile reads a configuration file. One that does not exist is no
@@ -117,33 +118,38 @@ func (f *configFile) read() error {
 // administrator of a mounted directory can edit what a container created.
 func (f *configFile) replace(data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(f.target)
-	unlock, err := atomicfile.Lock(dir, lockWait)
-	if err == nil {
-		defer unlock()
-		err = atomicfile.Write(f.target, data, atomicfile.Hooks{
-			Prepare: func(tmp *os.File) error {
-				if f.info != nil {
-					mode = f.info.Mode().Perm()
-					if err := atomicfile.CopyOwner(tmp, f.info); err != nil {
-						return err
-					}
-				} else if info, err := os.Stat(dir); err == nil {
-					_ = atomicfile.CopyOwner(tmp, info) // only root can, and only root has to
-				}
-				return tmp.Chmod(mode)
-			},
-			Last: func() error {
-				now := configFile{target: f.target}
-				if err := now.read(); err != nil {
+	var unlock func()
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
+	err := atomicfile.Write(f.target, data, atomicfile.Hooks{
+		Prepare: func(tmp *os.File) error {
+			if f.info != nil {
+				mode = f.info.Mode().Perm()
+				if err := atomicfile.CopyOwner(tmp, f.info); err != nil {
 					return err
 				}
-				if (now.info == nil) != (f.info == nil) || !bytes.Equal(now.data, f.data) {
-					return errChangedMeanwhile
-				}
-				return nil
-			},
-		})
-	}
+			} else if info, err := os.Stat(dir); err == nil {
+				_ = atomicfile.CopyOwner(tmp, info) // only root can, and only root has to
+			}
+			return tmp.Chmod(mode)
+		},
+		Last: func() error {
+			// From this look at the file to its replacement, no other command
+			// may replace it.
+			unlock = atomicfile.Lock(dir, lockWait)
+			now := configFile{target: f.target}
+			if err := now.read(); err != nil {
+				return err
+			}
+			if (now.info == nil) != (f.info == nil) || !bytes.Equal(now.data, f.data) {
+				return errChangedMeanwhile
+			}
+			return nil
+		},
+	})
 	if err == nil || errors.Is(err, errChangedMeanwhile) {
 		return err
 	}
@@ -169,7 +175,8 @@ type edit struct {
 	data []byte
 	// mode is the mode of the file when the command creates it.
 	mode os.FileMode
-	// also is another file whose errors are the change's own.
+	// also is a file the new entry needs: with an error in it, also one from
+	// before, the change is refused.
 	also string
 	// done says what the command did, and inForce when a running ToolMesh
 	// takes it up.
@@ -223,15 +230,16 @@ func (a *admin) checkChange(e *edit) checkedChange {
 	// The report can hide a part of a path.
 	path, also := check.secrets.applyToPath(path), check.secrets.applyToPath(e.also)
 	change.errors = errorsIn(after, path)
-	more := map[string]bool{ // files with more errors than before
-		path: change.errors > errorsIn(before, path),
-		also: also != "" && errorsIn(after, also) > errorsIn(before, also),
-	}
+	more := change.errors > errorsIn(before, path)
 	known := map[finding]int{}
 	for _, f := range before.Findings {
 		known[withoutPlace(f)]++
 	}
 	for _, f := range after.Findings {
+		if also != "" && f.File == also && f.Severity == severityError {
+			change.refused = append(change.refused, f)
+			continue
+		}
 		if key := withoutPlace(f); known[key] > 0 {
 			known[key]--
 			continue
@@ -240,8 +248,13 @@ func (a *admin) checkChange(e *edit) checkedChange {
 		case f.File == "":
 			// The command can run without the environment of the server, as
 			// in the service toolmesh-admin.
-		case f.Severity == severityError && more[f.File]:
-			change.refused = append(change.refused, f)
+		case f.Severity == severityError && f.File == path:
+			// Not more of them than before is an old mistake that now reads
+			// differently, such as an entry that is there twice and was
+			// there three times.
+			if more {
+				change.refused = append(change.refused, f)
+			}
 		case f.Severity != severityInfo:
 			change.noticed = append(change.noticed, f)
 		}

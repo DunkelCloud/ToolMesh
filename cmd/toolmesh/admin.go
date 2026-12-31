@@ -53,9 +53,10 @@ Changes the users in users.yaml, who sign in with a password.
   --plan P          the plan of the user. With the default authorization, pro
                     may call every tool and free those that only read.
   --company C       the company of the user
-  --password-stdin  read the password from stdin, as scripts need it. There is
-                    no argument for the password: other users of the machine
-                    could read it in the list of processes.
+  --password-stdin  read the password from stdin, as scripts need it. At a
+                    terminal it is asked for all the same, and not shown.
+                    There is no argument for the password: other users of the
+                    machine could read it in the list of processes.
 ` + dryRunUsage
 
 	apikeyUsageText = `Usage:
@@ -397,7 +398,9 @@ const maxPasswordInput = 4096
 func (a *admin) password(fromStdin bool, user string) (string, error) {
 	var password string
 	switch {
-	case fromStdin && a.terminal == nil: // at a terminal, stdin is one, and would show what is typed
+	case fromStdin && a.terminal == nil && a.typed:
+		return "", usagef("stdin is a terminal, which would show the password; pass it through a pipe, or leave stderr at the terminal to be asked for it")
+	case fromStdin && a.terminal == nil:
 		data, err := io.ReadAll(io.LimitReader(a.stdin, maxPasswordInput+1))
 		if err != nil {
 			return "", fmt.Errorf("read the password from stdin: %w", err)

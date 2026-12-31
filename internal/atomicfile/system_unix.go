@@ -46,25 +46,25 @@ func CopyOwner(f *os.File, like os.FileInfo) error {
 }
 
 // Lock keeps other processes that call Lock for the same directory waiting
-// until unlock is called or this process ends. It returns ErrLocked when
-// another one still holds the lock after wait. Not every file system has
-// locks, and not every directory can be read; Lock does nothing then.
-func Lock(dir string, wait time.Duration) (unlock func(), err error) {
+// until unlock is called or this process ends, but no longer than their wait:
+// everybody who can read the directory can take the lock and keep it, and
+// must not stop anybody with it. Not every file system has locks, and not
+// every directory can be read; Lock does nothing then.
+func Lock(dir string, wait time.Duration) (unlock func()) {
 	d, err := os.Open(dir) //nolint:gosec // the directory of a file the caller names
 	if err != nil {
-		return func() {}, nil
+		return func() {}
 	}
+	unlock = func() { _ = d.Close() }
 	for deadline := time.Now().Add(wait); ; time.Sleep(10 * time.Millisecond) {
 		err := syscall.Flock(int(d.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) //nolint:gosec // G115: a file descriptor is small
 		switch {
 		case errors.Is(err, syscall.EINTR):
 			continue
 		case !errors.Is(err, syscall.EWOULDBLOCK):
-			// The lock, or a file system that has none.
-			return func() { _ = d.Close() }, nil
+			return unlock // with the lock, or on a file system that has none
 		case time.Now().After(deadline):
-			_ = d.Close()
-			return nil, ErrLocked
+			return unlock
 		}
 	}
 }

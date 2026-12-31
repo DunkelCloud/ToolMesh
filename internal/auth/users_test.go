@@ -19,6 +19,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -301,6 +302,22 @@ func TestDummyHashCost(t *testing.T) {
 				t.Errorf("dummyHashCost = %d, want %d", got, tt.want)
 			}
 		})
+	}
+}
+
+// A mistyped cost makes a hash that takes days to compare. It must not keep the
+// file from loading, or a login from an answer.
+func TestUserStore_CostNobodyMeant(t *testing.T) {
+	hash := "$2a$31$" + strings.Repeat("a", 53)
+	store, err := ParseUserStore([]byte("users:\n  - username: admin\n    password_hash: \""+hash+"\"\n"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unusable, _ := store.HashProblems(); !slices.Equal(unusable, []string{testUserAdmin}) {
+		t.Errorf("reported as unusable: %q", unusable)
+	}
+	if authenticate(t, store, testUserAdmin, "x") != nil || store.Lookup(testUserAdmin) != nil {
+		t.Error("the user can sign in")
 	}
 }
 

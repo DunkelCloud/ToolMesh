@@ -167,24 +167,17 @@ func TestCopyOwner(t *testing.T) {
 
 func TestLock(t *testing.T) {
 	dir := t.TempDir()
-	unlock, err := Lock(dir, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if runtime.GOOS == "linux" {
-		if _, err := Lock(dir, 30*time.Millisecond); !errors.Is(err, ErrLocked) {
-			t.Errorf("a second lock: %v", err)
+	unlock := Lock(dir, 0)
+	waits := func(wait, want time.Duration) {
+		t.Helper()
+		start := time.Now()
+		Lock(dir, wait)()
+		if took := time.Since(start); runtime.GOOS == "linux" && took < want || took > 5*time.Second {
+			t.Errorf("a second lock came after %v, want %v", took, want)
 		}
 	}
+	waits(30*time.Millisecond, 30*time.Millisecond) // whoever keeps the lock stops nobody
 	time.AfterFunc(50*time.Millisecond, unlock)
-	again, err := Lock(dir, 10*time.Second)
-	if err != nil {
-		t.Fatalf("after the first one is gone: %v", err)
-	}
-	again()
-	if unlock, err := Lock(filepath.Join(dir, "gone"), 0); err != nil {
-		t.Errorf("without the directory: %v", err)
-	} else {
-		unlock()
-	}
+	waits(time.Minute, 40*time.Millisecond)
+	Lock(filepath.Join(dir, "gone"), time.Minute)()
 }

@@ -37,7 +37,7 @@ and toolmesh backend add, and leaves alone what is there already.
                     that open a browser, such as Claude Desktop.
   --user NAME       the first user, owner without this flag. The user gets the
                     role admin and the plan pro.
-  --password-stdin  read the password from stdin instead of asking for it
+  --password-stdin  read the password from stdin, as scripts need it
   --backend NAME    the name of the first API
   --dadl FILE       its DADL file, <NAME>.dadl without this flag
   --url URL         its address, when it is another than in the DADL file or

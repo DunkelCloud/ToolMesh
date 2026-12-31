@@ -32,7 +32,6 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/DunkelCloud/ToolMesh/internal/atomicfile"
 	"github.com/DunkelCloud/ToolMesh/internal/auth"
 	"github.com/DunkelCloud/ToolMesh/internal/backend"
 	"github.com/DunkelCloud/ToolMesh/internal/config"
@@ -48,6 +47,7 @@ const (
 	adminOther    = "carol"
 	adminMistyped = "correct horse batery"
 	adminNoURL    = "is no address"
+	adminDADL     = "other.dadl"
 	onWindows     = "windows"
 
 	argPassStdin = "--password-stdin"
@@ -425,9 +425,10 @@ func TestAdmin_Refused(t *testing.T) {
 		{name: "backend there already", files: map[string]string{fileBackends: "backends:\n  - name: items\n    transport: http\n    url: https://a.example.com\n"}, args: []string{cmdBackend, verbAdd, adminItems}, code: adminFailed, say: `has a backend "items" already`},
 		{name: "broken backends", files: map[string]string{fileBackends: "backends: {\n"}, args: []string{cmdBackend, verbAdd, adminItems}, code: adminFailed, say: "needs to be corrected first"},
 		{name: "no DADL", args: []string{cmdBackend, verbAdd, testBackendGitHub}, code: adminFailed, say: "there are items.dadl; name one with --dadl"},
-		{name: "no address", files: map[string]string{other: strings.Replace(checkItemsDADL, "  base_url: https://api.example.com\n", "", 1)}, args: []string{cmdBackend, verbAdd, adminItems, argDADL, "other.dadl"}, code: adminUsage, say: "give it with --url"},
+		{name: "no address", files: map[string]string{other: strings.Replace(checkItemsDADL, "  base_url: https://api.example.com\n", "", 1)}, args: []string{cmdBackend, verbAdd, adminItems, argDADL, adminDADL}, code: adminUsage, say: "give it with --url"},
 		{name: "address with a password", args: []string{cmdBackend, verbAdd, adminItems, argURL, "https://u:hunter2@api.example.com"}, code: adminUsage, say: "leave them out"},
 		{name: "address with a query", args: []string{cmdBackend, verbAdd, adminItems, argURL, "https://api.example.com/?key=hunter2"}, code: adminUsage, say: "has a ? or a #"},
+		{name: "DADL another backend does not load with", files: map[string]string{fileBackends: "backends:\n  - name: one\n    transport: rest\n    dadl: other.dadl\n    url: https://api.example.com\n", other: "backend: {\n"}, args: []string{cmdBackend, verbAdd, adminItems, argDADL, adminDADL, argURL, "https://api.example.com"}, code: adminFailed, say: "other.dadl:1: error: the file is not valid YAML"},
 		{name: "address with a space", args: []string{cmdBackend, verbAdd, adminItems, argURL, "https://api.example.com/v1 "}, code: adminUsage, say: adminNoURL},
 		{name: "DADL somewhere else", files: map[string]string{"other.dadl": checkItemsDADL}, args: []string{cmdBackend, verbAdd, adminItems, argDADL, "../other.dadl"}, code: adminFailed, say: "where ToolMesh reads them; put it there first"},
 		{name: "no address at all", args: []string{cmdBackend, verbAdd, adminItems, argURL, "api.example.com"}, code: adminUsage, say: adminNoURL},
@@ -491,6 +492,46 @@ func TestAdmin_DryRun(t *testing.T) {
 	}
 }
 
+// Without a file there is one after the command, but not with --dry-run.
+func TestAdmin_DryRunWithoutFile(t *testing.T) {
+	for _, args := range [][]string{
+		{cmdUser, verbAdd, adminBob, argPassStdin},
+		{cmdAPIKey, verbAdd, adminBob},
+	} {
+		d := newAdminInstallation(t)
+		if err := errors.Join(os.Remove(filepath.Join(d.dir, fileUsers)), os.Remove(filepath.Join(d.dir, fileAPIKeys))); err != nil {
+			t.Fatal(err)
+		}
+		r := command(t, adminPassword, nil, append(args, argDryRun)...)
+		r.want(t, adminOK, "Nothing was written (--dry-run).")
+		if strings.Contains(r.errOut, "is new") {
+			t.Errorf("%q says what is not so: %s", args, r.errOut)
+		}
+	}
+}
+
+// The last look at a change: what the server reads from the new content is
+// what the command was asked for.
+func TestSameEntries(t *testing.T) {
+	f := &configFile{path: fileUsers}
+	alice := auth.UserEntry{Username: adminAlice}
+	for _, tt := range []struct {
+		name, data string
+		want       []auth.UserEntry
+		ok         bool
+	}{
+		{"the same", "users:\n  - username: alice\n", []auth.UserEntry{alice}, true},
+		{"no user", "users: []\n", nil, true},
+		{"one more", "users:\n  - username: alice\n  - username: bob\n", []auth.UserEntry{alice}, false},
+		{"another role", "users:\n  - username: alice\n    roles: [admin]\n", []auth.UserEntry{alice}, false},
+		{"unreadable", "users: {\n", nil, false},
+	} {
+		if err := sameEntries(f, []byte(tt.data), readUsers, tt.want); (err == nil) != tt.ok {
+			t.Errorf("%s: %v", tt.name, err)
+		}
+	}
+}
+
 // Errors that were there before do not stop a change, and do not hide that
 // they are there.
 func TestAdmin_ErrorsFromBefore(t *testing.T) {
@@ -522,8 +563,8 @@ func TestAdmin_FewerErrors(t *testing.T) {
 	d.write(t, fileAPIKeys, "keys:\n"+entry+"one\n"+entry+"two\n"+entry+"three\n")
 	r := command(t, "", nil, cmdAPIKey, verbRemove, "one")
 	r.want(t, adminOK, "is no longer in", "has 1 error from before")
-	if strings.Contains(r.errOut, inForce) {
-		t.Errorf("it says that a file with an error is in force: %s", r.errOut)
+	if strings.Contains(r.errOut, inForce) || strings.Contains(r.errOut, "also reports") {
+		t.Errorf("it says that a file with an error is in force, or the old error is new: %s", r.errOut)
 	}
 	if got, want := d.read(t, fileAPIKeys), "keys:\n"+entry+"two\n"+entry+"three\n"; got != want {
 		t.Errorf("the file is now\n%s", got)
@@ -537,6 +578,16 @@ func TestAdmin_PasswordStdinAtTerminal(t *testing.T) {
 	command(t, "", p, cmdUser, verbAdd, adminBob, argPassStdin, argRole, adminRole).want(t, adminOK)
 	if len(p.asked) != 2 {
 		t.Errorf("asked %q", p.asked)
+	}
+}
+
+// Without a place for the question, nothing hides what is typed.
+func TestAdmin_PasswordStdinWouldShow(t *testing.T) {
+	newAdminInstallation(t)
+	var errOut strings.Builder
+	streams := commandIO{stdin: strings.NewReader(adminPassword), stdout: io.Discard, stderr: &errOut, typed: true}
+	if code := runCommand(cmdUser, []string{verbAdd, adminBob, argPassStdin}, streams); code != adminUsage || !strings.Contains(errOut.String(), "would show the password") {
+		t.Errorf("code %d: %s", code, errOut.String())
 	}
 }
 
@@ -571,7 +622,7 @@ func TestConfigFile_AtTheSameTime(t *testing.T) {
 				}
 				if err := f.replace(append(slices.Clone(f.data), 'x'), modeSecretFile); err == nil {
 					done.Add(1)
-				} else if !errors.Is(err, errChangedMeanwhile) && !errors.Is(err, atomicfile.ErrLocked) {
+				} else if !errors.Is(err, errChangedMeanwhile) {
 					t.Error(err)
 				}
 			}

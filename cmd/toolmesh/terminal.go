@@ -44,13 +44,15 @@ type commandIO struct {
 	stdout, stderr io.Writer
 	// terminal is nil when nobody can be asked.
 	terminal terminal
+	// typed says that stdin is a terminal, also when nobody can be asked.
+	typed bool
 }
 
 // processIO returns the streams of the process. The terminal is there when
 // both the answers come from one and the questions go to one.
 func processIO() commandIO {
-	streams := commandIO{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr}
-	if term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stderr.Fd())) {
+	streams := commandIO{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr, typed: term.IsTerminal(int(os.Stdin.Fd()))}
+	if streams.typed && term.IsTerminal(int(os.Stderr.Fd())) {
 		streams.terminal = console{in: os.Stdin, out: os.Stderr}
 	}
 	return streams

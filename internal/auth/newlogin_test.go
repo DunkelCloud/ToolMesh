@@ -15,6 +15,7 @@
 package auth
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -51,9 +52,11 @@ func TestHashPassword(t *testing.T) {
 			t.Errorf("%s: %v", tt.name, err)
 		}
 	}
-	mistyped := []UserEntry{{PasswordHash: "$2a$31$" + strings.Repeat("a", 53)}}
-	if cost := newHashCost(mistyped); cost != maxNewHashCost {
-		t.Errorf("next to a hash with the cost 31, the cost is %d", cost)
+	for cost, want := range map[int]int{16: maxNewHashCost, 31: bcrypt.DefaultCost} {
+		others := []UserEntry{{PasswordHash: fmt.Sprintf("$2a$%d$%s", cost, strings.Repeat("a", 53))}}
+		if got := newHashCost(others); got != want {
+			t.Errorf("next to a hash with the cost %d, the cost is %d, want %d", cost, got, want)
+		}
 	}
 	if _, err := HashPassword(strings.Repeat("x", 73), nil); err == nil || !strings.Contains(err.Error(), "72 bytes") {
 		t.Errorf("73 bytes: %v", err)

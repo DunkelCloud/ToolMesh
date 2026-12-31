@@ -257,7 +257,7 @@ func (a *admin) noteCredentials(change checkedChange, name, file string) {
 	case a.dryRun:
 	case len(missing)+len(optional) > 0:
 		a.sayf("Unless .env has it already, set it there and restart ToolMesh, with Compose: docker compose up -d")
-	case change.errors == 0:
+	case change.errors == 0 && !change.notReloaded:
 		a.sayf("A running ToolMesh loads the backend within 5 seconds.")
 	}
 }

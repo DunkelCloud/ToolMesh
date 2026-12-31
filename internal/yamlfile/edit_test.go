@@ -260,6 +260,8 @@ other: 1
 		{"the only one", "users: # the team\n- username: alice\n  # on leave\nother: 1\n", 0, "users: [] # the team\nother: 1\n", 0},
 		{"another entry behind it, commented out", "users:\n- username: alice\n  # on leave\n  # - username: example\n  #   plan: free\n- username: bob\n", 0,
 			"users:\n  # on leave\n  # - username: example\n  #   plan: free\n- username: bob\n", 0},
+		{"another one commented out, its keys below the dash", "users:\n- username: alice\n  #-\n  #  username: example\n- username: bob\n", 0,
+			"users:\n  #-\n  #  username: example\n- username: bob\n", 0},
 		{"the only one, key in quotes", "\"users\" :\n- username: alice", 0, "\"users\" : []\n", 0},
 		{"positions count mappings only", "users:\n  -\n  - username: alice\n  - text\n  - username: bob\n", 1, "users:\n  -\n  - username: alice\n  - text\n", 0},
 		{"dash on a line of its own", "users:\n  - username: alice\n  -\n    username: bob\n", 1, "users:\n  - username: alice\n", 0},

@@ -33,6 +33,13 @@ no longer starts until that line is removed.
   reading its configuration read-only. `docker compose up` does not start
   it. An installation with a `docker-compose.yml` of its own has to add it.
 
+### Fixed
+
+- A bcrypt hash whose cost is mistyped as a high number, such as `$2b$31$`,
+  could keep ToolMesh from starting or requests from an answer for days. A
+  hash with a cost above 18 in `users.yaml` or `apikeys.yaml` is now unusable
+  like any other broken one, which the log and `toolmesh check` report.
+
 ## [0.8.0] - 2026-12-30
 
 **New in this release** (details under Added):

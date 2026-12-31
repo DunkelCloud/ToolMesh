@@ -235,7 +235,7 @@ func (s *UserStore) HashProblems() (unusable []string, costs []int) {
 func dummyHashCost(users []UserEntry) int {
 	counts := make(map[int]int)
 	for i := range users {
-		if cost, err := bcrypt.Cost([]byte(users[i].PasswordHash)); err == nil {
+		if cost, err := bcrypt.Cost([]byte(users[i].PasswordHash)); err == nil && cost <= maxHashCost {
 			counts[cost]++
 		}
 	}
@@ -305,12 +305,19 @@ func (s *UserStore) Lookup(username string) *UserEntry {
 // base64 alphabet.
 var bcryptSalt = base64.NewEncoding("./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789").WithPadding(base64.NoPadding)
 
+// maxHashCost is the highest cost of a hash that is used. Each step doubles the
+// time: 18 takes some ten seconds, and 31, the highest one bcrypt accepts, a
+// day. A hash above it is a typing mistake, and would keep a start, a reload
+// and every login waiting.
+const maxHashCost = 18
+
 // usableHash reports whether hash is something bcrypt will actually work on:
-// well-formed, and with a salt it can decode. For anything else the comparison
-// returns an error at once instead of hashing.
+// well-formed, with a cost that lets it finish, and with a salt it can decode.
+// For anything malformed the comparison returns an error at once instead of
+// hashing.
 func usableHash(hash string) bool {
 	const saltStart, saltLen = 7, 22 // "$2a$10$" precedes the salt
-	if _, err := bcrypt.Cost([]byte(hash)); err != nil {
+	if cost, err := bcrypt.Cost([]byte(hash)); err != nil || cost > maxHashCost {
 		return false
 	}
 	if len(hash) < saltStart+saltLen {
@@ -320,8 +327,7 @@ func usableHash(hash string) bool {
 	return err == nil
 }
 
-// maxNewHashCost is the highest cost of a new hash. Each step doubles the
-// time, and with the cost of a mistyped hash it can take days.
+// maxNewHashCost is the highest cost of a new hash, about a second.
 const maxNewHashCost = 14
 
 // newHashCost returns the cost of a new hash next to the given ones: the most
